@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import math
 import re
 import time
 import unicodedata
@@ -21,6 +22,13 @@ from yara_app.config import (
     PROFILES_FILE,
 )
 from yara_app.fileio import atomic_write_text, file_lock, read_json, read_text
+from yara_app.profile_settings import (
+    effective_messages,
+    legacy_profile_mapping,
+    profile_handle,
+    profile_record,
+    shared_message_lines,
+)
 
 
 @dataclass(frozen=True)
@@ -38,6 +46,22 @@ class CooldownStatus:
     allowed: bool
     hours_passed: float | None
     seconds_left: int
+
+
+def parse_cooldown_hours(value) -> float:
+    hours = float(value or DEFAULT_COOLDOWN_HOURS)
+    if not math.isfinite(hours) or hours < 0:
+        raise ValueError('Не удалось прочитать интервал отправки.')
+    return hours or DEFAULT_COOLDOWN_HOURS
+
+
+def cooldown_seconds(hours: float) -> int:
+    return max(1, math.ceil(parse_cooldown_hours(hours) * 3600))
+
+
+def remaining_seconds(sent_at: float, duration: int, now: float) -> int:
+    # При переводе часов назад обратный отсчёт всё равно ведёт к указанному времени.
+    return max(0, math.ceil(sent_at + duration - now))
 
 
 @dataclass(frozen=True)
@@ -76,6 +100,7 @@ class RunSummary:
     results: list[TargetResult] = field(default_factory=list)
     duration_seconds: float = 0.0
     run_id: str | None = None
+    dry_run: bool = False
 
     def add(self, result: TargetResult) -> None:
         self.results.append(result)
@@ -126,6 +151,7 @@ class RunSummary:
         return {
             'profile_name': self.profile_name,
             'run_id': self.run_id,
+            'dry_run': self.dry_run,
             'total_targets': self.total_targets,
             'success_count': self.success_count,
             'skipped_count': self.skipped_count,
@@ -182,6 +208,22 @@ def normalize_display_name(value: str | None) -> str:
     return collapsed
 
 
+DUPLICATE_RECIPIENTS = 'В профиле повторяется имя или ссылка адресата. Проверьте список перед запуском.'
+
+
+def has_duplicate_recipients(targets: list[dict]) -> bool:
+    names = set()
+    handles = set()
+    for target in targets:
+        name = normalize_display_name(target.get('name')).casefold()
+        handle = profile_handle(target.get('url'))
+        if (name and name in names) or (handle and handle in handles):
+            return True
+        names.add(name)
+        handles.add(handle)
+    return False
+
+
 def legacy_safe_filename(value: str | None) -> str:
     """Historical file-name strategy kept for backwards compatibility."""
     raw = '' if value is None else str(value)
@@ -205,8 +247,41 @@ def safe_name_key(value: str | None) -> str:
     return f'{prefix}_{digest}'
 
 
+def target_state_keys(name: str) -> list[str]:
+    """Одинаковый приоритет текущего и двух прежних форматов в окне и отправщике."""
+    normalized = unicodedata.normalize('NFKC', name)
+    slug = unicodedata.normalize('NFKD', normalized).encode('ascii', 'ignore').decode('ascii')
+    slug = re.sub(r'[\W_]+', '_', slug).strip('_').lower()[:40] or 'target'
+    digest = hashlib.sha1((normalized or 'target').encode('utf-8'), usedforsecurity=False).hexdigest()[:10]
+    return list(dict.fromkeys([safe_name_key(name), legacy_safe_filename(name), f'{slug}_{digest}']))
+
+
+class InvalidSendTime(ValueError):
+    def __init__(self, revision=''):
+        self.revision = revision
+        super().__init__('Не удалось прочитать время отправки. Проверьте чат перед сбросом паузы.')
+
+
+def read_last_send(paths) -> float | None:
+    for path in paths:
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise InvalidSendTime() from exc
+        try:
+            stamp = float(raw.decode('utf-8-sig').strip())
+            if math.isfinite(stamp) and 0 <= stamp < 32_503_680_000:
+                return stamp
+        except ValueError:
+            pass
+        raise InvalidSendTime(hashlib.sha256(path.name.encode() + raw).hexdigest())
+    return None
+
+
 class StateStore:
-    def __init__(self, state_dir: str | Path, cooldown_hours: int):
+    def __init__(self, state_dir: str | Path, cooldown_hours: float):
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.cooldown_hours = cooldown_hours
@@ -229,35 +304,24 @@ class StateStore:
             self.state_dir / f'stats_{legacy}.txt',
         )
 
-    def _read_timestamp(self, path_a: Path, path_b: Path) -> float | None:
-        for path in (path_a, path_b):
-            if path.exists():
-                try:
-                    return float(read_text(path).strip())
-                except FileNotFoundError:
-                    continue
-        return None
-
     def get_last_send_at(self, target_name: str) -> float | None:
-        log_file, _, legacy_log, _ = self.get_target_files(target_name)
-        return self._read_timestamp(log_file, legacy_log)
+        return read_last_send(self.state_dir / f'last_send_{key}.txt' for key in target_state_keys(target_name))
 
     def get_cooldown_status(self, target_name: str) -> CooldownStatus:
         sent_at = self.get_last_send_at(target_name)
         if sent_at is None:
             return CooldownStatus(True, None, 0)
-        seconds_passed = max(0, time.time() - sent_at)
-        cooldown_seconds = self.cooldown_hours * 3600
-        seconds_left = max(0, cooldown_seconds - seconds_passed)
-        return CooldownStatus(seconds_left <= 0, seconds_passed / 3600, int(seconds_left))
+        now = time.time()
+        seconds_left = remaining_seconds(sent_at, cooldown_seconds(self.cooldown_hours), now)
+        return CooldownStatus(seconds_left == 0, max(0, now - sent_at) / 3600, seconds_left)
 
     def mark_sent_now(self, target_name: str) -> None:
         log_file, _, _, _ = self.get_target_files(target_name)
         atomic_write_text(log_file, str(time.time()))
 
     def get_streak_count(self, target_name: str) -> int:
-        _, stats_file, _, legacy_stats = self.get_target_files(target_name)
-        for path in (stats_file, legacy_stats):
+        for key in target_state_keys(target_name):
+            path = self.state_dir / f'stats_{key}.txt'
             if path.exists():
                 try:
                     parts = read_text(path).strip().split('|')
@@ -272,11 +336,12 @@ class StateStore:
             return self._update_streak_stats_locked(target_name)
 
     def _update_streak_stats_locked(self, target_name: str) -> StreakUpdate:
-        _, stats_file, _, legacy_stats = self.get_target_files(target_name)
+        _, stats_file, _, _ = self.get_target_files(target_name)
         today = datetime.datetime.now().strftime('%Y-%m-%d')
         current_count = 0
         last_send_date = ''
-        for path in (stats_file, legacy_stats):
+        for key in target_state_keys(target_name):
+            path = self.state_dir / f'stats_{key}.txt'
             if path.exists():
                 try:
                     parts = read_text(path).strip().split('|')
@@ -295,7 +360,7 @@ class StateStore:
 @dataclass
 class ControlState:
     active_profile: str
-    cooldown_hours: int
+    cooldown_hours: float
     dry_run: bool
     paused: bool
     stop_requested: bool
@@ -333,14 +398,19 @@ class ControlStore:
 
     def load_profiles(self) -> dict[str, list[dict[str, str]]]:
         raw = read_json(PROFILES_FILE)
+        if isinstance(raw, list):
+            raw = legacy_profile_mapping(raw)
         if not isinstance(raw, dict):
             raise ValueError('Профили должны быть объектом с именами профилей.')
         result = {}
         for key, value in raw.items():
+            if isinstance(value, dict) and not value.get('enabled', True):
+                result[key] = []
+                continue
             targets = value.get('targets', []) if isinstance(value, dict) else value
             if not isinstance(targets, list) or any(not isinstance(item, dict) or not item.get('name') for item in targets):
                 raise ValueError(f'Некорректный список адресатов в профиле {key}.')
-            result[key] = [] if isinstance(value, dict) and value.get('enabled') is False else targets
+            result[key] = targets
         return result
 
     def load_state(self) -> ControlState:
@@ -352,7 +422,7 @@ class ControlStore:
             raise ValueError('Состояние worker повреждено; автоматическая перезапись отключена.')
         return ControlState(
             active_profile=raw.get('active_profile', DEFAULT_PROFILE_NAME),
-            cooldown_hours=int(raw.get('cooldown_hours', DEFAULT_COOLDOWN_HOURS)),
+            cooldown_hours=parse_cooldown_hours(raw.get('cooldown_hours')),
             dry_run=bool(raw.get('dry_run', False)),
             paused=bool(raw.get('paused', False)),
             stop_requested=bool(raw.get('stop_requested', False)),
@@ -380,17 +450,11 @@ class ControlStore:
         profiles = self.load_profiles()
         if profile_name not in profiles:
             raise ValueError(f'Профиль {profile_name!r} не найден')
+        if has_duplicate_recipients(profiles[profile_name]):
+            raise ValueError(DUPLICATE_RECIPIENTS)
 
     def load_messages(self, profile_name: str | None = None) -> list[str]:
-        lines = [line.strip() for line in MESSAGE_POOL_FILE.read_text(encoding='utf-8').splitlines()]
-        lines = [line for line in lines if line and not line.startswith('#')]
-        out: list[str] = []
-        seen = set()
-        for item in lines:
-            if item not in seen:
-                seen.add(item)
-                out.append(item)
+        out = shared_message_lines(read_text(MESSAGE_POOL_FILE))
         if profile_name is not None:
-            from yara_app.profile_settings import effective_messages, profile_record
             _, out = effective_messages(profile_record(read_json(PROFILES_FILE), profile_name), out)
         return out

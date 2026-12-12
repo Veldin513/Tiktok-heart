@@ -37,6 +37,9 @@ def login_server(tmp_path, monkeypatch):
             return self.data
         def command(self, sid, action):
             self.status(sid)
+            if action == 'request_code':
+                self.data.update(field='code', stage='code', message='Введите код подтверждения.')
+                return self.data
             self.data.update(field=None, stage='cancelled', message='Вход отменён.')
             return self.data
         def close(self):
@@ -69,6 +72,9 @@ def test_desktop_login_api_never_echoes_password_or_code_and_rejects_cross_origi
     status, body = post('/api/login/start', {'profile': 'alpha', 'method': 'password'})
     assert status == 200
     for value in ['demo_user', 'PRIVATE_DUMMY_PASSWORD', '123456']:
+        if value == '123456':
+            status, body = post('/api/login/request_code', {'id': 'test-session'})
+            assert status == 200 and json.loads(body)['data']['stage'] == 'code'
         status, body = post('/api/login/input', {'id': 'test-session', 'value': value})
         assert status == 200 and value not in body
     previous = list(service.values)

@@ -112,15 +112,27 @@ def test_modal_error_is_preserved_with_optional_screenshot(dispatch, tmp_path, m
         raise SendNotAttempted(original)
     monkeypatch.setattr(checker, 'open_chat_by_list', blocked)
     monkeypatch.setattr(checker, 'send_message', lambda *_a: pytest.fail('message sent despite modal'))
-    class Page:
-        def screenshot(self, *, path, **kwargs):
-            assert kwargs['timeout'] <= 3000
+    class Preview:
+        def set_content(self, html, **kwargs):
+            assert 'Network error' in html
+
+        def screenshot(self, **kwargs):
             if screenshot_fails:
-                raise RuntimeError('page closed')
-            from pathlib import Path
-            Path(path).write_bytes(b'\x89PNG\r\n\x1a\nimage')
+                raise RuntimeError('preview closed')
+            return b'\x89PNG\r\n\x1a\nimage'
+
+        def close(self):
+            pass
+
+    dialog = SimpleNamespace(count=lambda: 1, locator=lambda *_a: SimpleNamespace(count=lambda: 0),
+                             inner_text=lambda **_kw: 'Network error')
+    browser = SimpleNamespace(new_page=lambda **_kw: Preview())
+    page = SimpleNamespace(locator=lambda *_a: dialog, context=SimpleNamespace(browser=browser),
+                           screenshot=lambda **_kw: pytest.fail('private page captured'))
     summary = RunSummary('test', 1)
-    checker.process_target(Page(), Target('alice'), summary)
+    checker.process_target(page, Target('alice'), summary)
+    dialog.inner_text = lambda **_kw: 'Network error\nprivate chat'
+    assert checker.capture_notice(page, 'chat_blocked') is None
     result = summary.to_dict()['results'][0]
     assert result['reason'] == 'chat_blocked'
     assert 'Всплывающее окно' in result['error']
@@ -150,7 +162,10 @@ def test_adapter_exposes_unknown_delivery_and_explicit_review_clears_only_guard(
     guard.write_text(json.dumps({'status': 'unconfirmed'}))
     assert adapter.get_target_state('alice', 'alpha')['delivery_unconfirmed'] is True
     assert adapter.get_target_state('alice', 'alpha')['ready'] is False
-    assert adapter.reset_target_cooldown('alice', 'alpha') == (1, str(guard))
+    with pytest.raises(ValueError, match='проверьте чат'):
+        adapter.reset_target_cooldown('alice', 'alpha')
+    revision = adapter.get_target_state('alice', 'alpha')['guard_revision']
+    assert adapter.reset_target_cooldown('alice', 'alpha', reviewed_guard=revision) == (1, str(guard))
     assert not guard.exists()
 
 
@@ -230,3 +245,106 @@ def test_target_processing_does_not_contact_telegram_while_browser_is_open(dispa
     summary = RunSummary('test', 1)
     checker.process_target(object(), Target('alice'), summary)
     assert summary.success_count == 1 and summary.failed_count == 0
+
+
+@pytest.mark.parametrize('bad', ['{', '[]', '{}', '{"status":"sent","started_at":"nan"}'])
+def test_incomplete_guard_blocks_and_old_review_cannot_unlock_new_attempt(tmp_path, monkeypatch, bad):
+    adapter = ProjectAdapter(tmp_path)
+    folder = adapter._get_profile_state_dir('alpha') / 'target_send_guards'
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(checker, 'TARGET_GUARD_DIR', folder)
+    guard = checker.target_guard_path('alice')
+    guard.write_text(bad)
+    state = adapter.get_target_state('alice', 'alpha')
+    assert not state['ready'] and state['delivery_unconfirmed']
+    assert checker.target_delivery_unconfirmed('alice')
+    assert checker.acquire_target_send_guard('alice')[1]['reason'] == 'delivery_unconfirmed'
+    guard.write_text('{"status":"unconfirmed","started_at":123}')
+    with pytest.raises(ValueError, match='проверьте чат'):
+        adapter.reset_target_cooldown('alice', 'alpha', reviewed_guard=state['guard_revision'])
+    assert guard.exists()
+
+
+def test_connectivity_uses_tiktok_and_accepts_http_response(monkeypatch):
+    def head(request, timeout):
+        assert request.full_url == 'https://www.tiktok.com/' and request.get_method() == 'HEAD'
+        raise checker.urllib.error.HTTPError(request.full_url, 405, 'Method not allowed', {}, None)
+    monkeypatch.setattr(checker.urllib.request, 'urlopen', head)
+    assert checker.wait_for_internet()
+
+
+@pytest.mark.parametrize('flag', ['paused', 'stop_requested', 'dry_run'])
+def test_stop_during_navigation_or_original_check_mode_blocks_send(dispatch, monkeypatch, flag):
+    state = SimpleNamespace(dry_run=False)
+    monkeypatch.setattr(checker.control_store, 'load_state', lambda: state)
+    def open_chat(*args):
+        if flag != 'dry_run':
+            setattr(state, flag, True)
+        return True
+    monkeypatch.setattr(checker, 'open_chat_by_list', open_chat)
+    monkeypatch.setattr(checker, 'send_message', lambda *_a: pytest.fail('must not send'))
+    summary = RunSummary('test', 1, dry_run=flag == 'dry_run')
+    checker.process_target(object(), Target('alice'), summary)
+    assert summary.results[0].reason == flag
+    assert checker.final_run_status(summary) == ('skipped' if flag == 'dry_run' else 'stopped')
+    assert not checker.target_guard_path('alice').exists()
+
+
+def test_ack_and_skipped_is_partial():
+    summary = RunSummary('test', 2)
+    summary.add_result(target='a', success=True, confirmation='server_ack')
+    summary.add_result(target='b', success=False, skipped=True, reason='cooldown')
+    assert checker.final_run_status(summary) == 'partial'
+
+
+def test_recent_confirmation_matches_desktop_and_preflight_after_reset(tmp_path, monkeypatch, dispatch):
+    adapter = ProjectAdapter(tmp_path)
+    folder = adapter._get_profile_state_dir('alpha') / 'target_send_guards'
+    monkeypatch.setattr(checker, 'TARGET_GUARD_DIR', folder)
+    monkeypatch.setattr(checker, 'TARGET_SEND_GUARD_SECONDS', 300)
+    monkeypatch.setenv('TIKTOK_TARGET_GUARD_SECONDS', '300')
+    monkeypatch.setattr(checker.time, 'time', lambda: 1000)
+    checker.mark_target_guard_sent('alice')
+    state = adapter.get_target_state('alice', 'alpha', cooldown_hours=12)
+    assert not state['ready'] and state['cooldown_left_s'] == 300
+    summary = RunSummary('alpha', 1)
+    assert checker.ready_targets_for_run([Target('alice')], summary) == []
+    assert summary.results[0].reason == 'recent_guard'
+    monkeypatch.setattr(checker.time, 'time', lambda: 1300)
+    assert adapter.get_target_state('alice', 'alpha', cooldown_hours=12)['ready']
+    assert checker.ready_targets_for_run([Target('alice')], RunSummary('alpha', 1))
+
+
+@pytest.mark.parametrize('bad', ['not-a-time', 'nan', 'inf', '1e100', '-1'])
+def test_bad_send_time_blocks_only_affected_recipient(tmp_path, monkeypatch, bad):
+    adapter = ProjectAdapter(tmp_path)
+    folder = adapter._get_profile_state_dir('alpha')
+    monkeypatch.setattr(checker, 'store', checker.StateStore(folder, cooldown_hours=12))
+    monkeypatch.setattr(checker, 'TARGET_GUARD_DIR', folder / 'target_send_guards')
+    monkeypatch.setattr(checker, '_append_run_history', lambda *_a, **_kw: None)
+    stamp = folder / f'last_send_{safe_name_key("alice")}.txt'
+    stamp.write_text(bad)
+    state = adapter.get_target_state('alice', 'alpha')
+    assert not state['ready'] and state['delivery_unconfirmed']
+    summary = RunSummary('alpha', 2)
+    ready = checker.ready_targets_for_run([Target('alice'), Target('bob')], summary)
+    assert [t.name for t in ready] == ['bob']
+    assert summary.results[0].reason == 'delivery_unconfirmed'
+    with pytest.raises(ValueError, match='проверьте чат'):
+        adapter.reset_target_cooldown('alice', 'alpha')
+    adapter.reset_target_cooldown('alice', 'alpha', reviewed_guard=state['guard_revision'])
+    assert not stamp.exists()
+
+
+def test_old_ui_timestamp_and_streak_match_worker(tmp_path):
+    adapter = ProjectAdapter(tmp_path)
+    target = 'er\u200b.mine'
+    folder = adapter._get_profile_state_dir('alpha')
+    store = checker.StateStore(folder, cooldown_hours=12)
+    paths = adapter._iter_target_state_paths(target, 'alpha')
+    assert len(paths['stats']) == 3
+    paths['last_send'][2].write_text('123.5')
+    paths['stats'][2].write_text('17|2026-01-01')
+    state = adapter.get_target_state(target, 'alpha')
+    assert store.get_last_send_at(target) == state['last_send_at'] == 123.5
+    assert store.get_streak_count(target) == state['streak_count'] == 17

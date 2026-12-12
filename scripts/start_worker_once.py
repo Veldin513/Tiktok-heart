@@ -12,6 +12,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from yara_app.fileio import atomic_write_text, file_lock, read_json  # noqa: E402
 from yara_app.notifications import notify_worker_result  # noqa: E402
 from yara_app.project_adapter import ProjectAdapter  # noqa: E402
 
@@ -53,7 +54,9 @@ def system_uptime_seconds() -> int | None:
         try:
             import ctypes
 
-            return int(ctypes.windll.kernel32.GetTickCount64() // 1000)  # type: ignore[attr-defined]
+            ticks = ctypes.windll.kernel32.GetTickCount64
+            ticks.restype = ctypes.c_uint64
+            return ticks() // 1000
         except Exception:
             return None
     try:
@@ -69,51 +72,56 @@ def boot_session_id(uptime_seconds: int) -> str:
     return str(boot_started_at // 60)
 
 
-def boot_force_marker_path(adapter: ProjectAdapter) -> Path:
-    return adapter._get_profile_state_dir() / BOOT_FORCE_MARKER_NAME
+def boot_force_marker_path(adapter: ProjectAdapter, profile_key: str | None = None) -> Path:
+    return adapter._get_profile_state_dir(profile_key) / BOOT_FORCE_MARKER_NAME
 
 
-def boot_force_already_used(adapter: ProjectAdapter, session_id: str) -> bool:
-    path = boot_force_marker_path(adapter)
-    try:
-        marker = json.loads(path.read_text(encoding="utf-8-sig"))
-    except Exception:
-        return False
-    return str(marker.get("boot_session_id") or "") == session_id
-
-
-def mark_boot_force_used(adapter: ProjectAdapter, session_id: str, uptime_seconds: int) -> None:
-    path = boot_force_marker_path(adapter)
+def claim_boot_force(path: Path, session_id: str, uptime_seconds: int) -> bool:
     payload = {
         "boot_session_id": session_id,
         "used_at": time.time(),
         "uptime_s": uptime_seconds,
         "pid": os.getpid(),
     }
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    except OSError as exc:
-        print_lifecycle("boot_force_marker_write_failed", error=exc)
+    with file_lock(path):
+        missing = object()
+        marker = read_json(path, missing)
+        if marker is not missing:
+            if not isinstance(marker, dict) or not str(marker.get('boot_session_id', '')).isdecimal():
+                raise ValueError('Некорректная отметка запуска Windows')
+            if str(marker['boot_session_id']) == session_id:
+                return False
+            # Округление времени работы до секунд иногда сдвигает минуту загрузки.
+            if 'used_at' in marker and 'uptime_s' in marker:
+                previous_boot = float(marker['used_at']) - int(marker['uptime_s'])
+                if abs(previous_boot - (payload['used_at'] - uptime_seconds)) < 2:
+                    return False
+        atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
+        return True
 
 
-def configure_boot_force_environment(adapter: ProjectAdapter | None = None, *, force: bool = False) -> bool:
+def configure_boot_force_environment(adapter: ProjectAdapter | None = None, *, force: bool = False,
+                                     profile_key: str | None = None) -> bool:
+    os.environ.pop('WORKER_FORCE_SEND_ON_BOOT', None)
     window = boot_force_window_seconds()
     if window <= 0 and not force:
         return False
     uptime = system_uptime_seconds()
     if uptime is None:
-        if not force:
-            return False
-        uptime = 0
+        print_lifecycle("boot_force_skipped", reason="unknown_uptime")
+        return False
     if not force and uptime > window:
         return False
     session_id = boot_session_id(uptime)
     if adapter is not None:
-        if boot_force_already_used(adapter, session_id):
+        try:
+            claimed = claim_boot_force(boot_force_marker_path(adapter, profile_key), session_id, uptime)
+        except (OSError, ValueError, TypeError, OverflowError) as exc:
+            print_lifecycle("boot_force_skipped", reason="marker_unavailable", error=type(exc).__name__)
+            return False
+        if not claimed:
             print_lifecycle("boot_force_skipped", reason="already_used", uptime_s=uptime, window_s=window)
             return False
-        mark_boot_force_used(adapter, session_id, uptime)
     os.environ["WORKER_FORCE_SEND_ON_BOOT"] = "1"
     print_lifecycle(
         "boot_force_enabled",
@@ -141,8 +149,10 @@ def wait_for_near_cooldown(adapter: ProjectAdapter, queue: dict, *, sleep=time.s
         delay_s=delay,
         grace_s=grace_seconds,
     )
+    # Ждём один раз и проверяем тот же профиль, даже если изменился выбор в окне.
     sleep(delay)
-    refreshed = adapter.queue_snapshot()
+    key = queue.get('profile_key')
+    refreshed = adapter.queue_snapshot(key) if key else adapter.queue_snapshot()
     print_lifecycle(
         "cooldown_recheck",
         ready_count=refreshed.get("ready_count"),
@@ -198,6 +208,8 @@ def main() -> int:
     parser.add_argument("--boot-force", action="store_true", help="force one cooldown bypass for a Windows startup task")
     args = parser.parse_args()
 
+    # Самотест из окна диагностики должен завершиться до ensure_runtime_files(),
+    # чтобы показать отсутствие настроек без создания новых файлов.
     if args.diagnostic_only:
         if not args.self_test or not args.no_browser:
             parser.error('--diagnostic-only requires --self-test --no-browser')
@@ -219,8 +231,24 @@ def main() -> int:
         print_lifecycle("self_test_finished", ok=result.get("ok"))
         return 0 if result.get("ok") else 2
 
+    state = adapter.get_control_state()
+    return start_scheduled(adapter, state, boot_request=args.boot_force)
+
+
+def start_scheduled(adapter, original, *, boot_request=False, can_wait=True):
+    os.environ.pop('WORKER_FORCE_SEND_ON_BOOT', None)
+    key = original.get('active_profile')
+
+    def changed(state):
+        return any(state.get(field) != original.get(field)
+                   for field in ('active_profile', 'schedule_cancelled_at', 'dry_run'))
+
     status = adapter.get_worker_status()
     state = adapter.get_control_state()
+    if changed(state):
+        print_lifecycle('skip_schedule_changed')
+        return 0
+
     def resume_queue():
         resume = getattr(adapter, 'resume_worker_queue', None)
         if resume:
@@ -239,11 +267,11 @@ def main() -> int:
         print_lifecycle('skip_control_flag', paused=bool(state.get('paused')), stop_requested=bool(state.get('stop_requested')))
         return 0
     active = next((profile for profile in adapter.get_profiles() if profile.key == state.get('active_profile')), None)
-    if active is not None and not active.enabled:
+    if active is None or not active.enabled:
         resume_queue()
         print_lifecycle('skip_profile_disabled')
         return 0
-    profile_root = adapter._bot_profile_root()
+    profile_root = adapter._bot_profile_root(key)
     if (profile_root / 'state' / 'session_import_required.json').exists():
         print_lifecycle('skip_session_import_required')
         report_blocked('session_import_required')
@@ -261,20 +289,32 @@ def main() -> int:
         print_lifecycle('skip_auth_backoff', seconds_left=backoff_left)
         report_blocked('auth_backoff')
         return 0
-    queue = adapter.queue_snapshot()
+    queue = adapter.queue_snapshot(key)
+    if queue.get('duplicate_targets'):
+        print_lifecycle('skip_duplicate_targets')
+        report_blocked('duplicate_targets')
+        return 0
     if int(queue.get('target_count') or 0) == 0:
         print_lifecycle('skip_no_targets')
         report_blocked('no_targets')
         return 0
+    if queue.get('unconfirmed_count') == queue['target_count']:
+        print_lifecycle('skip_delivery_unconfirmed')
+        report_blocked('delivery_unconfirmed')
+        return 0
     # Only the explicit sign-in task may bypass cooldown. A recovery tick after
     # a recent reboot must still honour the user's disabled startup setting.
-    boot_force = configure_boot_force_environment(adapter, force=True) if args.boot_force else False
-    if not boot_force:
-        queue, _waited_for_cooldown = wait_for_near_cooldown(adapter, queue)
+    boot_force = boot_request and configure_boot_force_environment(adapter, force=True, profile_key=key)
+    if not boot_force and can_wait:
+        queue, waited = wait_for_near_cooldown(adapter, queue)
+        if waited:
+            # Пока таймер ждал, могли остановить всё, выйти из TikTok или сменить профиль.
+            return start_scheduled(adapter, original, can_wait=False)
     if not boot_force and int(queue.get("target_count") or 0) > 0 and int(queue.get("ready_count") or 0) == 0:
-        resume_queue()
         if int(queue.get('cooldown_count') or 0) < int(queue.get('target_count') or 0):
             report_blocked('delivery_unconfirmed')
+        else:
+            resume_queue()
         wait_seconds = int(queue.get("next_send_in_s") or 0)
         print_lifecycle("skip_all_cooldown", target_count=queue.get("target_count"), next_ready_in_s=wait_seconds)
         try:
@@ -286,11 +326,21 @@ def main() -> int:
         return 0
 
     try:
-        started = adapter.start_worker()
+        # Успех здесь означает запуск процесса или приём заявки в очередь.
+        # Подтверждение TikTok появится позже в отчёте конкретного профиля.
+        with file_lock(adapter.control_dir / 'worker_launch'):
+            latest = adapter.get_control_state()
+            if changed(latest) or latest.get('paused') or latest.get('stop_requested'):
+                print_lifecycle('skip_schedule_changed')
+                return 0
+            started = adapter.start_profile_worker(key)
     except Exception:
         report_blocked('worker_start_failed')
         raise
-    print_lifecycle("worker_started", pid=started.pid)
+    if started.queued:
+        print_lifecycle('worker_queued', position=started.queue_position)
+    else:
+        print_lifecycle("worker_started", pid=started.pid)
     return 0
 
 

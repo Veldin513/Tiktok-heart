@@ -6,6 +6,8 @@ import socket
 import threading
 from pathlib import Path
 
+import pytest
+
 import app_shell.server as server
 from yara_app.project_adapter import ProjectAdapter
 
@@ -14,6 +16,33 @@ class FakeRequest:
     def __init__(self, payload: bytes, content_length: str | None = None) -> None:
         self.headers = {"Content-Length": content_length or str(len(payload))}
         self.rfile = io.BytesIO(payload)
+
+
+@pytest.mark.parametrize('normalize', [True, False])
+def test_shared_text_rejects_stale_editor_before_backup(tmp_path, normalize):
+    adapter = ProjectAdapter(tmp_path)
+    adapter.save_message_pool_text_raw('one\n# original')
+    handler = object.__new__(server.AppShellHandler)
+    handler.adapter = adapter
+    results = []
+    handler._send_json = lambda payload: results.append(payload['data'])
+    stale = adapter.get_message_pool_snapshot()
+    assert stale['stats']['count'] == 1
+    other_window = ProjectAdapter(tmp_path)
+    other_window.save_message_pool_text_raw('one\n# updated')
+    payload = {'text': 'two\ntwo', 'normalize': normalize, 'backup': True}
+    with pytest.raises(ValueError):
+        handler._handle_message_pool(payload)
+    with pytest.raises(ValueError, match='измен'):
+        handler._handle_message_pool({**payload, 'revision': stale['revision']})
+    assert adapter.get_message_pool_text() == 'one\n# updated\n'
+    assert not list((tmp_path / 'backups/message_pool').glob('*.txt'))
+    revision = adapter.get_message_pool_snapshot()['revision']
+    handler._handle_message_pool({**payload, 'revision': revision})
+    assert results[-1]['revision'] == adapter.get_message_pool_snapshot()['revision'] != revision
+    assert adapter.get_message_pool_text() == ('two\n' if normalize else 'two\ntwo\n')
+    backup, = (tmp_path / 'backups/message_pool').glob('*.txt')
+    assert backup.read_text(encoding='utf-8') == 'one\n# updated\n'
 
 
 def test_read_json_body_accepts_only_complete_json_objects() -> None:

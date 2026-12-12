@@ -14,9 +14,13 @@ const state = {
   refreshInFlight: false,
   refreshQueued: false,
   refreshQueuedFull: false,
+  refreshQueuedFresh: false,
+  workerWatch: null,
   lastLiveAt: 0,
   activeQueue: null,
   activeView: "overview",
+  // У редактора, разового запуска и диагностики свой выбор профиля.
+  // Расписание читает active_profile на сервере. Его меняет действие set_active.
   selectedProfileKey: null,
   launchProfileKey: null,
   diagnosticProfileKey: null,
@@ -24,19 +28,36 @@ const state = {
   diagnosticBusy: false,
   diagnosticReport: null,
   diagnosticHistory: [],
+  diagnosticHistoryRequest: 0,
+  diagnosticHistoryError: "",
+  diagnosticHistoryLimit: 5,
   homeReadiness: null,
   homeQueue: null,
+  pendingHomeLaunches: new Set(),
   messageScope: "",
   messageRevision: null,
+  messageRequest: 0,
   homeRequest: 0,
   messageLoaded: false,
   messageDirty: false,
   currentLogPath: "",
+  logRequest: 0,
+  logProfile: null,
+  logSource: "worker_stdout",
+  logQuery: "",
   logSearchTimer: null,
   selectedBrowserProfile: null,
+  browserRequest: 0,
+  browserSelection: null,
+  loginProfile: null,
+  loginInProgress: false,
   scheduleSaveInFlight: false,
+  scheduleDirty: false,
   fullDiagnosticsLoaded: false,
   telegramLoaded: false,
+  telegramBusy: false,
+  telegramRevision: null,
+  telegramDirty: false,
   uiMode: (() => {
     try {
       return localStorage.getItem("tiktok-heart-ui-mode") || "simple";
@@ -51,6 +72,12 @@ const $$ = (selector) => Array.from(document.querySelectorAll(selector));
 
 function toast(message) {
   const node = $("#toast");
+  if ($("#confirm-dialog")?.open) {
+    // Под затемнением уведомление может исчезнуть раньше, чем его увидят.
+    node._pendingMessage = message;
+    return;
+  }
+  delete node._pendingMessage;
   node.textContent = message;
   node.classList.add("show");
   clearTimeout(node._timer);
@@ -165,29 +192,39 @@ function scheduleNextRunTimestamp(schedule = {}) {
   return Number.isFinite(value) ? value : null;
 }
 
+function scheduleState(schedule = {}) {
+  if (schedule.error || schedule.available === false || schedule.state === "unknown" || schedule.installed == null) return "unknown";
+  return schedule.installed && schedule.enabled !== false ? "enabled" : "disabled";
+}
+
+function scheduleStatusLabel(schedule) {
+  return {unknown: "Нет данных", enabled: "Включён", disabled: "Выключен"}[scheduleState(schedule)];
+}
+
 function scheduleIsStale(schedule = {}) {
+  if (scheduleState(schedule) !== "enabled" || !schedule.every_12_hours) return false;
   if (schedule.next_run_stale) return true;
-  if (!schedule.installed || schedule.enabled === false || !schedule.every_12_hours) return false;
   const nextRun = scheduleNextRunTimestamp(schedule);
   return nextRun !== null && nextRun < Date.now() - 60000;
 }
 
 function scheduleKind(schedule = {}) {
-  if (!schedule.installed) return "warn";
-  if (scheduleIsStale(schedule)) return "warn";
+  if (scheduleState(schedule) !== "enabled" || scheduleIsStale(schedule)) return "warn";
   return "ok";
 }
 
 function scheduleShortLabel(schedule = {}) {
-  if (!schedule.installed) return "выключен";
-  if (scheduleIsStale(schedule)) return "проверить";
-  return compactDateTime(schedule.next_run_time) || "включён";
+  if (scheduleState(schedule) !== "enabled") return scheduleStatusLabel(schedule);
+  if (scheduleIsStale(schedule)) return "Проверьте время";
+  return compactDateTime(schedule.next_run_time) || "Включён";
 }
 
 function scheduleMetaLabel(schedule = {}) {
+  if (scheduleState(schedule) === "unknown") return "Состояние задач не удалось прочитать";
   if (!schedule.installed) return "ручной режим";
-  if (scheduleIsStale(schedule)) return "дата в прошлом · пересохрани";
-  const trigger = schedule.at_startup ? "старт ПК" : "ручной режим";
+  if (schedule.enabled === false) return "Задачи Windows отключены";
+  if (scheduleIsStale(schedule)) return "Дата в прошлом. Сохраните расписание заново.";
+  const trigger = schedule.at_logon ? "при входе в Windows" : schedule.at_startup ? "при запуске Windows" : "без запуска при входе";
   const repeat = schedule.every_12_hours ? "повтор 12 ч" : "без повтора";
   return `${trigger} · ${repeat}`;
 }
@@ -218,12 +255,27 @@ function badgeKind(status) {
   return "";
 }
 
+const pendingEffects = new WeakMap();
 function flashChange(node) {
   if (!node) return;
-  node.classList.remove("changed");
-  window.requestAnimationFrame(() => {
+  const pending = pendingEffects.get(node);
+  if (pending) {
+    window.cancelAnimationFrame(pending.frame);
+    window.clearTimeout(pending.timer);
+  }
+  if (node.classList.contains("changed")) {
+    node.classList.remove("changed");
+    // Let the browser finish the old animation before a fast profile switch.
+    getComputedStyle(node).animationName;
+  }
+  const effect = {};
+  pendingEffects.set(node, effect);
+  effect.frame = window.requestAnimationFrame(() => {
     node.classList.add("changed");
-    window.setTimeout(() => node.classList.remove("changed"), 560);
+    effect.timer = window.setTimeout(() => {
+      node.classList.remove("changed");
+      pendingEffects.delete(node);
+    }, 560);
   });
 }
 
@@ -247,7 +299,7 @@ function applyTheme(theme) {
 }
 
 function isAdvancedView(view) {
-  return ["services", "logs"].includes(view);
+  return view === "logs";
 }
 
 function applyUiMode(mode) {
@@ -298,22 +350,42 @@ function renderDiagnostics(diag) {
   renderHealthSignals((diag.health || {}).signals || []);
   renderRecommendations(diag.health || {});
   renderSelectors(diag);
-  renderBrowser(diag.browser_profile || {});
-  const selectedBotProfile = $("#bot-profile")?.value || "";
-  const browser = diag.browser_profile || {};
-  if (selectedBotProfile && browser.profile_key && selectedBotProfile !== browser.profile_key) {
-    loadSelectedBrowserProfile().catch((error) => toast(error.message));
-  }
-  if (!state.messageDirty && !state.messageScope) {
-    renderMessagesStats(diag.message_pool_details || {});
-  }
+  loadSelectedBrowserProfile(diag.browser_profile).catch((error) => toast(error.message));
   renderProfiles(diag);
   renderDiagnosticsPanel(diag);
   renderOverviewSummary(diag);
 }
 
+function watchDisplayedWorker(diag) {
+  const worker = diag.worker_queue?.current || diag.worker;
+  const stop = $('[data-action="stop_worker"]');
+  const running = Boolean(diag.worker_queue?.current || diag.worker?.running);
+  if (stop) stop.hidden = !running;
+  if (!running || !worker?.pid) {
+    state.workerWatch = null;
+    return;
+  }
+  const id = `${worker.pid}:${worker.started_at ?? ""}`;
+  if (state.workerWatch?.id === id) return;
+  const watch = {id};
+  state.workerWatch = watch;
+  // Один запрос ждёт выхода процесса в Windows. Быстрый пропуск тоже завершает ожидание.
+  const query = new URLSearchParams({pid: worker.pid, started_at: worker.started_at ?? ""});
+  api(`/api/worker-exit?${query}`, {timeoutMs: 2 * 60 * 60 * 1000 + 10000})
+    .then(result => {
+      if (state.workerWatch !== watch || !result?.changed) return;
+      return refresh({fresh: true, silent: true});
+    })
+    .catch(() => {
+      // При потере связи следующий обычный запрос заново проверит состояние.
+      if (state.workerWatch === watch) state.workerWatch = null;
+    });
+}
+
 function renderLiveStatus(diag, options = {}) {
-  renderWorkerQueue(diag.worker_queue || {});
+  watchDisplayedWorker(diag);
+  renderTelegramControls(diag);
+  renderWorkerQueue(diag.worker_queue || {}, Boolean(diag.state?.stop_requested));
   renderProfileRunControls(diag);
   renderProfileLoginShortcut(diag);
   const worker = diag.worker || {};
@@ -331,18 +403,19 @@ function renderLiveStatus(diag, options = {}) {
     renderHealth(health);
   }
 
+  const waitingForSchedule = scheduleKind(schedule) === "ok";
   setPill(
     "#worker-pill",
-    worker.running ? "Отправка выполняется" : (schedule.installed ? "Ожидаем расписание" : "Ручной запуск"),
-    worker.running || schedule.installed ? "ok" : "info",
+    worker.running ? "Отправка выполняется" : (waitingForSchedule ? "Ожидаем расписание" : "Отправка не запущена"),
+    worker.running || waitingForSchedule ? "ok" : "info",
   );
   setPill(
     "#telegram-pill",
-    telegram.running ? `Telegram запущен · PID ${telegram.pid}` : (diag.telegram_ready ? "Telegram готов" : "Telegram не настроен"),
+    telegram.running ? "Бот включён" : (diag.telegram_ready ? "Бот выключен" : "Telegram не настроен"),
     telegram.running ? "ok" : "info",
   );
   setPill("#browser-pill", browser.default_profile_exists ? "Профиль Chromium готов" : "Профиль Chromium пуст", browser.default_profile_exists ? "ok" : "warn");
-  setPill("#schedule-pill", schedule.installed ? `Автозапуск · ${scheduleShortLabel(schedule)}` : "Автозапуск выключен", scheduleKind(schedule));
+  setPill("#schedule-pill", `Автозапуск · ${scheduleShortLabel(schedule)}`, scheduleKind(schedule));
 
   $("#dry-run-button").textContent = appState.dry_run ? "DRY RUN" : "LIVE";
   $("#dry-run-button").classList.toggle("danger", Boolean(appState.dry_run));
@@ -360,7 +433,7 @@ function renderLiveStatus(diag, options = {}) {
   setText("#schedule-value", scheduleShortLabel(schedule));
   const scheduleValue = $("#schedule-value");
   const scheduleStale = scheduleIsStale(schedule);
-  if (scheduleValue) scheduleValue.title = scheduleStale
+  if (scheduleValue) scheduleValue.title = scheduleState(schedule) !== "enabled" ? "" : scheduleStale
     ? `Просрочено: ${schedule.next_run_time || ""}`
     : (schedule.next_run_time || "");
   setText("#schedule-card-meta", scheduleMetaLabel(schedule));
@@ -383,9 +456,7 @@ function renderLiveStatus(diag, options = {}) {
   ].join("\n");
 
   renderSchedule(schedule);
-  if (options.full || Array.isArray(diag.recent_worker_stdout) || Array.isArray(diag.recent_launcher_log)) {
-    renderLogs(diag);
-  }
+
   if (options.full || diag.health || Array.isArray(diag.run_history)) {
     renderFocusPanel(diag);
   }
@@ -457,8 +528,9 @@ function renderRecommendations(health) {
 }
 
 function messageStatsFromText(raw) {
-  const normalized = String(raw || "").replaceAll("\r\n", "\n");
-  const lines = normalized.split("\n");
+  // Match ProjectAdapter._message_pool_stats_from_text (Python splitlines, len and round).
+  const lines = String(raw || "").split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/);
+  if (lines.at(-1) === "") lines.pop();
   const messages = [];
   let blankLines = 0;
   let commentLines = 0;
@@ -477,7 +549,9 @@ function messageStatsFromText(raw) {
   }
 
   const unique = Array.from(new Set(messages));
-  const lengths = unique.map((item) => item.length);
+  const lengths = unique.map((item) => Array.from(item).length);
+  const average = lengths.length ? lengths.reduce((total, item) => total + item, 0) / lengths.length : 0;
+  const rounded = Math.round(average);
   return {
     exists: true,
     count: unique.length,
@@ -488,8 +562,8 @@ function messageStatsFromText(raw) {
     duplicate_count: messages.length - unique.length,
     blank_lines: blankLines,
     comment_lines: commentLines,
-    max_length: lengths.length ? Math.max(...lengths) : 0,
-    avg_length: lengths.length ? Math.round(lengths.reduce((total, item) => total + item, 0) / lengths.length) : 0,
+    max_length: lengths.reduce((max, value) => Math.max(max, value), 0),
+    avg_length: rounded - average === 0.5 && rounded % 2 ? rounded - 1 : rounded,
     sample: unique.slice(0, 8),
   };
 }
@@ -513,89 +587,260 @@ function renderMessagesStats(stats = {}) {
   const sampleBox = $("#message-sample");
   if (!sampleBox) return;
   const sample = Array.isArray(stats.sample) ? stats.sample : [];
-  const visible = sample.length ? sample : ["Нет сохранённых сообщений"];
+  const visible = sample.length ? sample : ["В наборе пока нет сообщений"];
   sampleBox.innerHTML = visible.map((item) => `<div class="list-item">${escapeHtml(item)}</div>`).join("");
 }
 
-async function loadMessages(force = false) {
-  if (state.messageLoaded && !force) return;
-  if (state.messageDirty && !force) return;
-  const editor = $("#message-editor");
-  if (!editor) return;
+async function selectMessageScope(scope) {
+  const selector = $("#message-scope");
+  if (selector.disabled) {
+    toast("Дождитесь сохранения текста.");
+    return false;
+  }
+  if (!Array.from(selector.options).some(option => option.value === scope)) {
+    toast("Профиль недоступен. Обновите список профилей.");
+    return false;
+  }
+  if (scope !== state.messageScope) {
+    if (state.messageDirty && !await confirmAction({title: "Текст не сохранён", message: "Перейти к другому профилю и убрать несохранённые изменения?", confirmLabel: "Перейти"})) {
+      selector.value = state.messageScope;
+      return false;
+    }
+    state.messageScope = scope;
+    state.messageLoaded = false;
+    state.messageDirty = false;
+    state.messageRevision = null;
+  }
+  selector.value = scope;
+  return true;
+}
+
+function setMessageControls(busy) {
+  $("#message-scope").disabled = busy;
+  for (const id of ["editor", "save", "normalize", "backup", "use-shared"]) {
+    $("#message-" + id).disabled = busy || !state.messageLoaded;
+  }
+}
+
+async function loadMessages() {
+  if (state.messageLoaded || state.messageDirty) return;
   const scope = state.messageScope;
-  const data = await api(scope ? `/api/profile-messages?profile_key=${encodeURIComponent(scope)}` : "/api/message-pool");
-  if (scope !== state.messageScope) return;
-  editor.value = data.text || "";
-  state.messageLoaded = true;
-  state.messageDirty = false;
-  $("#message-save").disabled = false;
-  state.messageRevision = data.revision || null;
-  renderMessagesStats(data.stats || messageStatsFromText(data.text || ""));
+  const request = ++state.messageRequest;
+  setMessageControls(false);
+  $("#message-editor").value = "";
+  $("#message-editor-state").textContent = "Загрузка…";
+  $("#message-source-hint").textContent = "";
   $("#message-use-shared").hidden = !scope;
   $("#message-backup").hidden = Boolean(scope);
+  renderMessagesStats();
+  try {
+    const data = await api(scope ? `/api/profile-messages?profile_key=${encodeURIComponent(scope)}` : "/api/message-pool");
+    if (request !== state.messageRequest || scope !== state.messageScope) return;
+    displayMessages(data);
+    setMessageControls(false);
+  } catch (error) {
+    if (request !== state.messageRequest || scope !== state.messageScope) return;
+    $("#message-editor-state").textContent = "Не удалось загрузить текст. Откройте раздел ещё раз.";
+    throw error;
+  }
+}
+
+function displayMessages(data) {
+  const scope = state.messageScope;
+  $("#message-editor").value = data.text || "";
+  state.messageLoaded = true;
+  state.messageDirty = false;
+  state.messageRevision = data.revision || null;
+  renderMessagesStats(data.stats?.count != null ? data.stats : messageStatsFromText(data.text || ""));
   $("#message-source-hint").textContent = scope
     ? (data.source === "personal" ? "У этого профиля свой текст. Остальные профили не изменятся."
        : "Пока используется общий набор. Сохраните здесь свой текст для этого профиля.")
-    : "Общий набор используют профили без своего текста. Каждое сообщение — с новой строки.";
+    : "Этот набор используют все профили без своего текста.";
   $("#message-editor-state").textContent = "Загружено";
 }
 
 function renderProfileSelectors(diag) {
-  const profiles = diag.profiles?.items || [];
-  if (!profiles.length) return;
+  const profiles = diag.profiles?.items;
+  if (!Array.isArray(profiles)) return;
   const options = profiles.map(p => `<option value="${escapeHtml(p.key)}">${escapeHtml(p.label || p.key)}</option>`).join("");
   const launch = $("#launch-profile");
   if (launch.dataset.options !== options) { launch.innerHTML = options; launch.dataset.options = options; }
-  if (!profiles.some(p => p.key === state.launchProfileKey)) state.launchProfileKey = diag.state?.active_profile || profiles[0].key;
-  launch.value = state.launchProfileKey;
+  launch.disabled = !profiles.length;
   const messages = $("#message-scope");
   if (messages.dataset.options !== options) {
     messages.innerHTML = '<option value="">Общий набор сообщений</option>' + options;
     messages.dataset.options = options;
+    if (state.messageScope && !profiles.some(p => p.key === state.messageScope)) {
+      const removed = new Option("Профиль больше недоступен", state.messageScope);
+      removed.disabled = true;
+      messages.add(removed);
+    }
     messages.value = state.messageScope;
   }
-  const tg = $("#home-telegram");
-  tg.dataset.action = diag.telegram_bot?.running ? "stop_telegram" : "start_telegram";
-  tg.textContent = diag.telegram_bot?.running ? "Выключить Telegram" : "Включить Telegram";
-  tg.disabled = !diag.telegram_bot?.running && diag.telegram_ready === false;
   setText("#home-profile-count", `Профилей: ${diag.profiles?.total ?? profiles.length}`);
+  if (!profiles.length) {
+    ++state.homeRequest;
+    state.launchProfileKey = null;
+    clearHomeProfile("Создайте профиль в разделе «Профили и очередь».");
+    setPlainText("#home-readiness", "Нет профилей");
+    setPlainText("#home-schedule-profile", "Профиль не выбран");
+    setPlainText("#home-queue-status", "");
+    return;
+  }
+  if (!profiles.some(p => p.key === state.launchProfileKey)) {
+    state.launchProfileKey = profiles.find(p => p.key === diag.state?.active_profile)?.key || profiles[0].key;
+    clearHomeProfile();
+  }
+  launch.value = state.launchProfileKey;
   const scheduled = profiles.find(p => p.active);
   setText("#home-schedule-profile", scheduled?.key === state.launchProfileKey ? "Для выбранного профиля" : `Для профиля: ${scheduled?.label || diag.state?.active_profile || "не выбран"}`);
   const queue = diag.worker_queue || {};
   const waiting = (queue.waiting || []).find(p => p.profile === state.launchProfileKey);
   const held = (queue.awaiting_login || []).find(p => p.profile === state.launchProfileKey);
-  setText("#home-queue-status", waiting ? `В очереди: место ${waiting.position}` : held ? "Заявка сохранена до входа и продолжения" : queue.current ? `Сейчас работает: ${queue.current.label || queue.current.profile}` : "Очередь свободна");
+  setText("#home-queue-status", queue.error ? "Проверьте очередь в диагностике"
+    : diag.state?.stop_requested ? "Остановка ещё не завершена"
+    : queue.paused ? "Очередь на паузе"
+    : waiting ? `В очереди: место ${waiting.position}`
+    : held ? "Заявка сохранена до входа и продолжения"
+    : queue.current ? `Сейчас работает: ${queue.current.label || queue.current.profile}`
+    : queue.waiting?.length ? `Ожидают запуска: ${queue.waiting.length}`
+    : "Очередь свободна");
+}
+
+function clearHomeProfile(error = "") {
+  state.homeQueue = null;
+  state.homeReadiness = error ? {key: state.launchProfileKey, kind: "warn", label: "Не удалось проверить"} : null;
+  setText("#home-protection", error ? "Защита: не удалось проверить" : "Защита: проверяется…");
+  setPlainText("#home-last-result", error ? "Нет данных о запуске" : "Загрузка…");
+  $("#home-last-result").className = "";
+  for (const id of ["home-last-meta", "home-notification", "home-current-state"]) setPlainText("#" + id, "");
+  const launch = $("#launch-selected");
+  launch.disabled = true;
+  launch.removeAttribute("aria-busy");
+  $("#home-next-step").hidden = true;
+  delete $("#home-current-state").dataset.running;
+  launch.textContent = "Запустить";
+  delete launch.dataset.launchRevision;
+  setPlainText("#launch-readiness", error || "Загрузка…");
+  renderHomeQueue();
+  renderHealth({});
+}
+
+function notificationSummary(report) {
+  if (!report) return "";
+  if (["disabled", "not_configured"].includes(report.reason)) return "Уведомления Telegram выключены или не настроены";
+  let text = report.ok ? "Итог передан в Telegram" : "Итог не дошёл в Telegram. Повторной отправки в TikTok не было.";
+  if (report.sent_count && report.failed_count) {
+    text = `Итог передан в Telegram частично. Получили отчёт: ${report.sent_count} из ${report.sent_count + report.failed_count}.`;
+  }
+  const photos = report.photos;
+  if (photos?.failed_count) text += photos.sent_count
+    ? ` Доставлено фото: ${photos.sent_count} из ${photos.sent_count + photos.failed_count}.` : " Фото не дошло.";
+  return text;
+}
+
+function renderHomeReadiness(data, { queue, paused, stopping, dryRun, waiting }) {
+  const key = state.launchProfileKey;
+  let { label, kind, action } = data.readiness;
+  let hint = data.scheduled ? "Профиль расписания" : "Разовый запуск не меняет расписание";
+  if (queue.error || stopping) {
+    label = queue.error ? "Ошибка очереди" : "Остановка";
+    kind = "warn";
+    action = null;
+    hint = queue.error || "Дождитесь завершения остановки.";
+  } else if (paused) {
+    label = "Общая пауза";
+    kind = "warn";
+    action = "queue";
+    hint = "Возобновить работу можно в очереди";
+  } else if (data.worker_running || waiting) {
+    label = data.worker_running ? (dryRun ? "Идёт проверка" : "Идёт отправка") : "В очереди";
+    kind = "info";
+    action = null;
+  } else if (kind !== "ok") {
+    hint = dryRun ? "Проверка без отправки" : "";
+  } else if (dryRun) {
+    label = "Режим проверки";
+    kind = "warn";
+    hint = "Сообщения не отправляются";
+  }
+  state.homeReadiness = { key, kind, label };
+  renderHealth({});
+  setPlainText("#launch-readiness", hint);
+  const shortcut = $("#home-next-step");
+  const caption = { browser: "Открыть вход", profiles: "Открыть профиль", queue: "К очереди" }[action];
+  shortcut.hidden = !caption;
+  shortcut.dataset.destination = action || "";
+  shortcut.textContent = caption || "";
+}
+
+function openHomeDestination(destination) {
+  const key = state.launchProfileKey;
+  if (destination === "browser") {
+    if (state.loginInProgress) { toast("Сначала завершите или отмените вход."); return; }
+    const select = $("#bot-profile");
+    if (!Array.from(select.options).some(option => option.value === key)) {
+      toast("Профиль недоступен. Обновите список профилей.");
+      return;
+    }
+    select.value = key;
+    activateView("browser");
+    loadSelectedBrowserProfile().catch(error => toast(error.message));
+    return;
+  }
+  state.selectedProfileKey = key;
+  activateView("profiles");
+  renderProfiles(state.diagnostics || {});
+  if (destination === "profiles") {
+    $("#profiles-list .selected")?.scrollIntoView({ block: "nearest" });
+  } else {
+    $(".profile-queue-panel").scrollIntoView({ block: "nearest" });
+  }
+}
+
+function markPendingLaunch(button) {
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  button.textContent = button.dataset.dryRun === "true" ? "Запускаем проверку…" : "Запускаем…";
 }
 
 async function loadHomeProfile() {
   const key = state.launchProfileKey;
   if (!key) return;
+  // При быстром переключении профилей старый ответ может прийти последним.
+  // Номер запроса нужен и при возврате к тому же профилю.
   const request = ++state.homeRequest;
   try {
     const data = await api(`/api/profile-overview?profile_key=${encodeURIComponent(key)}&compact=1`);
     if (request !== state.homeRequest || key !== state.launchProfileKey) return;
-    $("#launch-readiness").textContent = data.readiness.kind !== "ok" ? ({browser: "Проверьте вход в разделе «Браузер»", profiles: "Откройте профиль и проверьте адресата"})[data.readiness.action] || "Откройте диагностику для подробностей" : data.scheduled ? "Используется в расписании" : "Разовый запуск; профиль расписания не меняется";
-    state.homeReadiness = {key, ...data.readiness, details: `${data.label}. Это локальная готовность профиля; подробные проверки — в диагностике.`};
-    renderHealth({});
+    const previous = state.homeReadiness;
+    const previousResult = $("#home-last-result").textContent;
+    const previousQueue = state.homeQueue;
     const queue = state.diagnostics?.worker_queue || {};
-    const paused = Boolean(state.diagnostics?.state?.paused);
-    const dryRun = Boolean(state.diagnostics?.state?.dry_run);
-    if (paused || dryRun) {
-      state.homeReadiness = {key, kind: "warn", label: paused ? "Общая пауза" : "Режим проверки"};
-      renderHealth({});
-      $("#launch-readiness").textContent = paused ? "Снимите паузу в управлении для продолжения" : "Проверка без настоящей отправки";
-    }
+    const stopping = Boolean(state.diagnostics?.state?.stop_requested);
+    const paused = Boolean(state.diagnostics?.state?.paused || queue.paused);
+    const dryRun = Boolean(data.dry_run ?? state.diagnostics?.state?.dry_run);
+    $("#launch-selected").dataset.launchRevision = data.launch_revision || "";
+    $("#launch-selected").dataset.dryRun = String(dryRun);
     const waiting = (queue.waiting || []).find(p => p.profile === key);
     const held = (queue.awaiting_login || []).find(p => p.profile === key);
-    $("#launch-selected").disabled = data.readiness.kind !== "ok" || paused || Boolean(waiting) || Boolean(data.worker_running);
-    $("#launch-selected").textContent = data.worker_running ? "Отправляется…" : waiting ? `В очереди · №${waiting.position}` : held ? "Продолжить" : queue.current ? "В очередь" : dryRun ? "Запустить проверку" : "Запустить";
+    renderHomeReadiness(data, { queue, paused, stopping, dryRun, waiting });
+    $("#launch-selected").removeAttribute("aria-busy");
+    $("#launch-selected").disabled = data.readiness.kind !== "ok" || stopping || paused || Boolean(queue.error || waiting || data.worker_running);
+    $("#launch-selected").textContent = stopping ? "Остановка…" : data.worker_running ? (dryRun ? "Проверка…" : "Отправляется…")
+      : waiting ? `В очереди · №${waiting.position}` : held ? "Продолжить" : queue.current || queue.waiting?.length ? "В очередь"
+      : dryRun ? "Запустить проверку" : "Запустить";
+    if (state.pendingHomeLaunches.has(key) && !stopping) markPendingLaunch($("#launch-selected"));
     state.homeQueue = data.queue || {};
     setText("#home-protection", data.browser?.protection_error ? "Защита: нужна проверка" : data.browser?.protected ? "Защита: включена" : "Защита: не включена");
     renderHomeQueue();
     const result = data.run?.outcome;
     const run = data.run || {};
     const at = Number(run.completed_at || run.updated_at || 0);
-    const reason = run.reason || run.summary?.results?.find(item => item.success === false)?.reason || "";
+    const results = run.summary?.results || [];
+    const reason = run.reason || results.find(item => ["delivery_unconfirmed", "send_failed"].includes(item?.reason))?.reason
+      || results.find(item => item?.success === false && !item.skipped)?.reason
+      || results.find(item => item?.success === false)?.reason || "";
     const reasons = {
       cooldown: "Ещё не прошла пауза до следующей отправки.",
       chat_not_ready: "Чат TikTok не открылся. Отправка не начиналась.",
@@ -606,34 +851,41 @@ async function loadHomeProfile() {
       auth_check_inconclusive: "Страница TikTok не загрузилась для проверки.",
       delivery_unconfirmed: "Перед повтором проверьте чат TikTok.",
       send_failed: "Перед повтором проверьте чат TikTok.",
+      recent_guard: "Сообщение недавно отправлено. Повтор пропущен.",
       send_rejected: "TikTok отклонил сообщение.",
-      offline: "Не было соединения с интернетом.",
+      offline: "Не было соединения с TikTok.",
       no_targets: "В профиле нет адресата.",
       stop_requested: "Остановлено пользователем.",
       paused: "Была включена пауза.",
       dry_run: "Проверка без отправки.",
     };
-    $("#home-last-result").textContent = reason === "cooldown" ? "Пропущено: ещё не прошла пауза"
+    $("#home-last-result").textContent = reason === "cooldown" && result?.code === "skipped" ? "Пропущено: ещё не прошла пауза"
       : result?.label || "Запусков пока нет";
-    $("#home-last-meta").textContent = [at ? `Когда: ${formatDate(at)}` : "", reasons[reason] || ""].filter(Boolean).join(" · ");
-    $("#home-current-state").textContent = data.worker_running ? "Сейчас выполняется отправка."
+    const total = Number(run.total_targets || run.summary?.total_targets || 0);
+    const accepted = Number(result?.confirmed_count || 0);
+    const count = total > 1 && accepted > 0 && accepted <= total ? `TikTok принял: ${accepted} из ${total}` : "";
+    let detail = reasons[reason] || "";
+    if (result?.code === "unknown") detail = reasons.delivery_unconfirmed;
+    else if (accepted > 0) detail = detail.replace(" Отправка не начиналась.", "");
+    $("#home-last-meta").textContent = [count, at ? `Когда: ${formatDate(at)}` : "", detail].filter(Boolean).join(" · ");
+    $("#home-current-state").dataset.running = String(Boolean(data.worker_running));
+    $("#home-current-state").textContent = data.worker_running ? (dryRun ? "Сейчас выполняется проверка." : "Сейчас выполняется отправка.")
       : "Сейчас отправка не выполняется.";
     $("#home-last-result").className = `result-${result?.kind || "info"}`;
-    const report = data.run?.notification;
-    $("#home-notification").textContent = report
-      ? (report.ok ? "Итог передан в Telegram" : report.reason === "disabled" || report.reason === "not_configured"
-        ? "Уведомления Telegram выключены или не настроены" : "Итог не дошёл в Telegram. Повторной отправки в TikTok не было.")
-        + (report.photos?.failed_count ? " Фото не дошло." : "")
-      : "";
+    $("#home-notification").textContent = notificationSummary(data.run?.notification);
+    // Подсвечиваем только новые данные. Отсчёт секунд и обычное обновление остаются неподвижными.
+    if (state.activeView === "overview" && !document.hidden) {
+      if (previous?.label !== state.homeReadiness.label || previous?.kind !== state.homeReadiness.kind) {
+        flashChange($("#home-readiness"));
+      }
+      if (!previous || previousResult !== $("#home-last-result").textContent) flashChange($("#home-last-result"));
+      if (!previousQueue || ["ready_count", "unconfirmed_count", "duplicate_targets"].some(
+        field => previousQueue[field] !== state.homeQueue[field]
+      )) flashChange($("#queue-value"));
+    }
   } catch (error) {
-    if (request !== state.homeRequest) return;
-    state.homeReadiness = {key, kind: "warning", label: "Не удалось проверить", details: error.message};
-    state.homeQueue = null;
-    setText("#home-protection", "Защита: не удалось проверить");
-    renderHomeQueue();
-    renderHealth({});
-    $("#launch-selected").disabled = true;
-    $("#launch-readiness").textContent = error.message;
+    if (request !== state.homeRequest || key !== state.launchProfileKey) return;
+    clearHomeProfile(error.message);
   }
 }
 
@@ -644,13 +896,40 @@ function renderProfileLoginShortcut(diag) {
   button.hidden = !profileKey || diag.profile_login_confirmed?.[profileKey] === true;
 }
 
+// Keep unsent names and links in this window only, scoped to their original profile.
+const targetDrafts = new Map();
+function showTargetDraft(key, profiles) {
+  const form = $("#add-target-form");
+  const previous = form.dataset.profile;
+  const name = $("#new-target-name");
+  const url = $("#new-target-url");
+  if (previous !== key && previous && (name.value || url.value)) {
+    targetDrafts.set(previous, {name: name.value, url: url.value});
+  }
+  for (const id of targetDrafts.keys()) {
+    if (!profiles.some(profile => profile.key === id)) targetDrafts.delete(id);
+  }
+  if (previous === key) return;
+  form.dataset.profile = key;
+  const draft = targetDrafts.get(key);
+  targetDrafts.delete(key);
+  name.value = draft?.name || "";
+  url.value = draft?.url || "";
+  $("#target-create-status").textContent = "";
+}
+
 function renderProfiles(diag) {
   const profiles = ((diag.profiles && diag.profiles.items) || []).filter(Boolean);
   const profilesBox = $("#profiles-list");
   const targetsBox = $("#targets-list");
   if (!profilesBox || !targetsBox) return;
+  $("#target-profile-caption").classList.add("profile-item-caption");
 
   if (!profiles.length) {
+    state.selectedProfileKey = null;
+    showTargetDraft("", profiles);
+    $("#target-profile-caption").textContent = "Профиль не выбран";
+    $("#add-target-details").hidden = true;
     $("#profile-import-shortcut").hidden = true;
     profilesBox.innerHTML = `<div class="list-item">Профили не найдены</div>`;
     targetsBox.innerHTML = `<div class="list-item">Нет адресатов</div>`;
@@ -662,62 +941,62 @@ function renderProfiles(diag) {
     state.selectedProfileKey = activeProfile.key;
   }
   const selectedProfile = profiles.find((profile) => profile.key === state.selectedProfileKey) || activeProfile;
+  showTargetDraft(selectedProfile.key, profiles);
   renderProfileLoginShortcut(diag);
-  $("#target-profile-caption").textContent = `Профиль: ${selectedProfile.label || selectedProfile.key}`;
+  $("#target-profile-caption").textContent = selectedProfile.label || selectedProfile.key;
 
-  profilesBox.innerHTML = profiles.map((profile) => {
+  const cards = profiles.map((profile) => {
     const selected = profile.key === selectedProfile.key;
     const targetCount = Number(profile.target_count || (profile.targets || []).length || 0);
-    const activateControl = profile.active
-      ? `<span class="badge">Выбран для расписания</span>`
-      : `<button class="btn secondary" data-profile-action="set_active" data-profile-key="${escapeHtml(profile.key)}">Выбрать для расписания</button>`;
-    const toggleControl = !profile.active && profile.supports_enabled
-      ? `<button class="btn secondary" data-profile-action="toggle" data-profile-key="${escapeHtml(profile.key)}" data-index="${Number(profile.index || 0)}">${profile.enabled ? "Выключить" : "Включить"}</button>`
+    const activateControl = profile.active || !profile.enabled
+      ? ""
+      : `<button class="btn ghost" data-profile-action="set_active" data-profile-key="${escapeHtml(profile.key)}">Назначить по расписанию</button>`;
+    const toggleControl = (!profile.active || !profile.enabled) && profile.supports_enabled
+      ? `<button class="btn ghost" data-profile-action="toggle" data-profile-key="${escapeHtml(profile.key)}" data-index="${Number(profile.index || 0)}">${profile.enabled ? "Выключить" : "Включить"}</button>`
       : "";
     return `
       <div class="profile-item ${selected ? "selected" : ""}" data-profile-key="${escapeHtml(profile.key)}">
-        <div class="profile-top">
-          <div>
-            <div class="profile-name">${escapeHtml(profile.label || profile.key)}</div>
-            <div class="profile-meta">Адресатов: ${targetCount}${profile.active ? " · По расписанию" : ""}</div>
-          </div>
+        <button class="profile-top" data-profile-select="${escapeHtml(profile.key)}" aria-pressed="${selected}" aria-controls="profile-targets">
+          <span class="profile-initial" aria-hidden="true">${escapeHtml(Array.from(profile.label || profile.key)[0])}</span>
+          <span class="profile-id">
+            <span class="profile-name">${escapeHtml(profile.label || profile.key)}</span>
+            <span class="profile-meta">Адресатов: ${targetCount}${profile.active ? " · По расписанию" : ""}</span>
+          </span>
           <span class="badge profile-run-status"></span>
-        </div>
+        </button>
         <div class="profile-actions">
           <div class="profile-run-actions"></div>
-          <button class="btn secondary" data-profile-select="${escapeHtml(profile.key)}" ${selected ? "disabled" : ""}>Адресаты</button>
-          <div class="profile-actions">${activateControl}${toggleControl}</div>
+          ${activateControl}${toggleControl}
         </div>
       </div>
     `;
   }).join("");
+  if (profilesBox.dataset.cards !== cards || !profilesBox.querySelector(".profile-item")) {
+    profilesBox.innerHTML = cards;
+    profilesBox.dataset.cards = cards;
+  }
   renderProfileRunControls(diag);
 
   const targets = Array.isArray(selectedProfile.targets) ? selectedProfile.targets : [];
-  const addDetails = $("#add-target-details");
-  if (addDetails && addDetails.dataset.profile !== selectedProfile.key) {
-    addDetails.dataset.profile = selectedProfile.key;
-    addDetails.open = !targets.length;
-  }
+  $("#add-target-details").hidden = false;
   if (!targets.length) {
     targetsBox.innerHTML = `<div class="list-item">В профиле нет адресатов</div>`;
     return;
   }
 
-  targetsBox.innerHTML = targets.map((target, index) => {
+  const targetCards = targets.map((target, index) => {
     const targetState = target.state || {};
     const unconfirmed = Boolean(targetState.delivery_unconfirmed);
     const ready = Boolean(targetState.ready);
     const cooldown = Number(targetState.cooldown_left_h || 0);
     const cooldownLeft = targetState.cooldown_left_text || `${cooldown.toFixed(1)} ч`;
     const nextSend = targetState.next_send_at_text || "";
-    const cooldownText = unconfirmed ? "результат отправки неизвестен; проверьте чат перед новой попыткой" : (ready ? "можно отправить сейчас" : `отправка через ${cooldownLeft}`);
-    const nextSendText = ready ? "" : ` · ${escapeHtml(nextSend)}`;
+    const cooldownText = unconfirmed ? "Результат неизвестен. Перед новой попыткой проверьте чат." : `Отправка через ${cooldownLeft}${nextSend ? " · " + nextSend : ""}`;
     const badge = unconfirmed ? `<span class="badge warn">не подтверждено</span>` : (ready ? `<span class="badge ok">готов</span>` : `<span class="badge warn">пауза</span>`);
     const streak = Number(targetState.streak_count || 0);
     const cooldownProgress = Math.max(0, Math.min(100, Number(targetState.cooldown_progress_percent || 0)));
     return `
-      <div class="target-item">
+      <div class="target-item" data-profile-key="${escapeHtml(selectedProfile.key)}">
         <div class="target-top">
           <div>
             <div class="target-name">${escapeHtml(target.name || target.url || "target")}</div>
@@ -725,24 +1004,38 @@ function renderProfiles(diag) {
           </div>
           <div>${badge}</div>
         </div>
-        <div class="target-meta">серия: ${streak} · ${escapeHtml(cooldownText)}${nextSendText}</div>
-        <div class="target-cooldown ${ready ? "ready" : ""}">
-          <span style="width:${ready ? 100 : cooldownProgress}%"></span>
-        </div>
+        ${ready && !unconfirmed ? "" : `<div class="target-meta">${escapeHtml(cooldownText)}</div>`}
+        ${ready || unconfirmed ? "" : `<div class="target-cooldown"><span style="width:${cooldownProgress}%"></span></div>`}
         <div class="target-actions">
-          <button class="btn secondary" data-target-action="reset_cooldown" data-unconfirmed="${unconfirmed}" data-profile-key="${escapeHtml(selectedProfile.key)}" data-target-name="${escapeHtml(target.name || target.url || "")}">${unconfirmed ? "Разрешить новую попытку" : "Сброс паузы"}</button>
-          <button class="btn secondary" data-copy-text="${escapeHtml(target.url || target.name || "")}" data-copy-label="Ссылка на адресата">Скопировать ссылку</button>
-          <input class="mini-input" type="number" min="0" step="1" value="${streak}" data-streak-input />
-          <button class="btn secondary" data-target-action="set_streak" data-profile-key="${escapeHtml(selectedProfile.key)}" data-target-name="${escapeHtml(target.name || target.url || "")}">Серия</button>
-          <button class="btn danger" data-remove-target="${index}" data-profile-key="${escapeHtml(selectedProfile.key)}">Удалить адресата</button>
+          <label>Серия <input class="mini-input" type="number" min="0" step="1" value="${streak}" data-streak-input required /></label>
+          <button class="btn secondary" data-target-action="set_streak" data-profile-key="${escapeHtml(selectedProfile.key)}" data-target-name="${escapeHtml(target.name || target.url || "")}">Сохранить серию</button>
+          <button class="btn secondary" data-target-action="reset_cooldown" data-unconfirmed="${unconfirmed}" data-guard-revision="${escapeHtml(targetState.guard_revision || "")}" data-profile-key="${escapeHtml(selectedProfile.key)}" data-target-name="${escapeHtml(target.name || target.url || "")}" ${ready && !unconfirmed ? 'hidden' : ''}>${unconfirmed ? "Разрешить новую попытку" : "Сброс паузы"}</button>
+        </div>
+        <div class="target-links">
+          <button class="btn ghost" data-copy-text="${escapeHtml(target.url || target.name || "")}" data-copy-label="Ссылка на адресата">Скопировать ссылку</button>
+          <button class="btn ghost" data-remove-target="${index}" data-profile-key="${escapeHtml(selectedProfile.key)}">Удалить адресата</button>
         </div>
       </div>
     `;
-  }).join("");
+  });
+  // Keep the focused streak field when an unchanged list is refreshed.
+  targetCards.forEach((card, index) => {
+    const old = targetsBox.children[index];
+    const template = document.createElement("template");
+    template.innerHTML = card.trim();
+    const item = template.content.firstElementChild;
+    if (old?.isEqualNode(item)) return;
+    if (old) old.replaceWith(item);
+    else targetsBox.append(item);
+  });
+  while (targetsBox.children.length > targetCards.length) targetsBox.lastElementChild.remove();
 }
 
 function renderProfileRunControls(diag) {
   const queue = diag.worker_queue || {};
+  const stopping = Boolean(diag.state?.stop_requested);
+  const paused = Boolean(diag.state?.paused || queue.paused);
+  const dryRun = Boolean(diag.state?.dry_run);
   const profiles = diag.profiles?.items || [];
   for (const item of $$("#profiles-list .profile-item")) {
     const key = item.dataset.profileKey;
@@ -752,15 +1045,31 @@ function renderProfileRunControls(diag) {
     const held = (queue.awaiting_login || []).find((p) => p.profile === key);
     const running = queue.current?.profile === key;
     const empty = !Number(profile.target_count || profile.targets?.length || 0);
-    const label = running ? "Выполняется" : waiting ? `В очереди · №${waiting.position}` : held ? (held.can_resume ? "Можно продолжить" : "Нужен вход") : !profile.enabled ? "Отключён" : empty ? "Нет адресата" : "Не запущен";
+    let label = "Не запущен";
+    if (queue.error) label = "Нет данных";
+    else if (running) label = stopping ? "Остановка…" : dryRun ? "Проверка" : "Выполняется";
+    else if (waiting) label = `В очереди · №${waiting.position}`;
+    else if (!profile.enabled) label = "Отключён";
+    else if (profile.duplicate_targets) label = "Адресаты повторяются";
+    else if (empty) label = "Нет адресата";
+    else if (stopping) label = "Остановка…";
+    else if (held && !held.can_resume) label = "Нужен вход";
+    else if (paused) label = "На паузе";
+    else if (held) label = "Можно продолжить";
     const badge = item.querySelector(".profile-run-status");
     badge.textContent = label;
-    badge.className = `badge profile-run-status ${running ? "ok" : waiting ? "info" : ""}`;
+    const tone = queue.error ? "bad" : stopping ? "warn" : running ? "ok" : waiting ? "info"
+      : profile.duplicate_targets || (held && !held.can_resume) ? "warn" : "";
+    badge.className = `badge profile-run-status ${tone}`;
     const action = running ? "stop" : waiting || held && !held.can_resume ? "cancel_queue" : "start";
-    const buttonText = running ? "Остановить" : action === "cancel_queue" ? "Отменить ожидание" : held ? "Продолжить" : queue.current || queue.waiting?.length ? "В очередь" : "Запустить";
-    const disabled = action === "start" && (!profile.enabled || empty || queue.paused || queue.error);
-    const reason = empty ? "Добавьте адресата" : queue.paused ? "Снимите общую паузу" : !profile.enabled ? "Включите профиль в его настройках" : "";
-    const html = `<button class="btn ${action === "start" ? "primary" : "secondary"}" data-profile-action="${action}" data-profile-key="${escapeHtml(key)}" title="${escapeHtml(disabled ? reason : buttonText)}" ${disabled ? "disabled" : ""}>${buttonText}</button>`;
+    const buttonText = running ? "Остановить" : action === "cancel_queue" ? "Отменить ожидание" : held ? "Продолжить"
+      : queue.current || queue.waiting?.length ? "В очередь" : dryRun ? "Запустить проверку" : "Запустить";
+    const reason = queue.error || (stopping ? "Дождитесь окончания остановки"
+      : profile.duplicate_targets ? "Уберите повтор адресата" : empty ? "Добавьте адресата"
+      : paused ? "Снимите общую паузу" : !profile.enabled ? "Включите профиль в его настройках" : "");
+    const disabled = action === "start" && Boolean(reason);
+    const process = running ? `data-pid="${escapeHtml(queue.current.pid)}" data-started-at="${escapeHtml(queue.current.started_at ?? "")}"` : "";
+    const html = `<button class="btn ${action === "start" ? "primary" : "secondary"}" data-profile-action="${action}" data-profile-key="${escapeHtml(key)}" ${process} data-launch-revision="${escapeHtml(profile.launch_revision || "")}" data-cancel-token="${escapeHtml((waiting || held)?.cancel_token || "")}" title="${escapeHtml(disabled ? reason : buttonText)}" ${disabled ? "disabled" : ""}>${buttonText}</button>`;
     const actions = item.querySelector(".profile-run-actions");
     if (actions.dataset.content !== html) { actions.innerHTML = html; actions.dataset.content = html; }
   }
@@ -986,7 +1295,7 @@ function renderOverviewSummary(diag) {
   const cards = [
     ["Готовность", Number.isFinite(health.score) ? `${health.score}/100` : "Расчёт", health.status || "info"],
     ["Авторизация", browserAuthStatus(browser).label, browserAuthStatus(browser).kind],
-    ["Автозапуск", schedule.installed ? (scheduleStale ? "проверить" : "включён") : "выключен", scheduleKind(schedule)],
+    ["Автозапуск", scheduleStale ? "Проверьте время" : scheduleStatusLabel(schedule), scheduleKind(schedule)],
     ["Профиль", stateData.active_profile || "—", "info"],
   ];
   summary.innerHTML = cards.map(([label, value, kind]) => `
@@ -1000,7 +1309,7 @@ function renderOverviewSummary(diag) {
     const recentSuccess = health.recent_success || "нет свежего успеха";
     const recentError = health.recent_error || "нет свежих ошибок";
     const items = [
-      ["Worker", worker.running ? `запущен · PID ${worker.pid}` : "ожидает расписание"],
+      ["Отправка", worker.running ? `запущена · PID ${worker.pid}` : "не выполняется"],
       ["Telegram", telegram.running ? `запущен · PID ${telegram.pid}` : (diag.telegram_ready ? "готов, не запущен" : "не настроен")],
       ["Версия", `${app.name || "TikTok Heart"} ${app.version || "2.0.0"}`],
       ["Последний успех", recentSuccess],
@@ -1018,10 +1327,6 @@ function renderOverviewSummary(diag) {
   renderRunProgress(run);
   renderRunHistory(diag.run_history || []);
 
-  const triggers = [
-    schedule.at_startup ? "старт Windows" : "",
-    schedule.every_12_hours ? "повтор 12 ч" : "",
-  ].filter(Boolean).join(" + ") || "выключен";
   const recommendations = (health.recommendations || []).slice(0, 5);
   report.textContent = [
     `Готовность         : ${Number.isFinite(health.score) ? `${health.score}/100` : "расчёт"} · ${health.summary || "—"}`,
@@ -1030,8 +1335,8 @@ function renderOverviewSummary(diag) {
     `Размер профиля     : ${formatBytes(browser.size_bytes)}`,
     `Резервные копии    : ${backupSummary(browser.backup_count, browser.backup_bytes)}`,
     `Сообщения          : ${messages.unique_count || messages.count || 0} уникальных`,
-    `Автозапуск         : ${schedule.installed ? (scheduleStale ? "проверить" : "включён") : "выключен"} · ${triggers}`,
-    `Следующий запуск   : ${scheduleStale ? "просрочен" : (schedule.next_run_time || "—")}`,
+    `Автозапуск         : ${scheduleStatusLabel(schedule)} · ${scheduleMetaLabel(schedule)}`,
+    `Следующий запуск   : ${scheduleNextLabel(schedule)}`,
     "",
     "Что сделать",
     ...(recommendations.length ? recommendations.map((item) => `- ${item}`) : ["- Критичных действий сейчас нет."]),
@@ -1106,25 +1411,54 @@ function renderPerformanceSummary(performance = {}) {
   `;
 }
 
-function renderBrowser(browser) {
-  state.selectedBrowserProfile = browser || {};
+function renderBrowser(browser, {loading = false, error = false} = {}) {
+  const badge = $("#browser-auth-state");
+  const note = $("#browser-auth-note");
+  const dl = $("#browser-kv");
+  const pruneButton = $("#prune-backups-button");
+  const selected = $("#bot-profile").value;
+  const manualLogin = Boolean(selected && !loading && !error && browser.manual_login_pending);
+  $("#dedicated-login-actions").hidden = !manualLogin;
+  $("#dedicated-login-open").textContent = manualLogin ? "Снова открыть TikTok" : "Открыть TikTok";
+  dl.replaceChildren();
+  if (!selected || loading || error) {
+    state.selectedBrowserProfile = null;
+    const hasProfiles = Boolean($("#bot-profile").querySelector("option[value]:not([value=''])"));
+    badge.textContent = !selected ? (hasProfiles ? "Профиль не выбран" : "Нет профиля")
+      : error ? "Ошибка загрузки" : "Загрузка…";
+    badge.className = error && selected ? "badge bad" : "badge info";
+    note.textContent = !selected ? (hasProfiles ? "Выберите профиль из списка." : "Создайте профиль, чтобы войти в TikTok.")
+      : error ? "Не удалось получить данные профиля. Нажмите «Обновить»." : "";
+    $("#browser-storage").replaceChildren();
+    renderBackupList([]);
+    $("#backup-list").replaceChildren();
+    pruneButton.disabled = true;
+    pruneButton.textContent = "Удалить старые копии";
+    return;
+  }
+  state.selectedBrowserProfile = browser;
+  const auth = browserAuthStatus(browser);
+  const tone = manualLogin ? "info" : ({critical: "bad", warning: "warn"}[auth.kind] || auth.kind);
+  badge.className = `badge ${tone}`;
+  badge.textContent = auth.kind === "ok" ? "Вход проверен ранее" : auth.label;
+  note.textContent = manualLogin ? "Закройте отдельное окно Chrome, затем проверьте или отмените вход."
+    : auth.kind === "warning" ? "Выберите способ входа для этого профиля."
+    : browser.session_import_required || browser.session_validation?.valid === false
+      ? "Последняя проверка не подтвердила вход. Войдите в TikTok ещё раз."
+      : auth.details;
   const rows = [
     ["Профиль", browser.profile_key],
     ["Данные профиля", browser.exists ? "есть" : "нет"],
     ["Размер", formatBytes(browser.size_bytes)],
     ["Основной профиль", browser.default_profile_exists ? "готов" : "не найден"],
     ["Настройки браузера", browser.local_state_exists ? "готовы" : "не найдены"],
-    ["Авторизация", browserAuthStatus(browser).label],
-    ["Проверка входа", browserAuthStatus(browser).details],
-    ["Браузер worker", browser.browser_channel === "chrome" ? "Google Chrome (скрыто)" : "Chromium"],
+    ["Браузер отправки", browser.browser_channel === "chrome" ? "Google Chrome (скрыто)" : "Chromium"],
     ["Ручной вход", browser.manual_login_pending ? "Требуется закрыть отдельный Chrome и проверить вход" : "не выполняется"],
     ["Пауза авторизации", browser.auth_backoff_left ? `${Math.ceil(browser.auth_backoff_left / 60)} мин` : "нет"],
     ["Резервные копии", backupSummary(browser.backup_count, browser.backup_bytes)],
     ["Копии авторизации", backupSummary(browser.auth_backup_count, browser.auth_backup_bytes)],
     ["Путь к профилю", browser.user_data_dir],
   ];
-  const dl = $("#browser-kv");
-  dl.innerHTML = "";
   for (const [key, value] of rows) {
     const dt = document.createElement("dt");
     const dd = document.createElement("dd");
@@ -1134,18 +1468,21 @@ function renderBrowser(browser) {
   }
   renderBrowserStorage(browser);
   renderBackupList([...(browser.latest_auth_backups || []), ...(browser.latest_backups || [])]);
-  const pruneButton = $("#prune-backups-button");
-  const totalBackups = Number(browser.backup_count || 0) + Number(browser.auth_backup_count || 0);
-  pruneButton.disabled = totalBackups <= 1;
-  pruneButton.textContent = totalBackups > 1
+  pruneButton.disabled = !hasOldBackups(browser);
+  pruneButton.textContent = !pruneButton.disabled
     ? "Удалить старые копии"
     : "Старых копий нет";
+}
+
+function hasOldBackups(browser) {
+  // Сервер сохраняет последнюю копию каждого вида по отдельности.
+  return Number(browser?.backup_count) > 1 || Number(browser?.auth_backup_count) > 1;
 }
 
 function renderBrowserStorage(browser) {
   const box = $("#browser-storage");
   const userData = Number(browser.size_bytes || 0);
-  const backup = Number(browser.backup_bytes || 0);
+  const backup = Number(browser.backup_bytes || 0) + Number(browser.auth_backup_bytes || 0);
   const total = Math.max(1, userData + backup);
   const rows = [
     ["Активный", userData, "active"],
@@ -1247,87 +1584,167 @@ function renderSelectors(diag) {
   )).join("");
   if (oldChrome) chromeSelect.value = oldChrome;
   const activeProfile = (diag.state && diag.state.active_profile) || "";
-  const selectedProfile = oldBot || activeProfile;
-  if (selectedProfile) botSelect.value = selectedProfile;
+  const selectedProfile = state.loginProfile || oldBot || (botSelect.dataset.missing ? "" : activeProfile);
+  if (selectedProfile && botProfiles.some(p => p.key === selectedProfile)) {
+    botSelect.value = selectedProfile;
+  } else if (oldBot || state.loginProfile || botSelect.dataset.missing) {
+    const option = new Option("Профиль недоступен. Выберите другой", "");
+    option.disabled = true;
+    botSelect.prepend(option);
+    botSelect.value = "";
+    botSelect.dataset.missing = "true";
+  }
 }
 
-async function loadSelectedBrowserProfile() {
-  const profileKey = $("#bot-profile").value || "";
-  const browser = await api(`/api/browser-profile?profile_key=${encodeURIComponent(profileKey)}`);
-  renderBrowser(browser || {});
+async function loadSelectedBrowserProfile(snapshot) {
+  const select = $("#bot-profile");
+  const key = select.value;
+  const request = ++state.browserRequest;
+  if (key) delete select.dataset.missing;
+  if (state.browserSelection !== key) {
+    state.browserSelection = key;
+    $("#session-request").value = "";
+    for (const id of ["auth-backup-result", "session-import-result", "dedicated-login-result"]) setPlainText("#" + id, "");
+    if (!state.loginInProgress) setPlainText("#simple-login-status", key ? "Для входа по QR-коду понадобится телефон с TikTok." : "");
+    for (const button of $$('#auth-backup-button, #import-button, #compact-browser-button, #session-import-button, #view-browser [data-open-kind="browser_profile"]')) {
+      button.disabled = !key;
+    }
+    if (!state.loginInProgress) {
+      for (const button of $$('[data-login-method], #dedicated-login-open, #dedicated-login-verify, #dedicated-login-cancel')) button.disabled = !key;
+    }
+  }
+  if (!key) { renderBrowser({}, {error: true}); return; }
+  if (snapshot?.profile_key === key) { renderBrowser(snapshot); return; }
+  renderBrowser({}, {loading: true});
+  try {
+    const browser = await api(`/api/browser-profile?profile_key=${encodeURIComponent(key)}`);
+    if (request !== state.browserRequest || key !== select.value) return;
+    if (browser?.profile_key !== key) throw new Error("Не удалось проверить выбранный профиль браузера.");
+    renderBrowser(browser);
+  } catch (error) {
+    if (request !== state.browserRequest || key !== select.value) return;
+    renderBrowser({}, {error: true});
+    throw error;
+  }
+}
+
+async function confirmBrowserAction(options) {
+  const key = $("#bot-profile").value;
+  if (!key) { toast("Сначала выберите профиль браузера."); return false; }
+  if (!await confirmAction(options)) return false;
+  if (key === $("#bot-profile").value) return true;
+  toast("Профиль изменился. Проверьте выбор и повторите действие.");
+  return false;
+}
+
+function scheduleNextLabel(schedule) {
+  if (scheduleState(schedule) !== "enabled") return "—";
+  return scheduleIsStale(schedule) ? "просрочен" : (schedule.next_run_time || "—");
 }
 
 function renderSchedule(schedule) {
-  $("#schedule-enabled").checked = Boolean(schedule.installed);
-  $("#schedule-12h").checked = Boolean(schedule.every_12_hours);
-  const scheduleStale = scheduleIsStale(schedule);
-  const mode = schedule.installed
-    ? (scheduleStale ? "просрочено" : (schedule.at_startup ? "старт Windows" : "ручной режим"))
-    : "выключен";
-  const repeat = schedule.every_12_hours ? "повтор 12 ч" : "без повтора";
+  const unknown = scheduleState(schedule) === "unknown";
+  if (!state.scheduleDirty && !unknown) {
+    $("#schedule-enabled").checked = scheduleState(schedule) === "enabled";
+    $("#schedule-12h").checked = Boolean(schedule.every_12_hours);
+  }
+  $("#schedule-save").disabled = unknown || state.scheduleSaveInFlight;
+  const mode = scheduleMetaLabel(schedule);
   const modeNode = $("#schedule-mode");
   if (modeNode) {
     modeNode.textContent = mode;
     modeNode.className = `badge ${scheduleKind(schedule)}`;
   }
   $("#schedule-meta").textContent = [
-    `Следующий: ${scheduleStale ? "просрочен" : (schedule.next_run_time || "—")}`,
+    `Следующий: ${scheduleNextLabel(schedule)}`,
     `результат: ${text(schedule.last_task_result)}`,
-    mode,
-    repeat,
   ].join(" · ");
 }
 
-function renderLogs(diag) {
-  if (state.activeView === "logs") return;
-  const lines = [
-    "Worker stdout",
-    ...((diag.recent_worker_stdout || []).slice(-28).reverse()),
-    "",
-    "Launcher",
-    ...((diag.recent_launcher_log || []).slice(-12).reverse()),
-  ];
-  $("#logs").textContent = lines.join("\n");
+function showLogMessage(message) {
+  $("#logs").textContent = message;
+  state.currentLogPath = "";
+  $("[data-open-current-log]").disabled = true;
+  $("#log-folder").disabled = true;
+  delete $("#log-folder").dataset.openPath;
 }
 
 function renderLogsPayload(data) {
-  state.currentLogPath = data.path || "";
   const source = $("#log-source");
-  if (source && !source.options.length) {
-    source.innerHTML = (data.options || []).map((item) => (
-      `<option value="${escapeHtml(item.value)}">${escapeHtml(item.label)}</option>`
-    )).join("");
+  if (data.options?.length) {
+    source.replaceChildren(...data.options.map(item => {
+      const option = new Option(item.label, item.value);
+      option.dataset.profile = String(item.profile);
+      return option;
+    }));
+    source.value = data.name;
   }
-  if (source) source.value = data.name || "worker_stdout";
-  $("#log-filter").value = data.filter || "all";
+  state.currentLogPath = data.path || "";
+  $("[data-open-current-log]").disabled = !data.path || !data.exists;
+  $("#log-folder").dataset.openPath = state.currentLogPath;
+  $("#log-folder").disabled = !data.path;
   $("#log-lines").value = data.line_limit || 160;
-  $("#logs-meta").textContent = `${data.label || data.name} · новые записи сверху · показано ${data.shown}/${data.total} · ${data.path || ""}`;
-
-  const header = [
-    `===== ${data.label || data.name} =====`,
-    `Фильтр: ${data.filter || "all"} · поиск: ${data.search || "—"} · строк: ${data.shown}/${data.total}`,
-    "",
-  ];
-  const lines = [...(data.lines || [])].reverse().map((item) => (
+  const lines = data.lines || [];
+  const count = data.shown ?? lines.length;
+  const total = data.total ?? count;
+  $("#logs-meta").textContent = [data.profile_key ? "Профиль «" + $("#log-profile").selectedOptions[0].text + "»" : "Общий журнал",
+    data.label, "Показано " + count + " из " + total, "Новые записи сверху"].filter(Boolean).join(" · ");
+  if (!lines.length) {
+    $("#logs").textContent = total ? "Совпадений нет. Измените фильтр или поиск."
+      : data.exists === false ? "Файл журнала ещё не создан." : "В этом журнале пока нет записей.";
+    return;
+  }
+  $("#logs").innerHTML = [...lines].reverse().map(item =>
     `<span class="log-line ${escapeHtml(item.kind || "")}">${escapeHtml(item.text || "")}</span>`
-  )).join("");
-  $("#logs").innerHTML = `${escapeHtml(header.join("\n"))}${lines || '<span class="log-line muted">(пусто)</span>'}`;
+  ).join("");
 }
 
 async function loadLogs() {
+  if (state.activeView !== "logs") return;
+  const request = ++state.logRequest;
+  const profile = $("#log-profile");
   const source = $("#log-source");
-  const filter = $("#log-filter");
-  const search = $("#log-search");
-  const lines = $("#log-lines");
-  if (!source || !filter || !search || !lines) return;
+  const profiles = state.diagnostics?.profiles?.items || [];
+  const key = state.logProfile || state.launchProfileKey;
+  // Before the first response the source selector has no options yet.
+  const option = Array.from(source.options).find(item => item.value === state.logSource);
+  const local = option ? option.dataset.profile === "true" : ["worker_stdout", "auth_debug", "log"].includes(state.logSource);
+  profile.disabled = !local;
+  if (local) {
+    profile.replaceChildren(...profiles.map(p => new Option(p.label || p.key, p.key)));
+    if (!profiles.some(p => p.key === key)) {
+      profile.add(new Option("Выберите профиль", "", false, true));
+      profile.lastElementChild.disabled = true;
+      state.logQuery = "";
+      $("#logs-meta").textContent = "Профиль не выбран";
+      showLogMessage("Для просмотра записей выберите доступный профиль.");
+      return;
+    }
+    profile.value = key;
+  } else {
+    profile.replaceChildren(new Option("Общий журнал", ""));
+  }
   const params = new URLSearchParams({
-    name: source.value || "worker_stdout",
-    filter: filter.value || "all",
-    search: search.value || "",
-    lines: lines.value || "160",
+    name: state.logSource, filter: $("#log-filter").value || "all",
+    search: $("#log-search").value, lines: $("#log-lines").value || "160",
   });
-  const data = await api(`/api/logs?${params.toString()}`);
-  renderLogsPayload(data);
+  if (local) params.set("profile_key", key);
+  const query = params.toString();
+  if (query !== state.logQuery) {
+    $("#logs-meta").textContent = "Читаем журнал…";
+    showLogMessage("");
+    state.logQuery = query;
+  }
+  try {
+    const data = await api("/api/logs?" + query);
+    if (request !== state.logRequest) return;
+    if (local && data.profile_key !== key) throw new Error("Не удалось подтвердить профиль журнала.");
+    renderLogsPayload(data);
+  } catch (error) {
+    if (request !== state.logRequest) return;
+    $("#logs-meta").textContent = "Не удалось прочитать журнал";
+    showLogMessage(error.message);
+  }
 }
 
 function formatDate(timestamp) {
@@ -1348,22 +1765,31 @@ function escapeHtml(value) {
 }
 
 async function refresh(options = {}) {
+  // Пока идёт запрос, пропускаем фоновые обновления. Запрос пользователя выполним следом.
   if (state.refreshInFlight) {
-    if (!options.silent || options.full) {
+    if (!options.silent || options.full || options.fresh) {
       state.refreshQueued = true;
       state.refreshQueuedFull = state.refreshQueuedFull || Boolean(options.full);
+      state.refreshQueuedFresh = state.refreshQueuedFresh || Boolean(options.fresh);
     }
     return;
   }
   state.refreshInFlight = true;
   const status = $("#refresh-state");
-  const useLive = !options.full;
+  let useLive = !options.full;
   if (status && !options.silent) {
     status.textContent = "обновление";
     status.classList.add("active");
   }
   try {
-    const diag = await api(useLive ? "/api/live" : "/api/diagnostics?fresh=1");
+    const livePath = options.fresh ? "/api/live?fresh=1" : "/api/live";
+    let diag = await api(useLive ? livePath : "/api/diagnostics?fresh=1");
+    if (useLive && state.fullDiagnosticsLoaded && diag.profiles?.revision &&
+        diag.profiles.revision !== state.diagnostics?.profiles?.revision) {
+      // Профили могли изменить в Telegram, даже если их количество осталось прежним.
+      diag = await api("/api/diagnostics?fresh=1");
+      useLive = false;
+    }
     state.lastRefreshAt = Date.now();
     document.documentElement.dataset.connection = "online";
     status?.classList.remove("error");
@@ -1418,8 +1844,10 @@ async function refresh(options = {}) {
     if (state.refreshQueued) {
       state.refreshQueued = false;
       const full = state.refreshQueuedFull;
+      const fresh = state.refreshQueuedFresh;
+      state.refreshQueuedFresh = false;
       state.refreshQueuedFull = false;
-      refresh({ full, silent: !full }).catch((error) => toast(error.message));
+      refresh({ full, fresh, silent: !full }).catch((error) => toast(error.message));
     }
   }
 }
@@ -1434,22 +1862,37 @@ function confirmAction({ title, message, confirmLabel = "Продолжить", 
   if (!dialog || typeof dialog.showModal !== "function") {
     return Promise.resolve(window.confirm(`${title}\n\n${message}`));
   }
+  // close приходит после снятия open. До этого момента ответ всё ещё
+  // относится к первому действию, даже если окно уже скрылось.
+  if (dialog.open || dialog.dataset.confirming) return Promise.resolve(false);
   $("#confirm-title").textContent = title;
   $("#confirm-message").textContent = message;
   const accept = $("#confirm-accept");
   accept.textContent = confirmLabel;
   accept.className = `btn ${danger ? "danger" : "primary"}`;
   return new Promise((resolve) => {
-    dialog.addEventListener("close", () => resolve(dialog.returnValue === "confirm"), { once: true });
+    dialog.returnValue = "";
     dialog.showModal();
-    window.setTimeout(() => accept.focus(), 0);
+    dialog.dataset.confirming = "true";
+    dialog.onkeydown = (event) => {
+      // Горячие клавиши основной страницы не должны менять контекст подтверждения.
+      event.stopPropagation();
+      if (event.key === "F5" || (event.ctrlKey && /^[1-8l]$/i.test(event.key))) event.preventDefault();
+    };
+    dialog.addEventListener("close", () => {
+      delete dialog.dataset.confirming;
+      dialog.onkeydown = null;
+      const notice = $("#toast");
+      if (notice?._pendingMessage != null) toast(notice._pendingMessage);
+      resolve(dialog.returnValue === "confirm");
+    }, { once: true });
   });
 }
 
 const ACTION_CONFIRMATIONS = {
   stop_all: {
     title: "Остановить всё?",
-    message: "Текущий запуск будет прерван. Новые действия не начнутся, пока вы не запустите worker снова.",
+    message: "Текущая отправка остановится, ожидающие заявки отменятся, бот Telegram выключится. Расписание сохранится.",
     confirmLabel: "Остановить",
   },
   restart_all: {
@@ -1459,8 +1902,8 @@ const ACTION_CONFIRMATIONS = {
     danger: false,
   },
   stop_worker: {
-    title: "Остановить worker?",
-    message: "Текущая обработка будет прервана. Настройки и данные профилей сохранятся.",
+    title: "Остановить текущую отправку?",
+    message: "Остальные профили останутся в очереди. Следующий сможет запуститься автоматически.",
     confirmLabel: "Остановить",
   },
   stop_telegram: {
@@ -1478,12 +1921,26 @@ const ACTION_CONFIRMATIONS = {
 async function runAction(action) {
   const confirmation = ACTION_CONFIRMATIONS[action];
   if (confirmation && !(await confirmAction(confirmation))) return false;
-  const result = await api("/api/action", {
-    method: "POST",
-    body: JSON.stringify({ action }),
-  });
+  const stopping = action === "stop_all" || action === "restart_all";
+  const warning = $("#home-stop-error");
+  if (stopping) warning.hidden = true;
+  let result;
+  try {
+    result = await api("/api/action", {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    });
+  } catch (error) {
+    if (stopping) {
+      warning.textContent = error.message;
+      warning.hidden = false;
+      await refresh({ full: true, silent: true }).catch(() => {});
+    }
+    throw error;
+  }
   const worker = result?.worker || result;
-  toast(worker?.queued ? `Добавлено в очередь. Место: ${worker.queue_position}. Запуск начнётся автоматически.` : "Действие выполнено");
+  if (action === "stop_all") toast("Работа остановлена. Расписание сохранено.");
+  else toast(worker?.queued ? `Добавлено в очередь. Место: ${worker.queue_position}. Запуск начнётся автоматически.` : "Действие выполнено");
   await refresh();
   return true;
 }
@@ -1556,72 +2013,174 @@ async function runWorkerSelfTestFromButton(button) {
   }
 }
 
-async function loadTelegramSettings() {
-  const data = await api('/api/telegram/settings');
+function renderTelegramControls(diag = state.diagnostics || {}) {
+  const running = Boolean(diag.telegram_bot?.running);
+  const configured = running || Boolean(diag.telegram_ready);
+  const home = $('#home-telegram');
+  const toggle = $('#telegram-toggle');
+  const form = $('#telegram-settings-form');
+  const action = running ? 'stop_telegram' : 'start_telegram';
+  if (configured) {
+    delete home.dataset.goView;
+    home.dataset.action = action;
+  } else {
+    delete home.dataset.action;
+    home.dataset.goView = 'services';
+  }
+  home.textContent = running ? 'Выключить' : configured ? 'Включить' : 'Настроить';
+  home.setAttribute('aria-label', home.textContent + ' Telegram');
+  $('#home-bot-status').textContent = running ? 'Бот включён' : configured ? 'Бот выключен' : 'Не подключён';
+  toggle.hidden = !configured;
+  toggle.dataset.action = action;
+  toggle.textContent = running ? 'Выключить бота' : 'Включить бота';
+  toggle.className = running ? 'btn secondary' : 'btn primary';
+  $('#telegram-state').textContent = running ? 'Бот включён' : configured ? 'Бот выключен' : 'Не подключён';
+  $('#telegram-state').className = running ? 'badge ok' : 'badge info';
+  $('#telegram-guide').textContent = running
+    ? 'Кнопки в чате работают. Для изменения настроек выключите бота.'
+    : configured ? 'Включите бота для управления из чата. Отчёты приходят и без него.'
+    : 'Бот работает, пока компьютер включён. Для настройки нужны токен и ваш Telegram ID.';
+  form.querySelector('fieldset').disabled = running || state.telegramBusy || !state.telegramLoaded;
+  const save = form.querySelector('[type=submit]');
+  save.hidden = running;
+  save.disabled = running || state.telegramBusy || !state.telegramLoaded;
+  $('#telegram-send-test').hidden = !configured;
+  $('#telegram-send-test').disabled = state.telegramBusy || state.telegramDirty || !state.telegramLoaded;
+  $('#telegram-reload').disabled = state.telegramBusy;
+}
+
+function applyTelegramSettings(data) {
   $('#telegram-admin').value = data.admin_name;
   $('#telegram-admin-ids').value = data.admin_chat_ids.join(', ');
   $('#telegram-ids').value = data.allowed_chat_ids.filter((id) => !data.admin_chat_ids.includes(id)).join(', ');
-  $('#telegram-token').placeholder = data.token_configured ? 'Токен сохранён. Оставьте пустым, чтобы сохранить его' : 'Вставьте токен BotFather';
+  $('#telegram-token').value = '';
+  $('#telegram-token').placeholder = data.token_configured ? 'Сохранён · оставьте пустым, чтобы не менять' : 'Вставьте токен';
+  $('#telegram-token').required = !data.token_configured;
+  $('#telegram-setup-help').textContent = data.token_configured
+    ? 'Токен сохранён. Чтобы сменить бота, вставьте новый токен.'
+    : 'В BotFather отправьте /newbot. Скопируйте полученный токен сюда.';
+  $('#telegram-chat-choices').replaceChildren();
+  $('#telegram-reload').hidden = true;
+  state.telegramRevision = data.revision;
   state.telegramLoaded = true;
+  state.telegramDirty = false;
+}
+
+async function telegramTask(action) {
+  if (state.telegramBusy) return;
+  const status = $('#telegram-settings-status');
+  state.telegramBusy = true;
+  renderTelegramControls();
+  status.dataset.error = 'false';
+  status.textContent = 'Подождите…';
+  try {
+    status.textContent = await action();
+  } catch (error) {
+    status.dataset.error = 'true';
+    status.textContent = error.message;
+    $('#telegram-reload').hidden = false;
+  } finally {
+    state.telegramBusy = false;
+    renderTelegramControls();
+  }
+}
+
+function loadTelegramSettings() {
+  return telegramTask(async () => {
+    applyTelegramSettings(await api('/api/telegram/settings'));
+    return '';
+  });
 }
 
 function bindTelegramSettings() {
   const form = $('#telegram-settings-form');
+  const choices = $('#telegram-chat-choices');
   const status = $('#telegram-settings-status');
-  const run = async (action) => {
-    form.querySelectorAll('button').forEach((button) => { button.disabled = true; });
-    status.textContent = 'Выполняется…';
-    try { await action(); }
-    catch (error) { status.textContent = error.message; }
-    finally { form.querySelectorAll('button').forEach((button) => { button.disabled = false; }); }
-  };
-  const post = (action, data = {}) => api(`/api/telegram/${action}`, {
-    method: 'POST', body: JSON.stringify({ token: $('#telegram-token').value.trim(), ...data }), timeoutMs: 20000,
+  const token = $('#telegram-token');
+  const post = (action, data = {}) => api('/api/telegram/' + action, {
+    method: 'POST', body: JSON.stringify(data), timeoutMs: 20000,
   });
-  $('#telegram-botfather').addEventListener('click', () => run(async () => {
-    await post('botfather'); status.textContent = 'В BotFather отправьте /newbot для создания или /mybots для редактирования.';
+  const changed = () => {
+    state.telegramDirty = true;
+    status.dataset.error = 'false';
+    status.textContent = 'Сохраните изменения, чтобы применить их.';
+    renderTelegramControls();
+  };
+  form.addEventListener('input', changed);
+  token.addEventListener('input', () => choices.replaceChildren());
+  $('#telegram-reload').addEventListener('click', async () => {
+    if (!state.telegramDirty || await confirmAction({title: 'Загрузить сохранённые настройки?',
+        message: 'Изменения в этой форме будут потеряны.', confirmLabel: 'Загрузить'})) {
+      loadTelegramSettings();
+    }
+  });
+  $('#telegram-botfather').addEventListener('click', () => telegramTask(async () => {
+    await post('botfather');
+    return 'В BotFather отправьте /newbot для создания или /mybots для редактирования.';
   }));
-  $('#telegram-check').addEventListener('click', () => run(async () => {
-    const data = await post('check'); status.textContent = `Токен принят: ${data.name} (@${data.username}). Настройки ещё не сохранены.`;
+  $('#telegram-check').addEventListener('click', () => telegramTask(async () => {
+    const data = await post('check', {token: token.value.trim()});
+    return 'Токен принят: ' + data.name + ' (@' + data.username + ').';
   }));
-  $('#telegram-send-test').addEventListener('click', () => run(async () => {
-    const result = await post('test');
-    status.textContent = `Telegram подтвердил тестовое уведомление: ${result.delivered_count} чатов. Использованы сохранённые настройки. TikTok не запускался.`;
-  }));
-  $('#telegram-discover').addEventListener('click', () => run(async () => {
-    const choices = $('#telegram-chat-choices');
-    choices.replaceChildren();
-    const chats = await post('chats');
-    chats.forEach((chat) => {
-      [['#telegram-admin-ids', 'Администратор'], ['#telegram-ids', 'Личный профиль пользователя']].forEach(([field, role]) => {
-        const button = document.createElement('button');
-        button.type = 'button'; button.className = 'btn secondary';
-        button.textContent = `${chat.name} ${chat.username ? '@' + chat.username : ''} · ${chat.id} — ${role}`;
-        button.addEventListener('click', () => {
-          const ids = $(field).value.split(/[,;\s]+/).filter(Boolean);
-          $(field).value = Array.from(new Set([...ids, String(chat.id)])).join(', ');
-          button.remove(); status.textContent = 'ID добавлен в форму. Нажмите «Сохранить Telegram».';
-        });
-        choices.append(button);
-      });
+  $('#telegram-send-test').addEventListener('click', async () => {
+    const confirmed = await confirmAction({title: 'Отправить проверку всем?',
+      message: 'Все сохранённые получатели получат тестовое сообщение в Telegram. TikTok не запустится.',
+      confirmLabel: 'Отправить тест', danger: false});
+    if (confirmed) telegramTask(async () => {
+      const result = await post('test');
+      return 'Тест доставлен в чаты Telegram: ' + result.delivered_count + '.';
     });
-    status.textContent = chats.length ? 'Выберите свой аккаунт. Доступ автоматически не выдаётся.' : 'Новых /start не найдено. Откройте своего бота, отправьте /start и повторите поиск.';
+  });
+  $('#telegram-discover').addEventListener('click', () => telegramTask(async () => {
+    choices.replaceChildren();
+    const chats = await post('chats', {token: token.value.trim()});
+    chats.forEach((chat) => {
+      const row = document.createElement('div');
+      row.className = 'telegram-choice';
+      const name = document.createElement('span');
+      name.textContent = [chat.name, chat.username && '@' + chat.username, chat.id].filter(Boolean).join(' · ');
+      row.append(name);
+      const roles = [['#telegram-admin-ids', 'Администратор'], ['#telegram-ids', 'Пользователь']];
+      roles.forEach(([field, role]) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn secondary';
+        button.textContent = role;
+        button.addEventListener('click', () => {
+          for (const [selector] of roles) {
+            const ids = $(selector).value.split(/[,;\s]+/).filter(id => id && id !== String(chat.id));
+            if (selector === field) ids.push(String(chat.id));
+            $(selector).value = ids.join(', ');
+          }
+          row.remove();
+          changed();
+        });
+        row.append(button);
+      });
+      choices.append(row);
+    });
+    return chats.length ? 'Выберите роль и сохраните настройки.' : 'Нажмите «Начать» в своём боте и повторите поиск.';
   }));
   form.addEventListener('submit', (event) => {
     event.preventDefault();
-    run(async () => {
-      await post('settings', { admin_name: $('#telegram-admin').value.trim(),
-        admin_chat_ids: $('#telegram-admin-ids').value, allowed_chat_ids: $('#telegram-ids').value });
-      $('#telegram-token').value = '';
-      $('#telegram-chat-choices').replaceChildren();
-      await loadTelegramSettings();
-      status.textContent = 'Сохранено. Нажмите «Включить кнопки Telegram» выше, затем «Начать» в чате с ботом.';
+    if (form.querySelector('fieldset').disabled) return;
+    telegramTask(async () => {
+      const saved = await post('settings', {token: token.value.trim(), revision: state.telegramRevision,
+        admin_name: $('#telegram-admin').value.trim(), admin_chat_ids: $('#telegram-admin-ids').value,
+        allowed_chat_ids: $('#telegram-ids').value});
+      applyTelegramSettings(saved);
       await refresh({ full: true });
+      return 'Сохранено. Нажмите «Включить бота», затем «Начать» в чате.';
     });
   });
 }
 
-function activateView(view) {
+function activateView(view, logSource = null) {
+  const previous = state.activeView;
+  if (view !== "logs") {
+    ++state.logRequest;
+    clearTimeout(state.logSearchTimer);
+  }
   if (view !== "protection") {
     $("#protection-phrase").value = "";
     $("#protection-restore-phrase").value = "";
@@ -1633,53 +2192,120 @@ function activateView(view) {
   state.activeView = view;
   document.documentElement.dataset.currentView = view;
   const navButton = $(`.nav-item[data-view="${view}"]`);
-  $$(".nav-item").forEach((item) => item.classList.toggle("active", item === navButton));
+  $$(".nav-item").forEach((item) => {
+    item.classList.toggle("active", item === navButton);
+    if (item === navButton) item.setAttribute("aria-current", "page");
+    else item.removeAttribute("aria-current");
+  });
+  if (navButton && navButton.parentElement.scrollHeight > navButton.parentElement.clientHeight) {
+    navButton.scrollIntoView({block: "nearest", inline: "nearest"});
+  }
   $$(".view").forEach((node) => node.classList.toggle("active", node.id === `view-${view}`));
   $("#page-title").textContent = navButton ? navButton.textContent.trim() : "TikTok Heart";
   if (["browser", "profiles", "services"].includes(view)) {
     loadFullDiagnostics().catch((error) => toast(error.message));
   }
   if (view === "diagnostics") {
+    if (previous === "overview" && !state.diagnosticBusy) state.diagnosticProfileKey = state.launchProfileKey;
+    if (previous === "profiles" && !state.diagnosticBusy) state.diagnosticProfileKey = state.selectedProfileKey;
     loadAppChecks().catch(error => toast(error.message));
-    loadCheckHistory().catch(error => { $("#diagnostic-history").textContent = error.message; });
+    loadCheckHistory();
   }
   if (view === "messages") {
     loadMessages().catch((error) => toast(error.message));
   }
   if (view === "overview") loadHomeProfile().catch(error => toast(error.message));
   if (view === "protection") loadProtection().catch((error) => toast(error.message));
-  if (view === "services" && !state.telegramLoaded) {
-    loadTelegramSettings().catch((error) => toast(error.message));
+  if (view === "services" && !state.telegramDirty) {
+    loadTelegramSettings();
   }
   if (view === "logs") {
-    loadLogs().catch((error) => toast(error.message));
+    if (previous !== "logs") {
+      state.logProfile = previous === "profiles" ? state.selectedProfileKey
+        : previous === "diagnostics" ? state.diagnosticProfileKey : state.launchProfileKey;
+      state.logSource = logSource || (state.logProfile || state.launchProfileKey ? "worker_stdout" : "launcher_log");
+      $("#log-search").value = "";
+      $("#log-filter").value = "all";
+      state.logQuery = "";
+    }
+    loadLogs().catch(error => toast(error.message));
   }
+}
+
+function checkGroup(item) {
+  if (item.blocking) return "blocked";
+  if (item.status === "unknown") return "unknown";
+  if (item.status === "warning" || item.status === "error") return "attention";
+  return "normal";
+}
+
+function renderDiagnosticRows(checks, historical) {
+  const actions = {browser: "Открыть вход", profiles: "Открыть профиль", messages: "Настроить текст",
+    services: "Открыть управление", logs: "Открыть журнал", protection: "Открыть защиту", overview: "На главную", mode: "Показать режим"};
+  const titles = {blocked: "Мешает отправке", unknown: "Не удалось проверить", attention: "Требует внимания", normal: "Состояние компонентов"};
+  const rows = Object.entries(titles).map(([group, title]) => {
+    const items = checks.filter(item => checkGroup(item) === group);
+    if (!items.length) return "";
+    const list = items.map(item => {
+      const tone = group === "blocked" ? "bad" : group === "unknown" ? "warn" : badgeKind(item.status);
+      let action = Object.hasOwn(actions, item.action) ? actions[item.action] : "";
+      if (item.key === "schedule") action = "К расписанию";
+      if (["queue", "controls"].includes(item.key) && item.action === "profiles") action = "К очереди";
+      if (["timing", "recipients"].includes(item.key)) action = "К адресатам";
+      const canOpen = !historical && action && (group !== "normal" || item.action === "logs");
+      const details = [
+        item.details,
+        item.verified_at && "Проверка входа · " + formatDate(item.verified_at),
+        item.attempt_at && "Последняя попытка · " + formatDate(item.attempt_at),
+      ].filter(Boolean).join(" ");
+      const summary = `<span class="diagnostic-name">${escapeHtml(item.title || "Результат проверки")}</span>
+        <span class="diagnostic-state ${tone}">${escapeHtml(item.state || (item.status === "ok" ? "Готово" : "Нужна проверка"))}</span>`;
+      const link = canOpen ? `<button class="home-link" data-check-action="${escapeHtml(item.action)}"
+        data-check-source="${item.source === "log" ? "log" : "worker_stdout"}">${escapeHtml(action)}</button>` : "";
+      const body = `<p class="hint">${escapeHtml(details)}</p>${link}`;
+      return group === "normal"
+        ? `<details class="diagnostic-item" data-check-key="${escapeHtml(item.key)}"><summary>${summary}</summary>${body}</details>`
+        : `<article class="diagnostic-item" data-check-key="${escapeHtml(item.key)}"><div>${summary}</div>${body}</article>`;
+    }).join("");
+    return `<section class="panel diagnostic-group" data-check-group="${group}"><h2>${title}<span>${items.length}</span></h2>${list}</section>`;
+  });
+  $("#diagnostic-results").innerHTML = rows.join("") || '<p class="hint">Нет результатов проверки.</p>';
 }
 
 function renderAppChecks(report, historical = false) {
   state.diagnosticReport = report;
   const selector = $("#diagnostic-profile");
-  selector.innerHTML = (report.profiles || []).map(p => `<option value="${escapeHtml(p.key)}">${escapeHtml(p.label)}</option>`).join("");
-  state.diagnosticProfileKey = report.profile_key || null;
-  selector.value = report.profile_key || "";
-  $("#diagnostic-summary").textContent = `${historical ? "Сохранённая проверка. " : ""}${report.summary}`;
-  $("#diagnostic-meta").textContent = `${report.profile_label || "Профиль не выбран"} · ${formatDate(report.checked_at)} · ${report.duration_ms} мс. ${report.scope}${report.log_saved === false ? " Журнал не удалось сохранить; скопируйте отчёт." : ""}`;
-  const actions = {browser: "Открыть вход", profiles: "Открыть профиль", messages: "Настроить текст", services: "Открыть управление", logs: "Открыть журнал", protection: "Открыть защиту"};
-  $("#diagnostic-results").innerHTML = (report.checks || []).map(item => `
-    <article class="panel diagnostic-check" data-check-key="${escapeHtml(item.key)}">
-      <span class="badge ${badgeKind(item.status)}">${escapeHtml(item.state)}</span>
-      <h3>${escapeHtml(item.title)}</h3><p class="hint">${escapeHtml(item.details)}</p>
-      ${item.verified_at ? `<p class="hint">Когда проверялся вход: ${escapeHtml(formatDate(item.verified_at))}</p>` : ""}
-      ${item.attempt_at ? `<p class="hint">Время попытки: ${escapeHtml(formatDate(item.attempt_at))}</p>` : ""}
-      ${item.status !== "ok" && actions[item.action] ? `<button class="btn secondary mini" data-check-action="${escapeHtml(item.action)}">${actions[item.action]}</button>` : ""}
-    </article>`).join("");
+  if (!historical) {
+    state.diagnosticProfileKey = report.profile_key || null;
+    const options = (report.profiles || []).map(p => new Option(p.label || p.key, p.key));
+    if (!options.some(option => option.value === report.profile_key)) {
+      const missing = new Option(options.length ? "Выберите доступный профиль" : "Нет профилей", "");
+      missing.disabled = true;
+      options.unshift(missing);
+    }
+    selector.replaceChildren(...options);
+    selector.value = options.some(o => o.value === report.profile_key) ? report.profile_key : "";
+  }
+  $("#diagnostic-current").hidden = !historical;
+  $(".diagnostic-toolbar").dataset.kind = historical ? "history" : report.status || "info";
+  $("#diagnostic-summary").textContent = (historical ? "Сохранённая проверка. " : "") +
+    (report.summary || "Краткий результат недоступен");
+  $("#diagnostic-meta").textContent = [
+    report.profile_label || report.profile_key || "Профиль не выбран",
+    report.checked_at && formatDate(report.checked_at),
+    Number.isFinite(report.duration_ms) && report.duration_ms + " мс",
+    historical ? "Данные на момент проверки" : report.kind === "preview" ? "Предпросмотр без сохранения" : "",
+    report.log_saved === false && "Журнал не удалось сохранить. Скопируйте отчёт.",
+  ].filter(Boolean).join(" · ");
+  renderDiagnosticRows(report.checks || [], historical);
   const probe = report.self_test;
-  $("#diagnostic-test-result").textContent = probe ? `${probe.ok ? "Самотест пройден" : "Самотест требует внимания"}. ${probe.details} TikTok и отправка не запускались.` : "Самотест отдельного процесса в этой проверке не выполнялся.";
+  $("#diagnostic-test-result").textContent = probe ? `${probe.ok ? "Самотест пройден" : "Самотест требует внимания"}. ${probe.details || ""} TikTok и отправка не запускались.` : "";
   if (probe && !probe.ok) {
-    const failures = (probe.checks || []).filter(c => c.blocking || c.status === "unknown");
-    if (failures.length) $("#diagnostic-test-result").textContent += ` Причины: ${failures.map(c => `${c.title}: ${c.state}`).join("; ")}.`;
+    const failures = (probe.checks || []).filter(c => c.essential && (c.blocking || c.status === "unknown"));
+    if (failures.length) $("#diagnostic-test-result").textContent += " " + failures.map(c => c.title + " — " + c.state).join(". ");
   }
   $("#diagnostic-copy").disabled = false;
+  renderCheckHistory();
 }
 
 async function loadAppChecks(mode = "preview") {
@@ -1688,6 +2314,15 @@ async function loadAppChecks(mode = "preview") {
   const request = ++state.diagnosticRequest;
   const key = state.diagnosticProfileKey || state.launchProfileKey || "";
   if (run) state.diagnosticBusy = true;
+  state.diagnosticReport = null;
+  state.diagnosticHistoryLimit = 5;
+  $("#diagnostic-current").hidden = true;
+  $(".diagnostic-toolbar").dataset.kind = "loading";
+  renderCheckHistory();
+  $("#diagnostic-results").replaceChildren();
+  $("#diagnostic-meta").textContent = "";
+  $("#diagnostic-test-result").textContent = "";
+  $("#diagnostic-copy").disabled = true;
   for (const id of ["diagnostic-run", "diagnostic-self-test", "diagnostic-profile"]) $("#" + id).disabled = run;
   $("#diagnostic-summary").textContent = mode === "self-test" ? "Выполняется самотест запуска. Подождите…" : "Проверяем приложение…";
   try {
@@ -1695,34 +2330,51 @@ async function loadAppChecks(mode = "preview") {
       run ? {method: "POST", body: JSON.stringify({profile_key: key}), timeoutMs: 110000} : {});
     if (request !== state.diagnosticRequest) return;
     renderAppChecks(report);
-    if (run) await loadCheckHistory();
+    if (run) loadCheckHistory();
   } catch (error) {
     if (request === state.diagnosticRequest) {
-      state.diagnosticReport = null;
       $("#diagnostic-summary").textContent = `Проверку не удалось завершить: ${error.message}`;
-      $("#diagnostic-results").replaceChildren();
       $("#diagnostic-meta").textContent = "Предыдущие результаты доступны в журнале проверок.";
-      $("#diagnostic-test-result").textContent = "";
-      $("#diagnostic-copy").disabled = true;
     }
   } finally {
     if (run) state.diagnosticBusy = false;
     if (request === state.diagnosticRequest) {
       for (const id of ["diagnostic-run", "diagnostic-self-test", "diagnostic-profile"]) $("#" + id).disabled = false;
+      renderCheckHistory();
     }
   }
 }
 
 async function loadCheckHistory() {
-  state.diagnosticHistory = await api('/api/checks/history');
-  $("#diagnostic-history").innerHTML = state.diagnosticHistory.slice(0, 5).map((report, index) => `
-    <div class="list-item"><strong>${escapeHtml(report.profile_label || "Без профиля")}</strong>
-      <p class="hint">${report.kind === "self_test" ? "Самотест · " : ""}${escapeHtml(formatDate(report.checked_at))} · ${escapeHtml(report.summary)}</p>
-      <button class="btn secondary mini" data-check-history="${index}">Открыть результат</button></div>`).join("") || "Проверок пока нет.";
+  const request = ++state.diagnosticHistoryRequest;
+  try {
+    const history = await api('/api/checks/history');
+    if (request !== state.diagnosticHistoryRequest) return;
+    state.diagnosticHistory = history;
+    state.diagnosticHistoryError = "";
+  } catch {
+    if (request !== state.diagnosticHistoryRequest) return;
+    state.diagnosticHistory = [];
+    state.diagnosticHistoryError = "Не удалось прочитать историю. Текущий результат можно скопировать отдельно.";
+  }
+  renderCheckHistory();
+}
+
+function renderCheckHistory() {
+  const key = state.diagnosticProfileKey || state.launchProfileKey;
+  const items = state.diagnosticHistory.map((report, index) => ({report, index})).filter(item => item.report.profile_key === key);
+  $("#diagnostic-more").hidden = items.length <= state.diagnosticHistoryLimit;
+  $("#diagnostic-history").innerHTML = items.slice(0, state.diagnosticHistoryLimit).map(({report, index}) => `
+    <button class="history-entry" data-check-history="${index}" ${state.diagnosticBusy ? "disabled" : ""}>
+      <strong>${report.kind === "self_test" ? "Самотест" : "Проверка"}</strong>
+      <span class="hint">${escapeHtml(formatDate(report.checked_at))}</span>
+      <span>${escapeHtml(report.summary || "Открыть результат")}</span>
+    </button>`).join("") || state.diagnosticHistoryError || "Проверок пока нет.";
 }
 
 function bindAppChecks() {
   $("#open-checks").addEventListener("click", () => {
+    if (state.diagnosticBusy) { toast("Дождитесь завершения текущей проверки."); return; }
     state.diagnosticProfileKey = state.launchProfileKey;
     activateView("diagnostics");
   });
@@ -1731,74 +2383,141 @@ function bindAppChecks() {
     loadAppChecks();
   });
   $("#diagnostic-run").addEventListener("click", () => loadAppChecks("run"));
+  $("#diagnostic-current").addEventListener("click", () => loadAppChecks());
+  $("#diagnostic-more").addEventListener("click", () => {
+    state.diagnosticHistoryLimit += 5;
+    renderCheckHistory();
+  });
   $("#diagnostic-self-test").addEventListener("click", () => loadAppChecks("self-test"));
   $("#diagnostic-copy").addEventListener("click", async () => {
     if (!state.diagnosticReport) return;
     try { await navigator.clipboard.writeText(JSON.stringify(state.diagnosticReport, null, 2)); toast("Отчёт скопирован"); }
     catch { toast("Не удалось скопировать отчёт. Результат сохранён в журнале проверок, если запись журнала доступна."); }
   });
-  document.addEventListener("click", event => {
+  document.addEventListener("click", async event => {
     const history = event.target.closest('[data-check-history]');
     if (history && !state.diagnosticBusy) {
-      ++state.diagnosticRequest;
       const report = state.diagnosticHistory[Number(history.dataset.checkHistory)];
-      if (report) renderAppChecks(report, true);
+      if (report && report.profile_key === state.diagnosticProfileKey) {
+        ++state.diagnosticRequest;
+        renderAppChecks(report, true);
+        $(".diagnostic-toolbar").scrollIntoView({block: "nearest"});
+      }
+      return;
     }
     const button = event.target.closest('[data-check-action]');
     if (!button || !state.diagnosticReport || state.diagnosticBusy) return;
     const view = button.dataset.checkAction;
     const key = state.diagnosticReport.profile_key;
+    const check = button.closest("[data-check-key]").dataset.checkKey;
+    if (view === "mode") {
+      applyUiMode("advanced");
+      $("#dry-run-button").focus();
+      return;
+    }
+    if (check === "schedule") {
+      $("#home-edit-schedule").click();
+      return;
+    }
+    if (["profiles", "browser", "messages", "logs"].includes(view) && check !== "configuration" &&
+        !state.diagnostics?.profiles?.items?.some(p => p.key === key)) {
+      toast("Профиль недоступен. Обновите список и повторите проверку.");
+      return;
+    }
     if (view === "browser") {
       if (state.loginInProgress) { toast("Сначала завершите или отмените вход."); return; }
       $("#bot-profile").value = key;
     }
-    if (view === "profiles") state.selectedProfileKey = key;
-    if (view === "messages") { state.messageScope = key; state.messageLoaded = false; }
+    if (view === "profiles") {
+      state.selectedProfileKey = key;
+      if (state.fullDiagnosticsLoaded) renderProfiles(state.diagnostics || {});
+    }
+    if (view === "messages" && !await selectMessageScope(key)) return;
     if (isAdvancedView(view)) applyUiMode("advanced");
-    activateView(view);
+    activateView(view, view === "logs" ? button.dataset.checkSource : null);
+    if (check === "queue" || check === "controls") window.scrollTo(0, 0);
+    if (["recipients", "timing"].includes(check) || (check === "delivery" && view === "profiles")) $("#profile-targets").scrollIntoView({block: "nearest"});
     if (view === "browser") loadSelectedBrowserProfile().catch(error => toast(error.message));
   });
 }
 
-function renderWorkerQueue(queue) {
+function renderWorkerQueue(queue, stopping = false) {
   const box = $("#worker-queue-list");
   if (!box) return;
-  box.replaceChildren();
+  box.classList.add("worker-queue-list");
   const current = queue.current;
   const entries = queue.waiting || [];
   const held = queue.awaiting_login || [];
-  $(".queue-help").hidden = Boolean(current || entries.length || held.length);
-  const summary = queue.paused ? "Отправка на паузе. Ожидающие профили сохранены." : current ? `Сейчас: ${current.label || current.profile}. Ожидают: ${entries.length}.` : entries.length ? `Ожидают запуска: ${entries.length}.` : held.length ? "Других отправок в очереди нет." : "Очередь пуста. Выберите профиль ниже и нажмите «Запустить».";
-  $("#worker-queue-status").textContent = queue.error || summary + (held.length ? ` Ждут входа или продолжения: ${held.length}. Остальные профили могут работать.` : "");
-  $("#worker-queue-clear").hidden = !entries.length && !held.length;
-  $("#worker-queue-pause").hidden = !entries.length && !held.length && !current && !queue.paused;
+  const dryRun = Boolean(state.diagnostics?.state?.dry_run);
+  $(".queue-help").hidden = Boolean(current || entries.length || held.length || stopping || queue.error || queue.paused);
+  const summary = [];
+  if (queue.error) summary.push(queue.error);
+  else if (stopping) summary.push("Остановка ещё не завершена.");
+  else {
+    if (queue.paused) summary.push("Отправка на паузе. Ожидающие профили сохранены.");
+    else if (current) summary.push(`Сейчас: ${current.label || current.profile}.`);
+    if (entries.length) summary.push(`Ожидают запуска: ${entries.length}.`);
+    if (held.length) summary.push(`Ждут входа или продолжения: ${held.length}.`);
+    if (!summary.length) summary.push("Нет ожидающих запусков");
+  }
+  const statusLine = $("#worker-queue-status");
+  statusLine.classList.add("worker-queue-summary");
+  statusLine.classList.toggle("error", Boolean(queue.error));
+  setPlainText("#worker-queue-status", summary.join(" "));
+  $("#worker-queue-clear").dataset.cancelToken = queue.cancel_token || "";
+  $("#worker-queue-clear").hidden = Boolean(queue.error) || (!entries.length && !held.length);
+  $("#worker-queue-pause").hidden = stopping || Boolean(queue.error) || (!entries.length && !held.length && !current && !queue.paused);
   $("#worker-queue-pause").textContent = queue.paused ? "Продолжить отправку" : "Пауза отправки";
-  $("#worker-queue-recovery").hidden = !entries.length || Boolean(current) || queue.paused;
+  const resume = $("#worker-queue-resume");
+  resume.hidden = !entries.length || Boolean(current || queue.paused || stopping || queue.error || !queue.resume_token);
+  resume.dataset.resumeToken = queue.resume_token || "";
+  // Сохраняем фокус на неизменившихся кнопках и не повторяем эффект при автообновлении.
+  const previous = new Map(Array.from(box.children, row => [row.dataset.job, row]));
+  const rows = [];
+  const put = (row, key) => {
+    row.dataset.job = key;
+    const old = previous.get(key);
+    if (old?.isEqualNode(row)) {
+      rows.push(old);
+      previous.delete(key);
+    } else rows.push(row);
+  };
   if (current) {
     const row = document.createElement("div");
     row.className = "worker-queue-row current";
     const name = document.createElement("strong");
     name.textContent = current.label || current.profile;
     const status = document.createElement("span");
-    status.className = "badge ok";
-    status.textContent = "Выполняется";
+    status.className = stopping || queue.paused ? "badge warn" : "badge ok";
+    status.textContent = stopping ? "Остановка…" : queue.paused ? "На паузе" : dryRun ? "Проверка" : "Выполняется";
     row.append(name, status);
-    box.append(row);
+    put(row, "current:" + current.profile);
   }
   for (const item of [...entries, ...held]) {
     const needsLogin = held.includes(item);
     const row = document.createElement("div");
     row.className = "worker-queue-row";
     const title = document.createElement("span");
-    title.textContent = needsLogin ? `${item.label} · ${item.can_resume ? "Можно продолжить" : "Нужен вход"}` : `${item.position}. ${item.label}`;
+    const label = item.label || item.profile;
+    const actions = document.createElement("div");
+    actions.className = "worker-queue-actions";
+    title.textContent = needsLogin ? `${label} · ${item.can_resume ? "Можно продолжить" : "Нужен вход"}` : `${item.position}. ${label}`;
     if (needsLogin) {
       const action = document.createElement("button");
       action.className = "btn secondary mini";
       action.textContent = item.can_resume ? "Продолжить" : "Войти в TikTok";
-      action.disabled = Boolean(queue.error || item.can_resume && queue.paused);
+      action.disabled = Boolean(queue.error || item.can_resume && (queue.paused || stopping));
       if (item.can_resume) {
         action.dataset.profileAction = "start";
         action.dataset.profileKey = item.profile;
+        const profile = state.diagnostics?.profiles?.items?.find(p => p.key === item.profile);
+        action.dataset.launchRevision = profile?.launch_revision || "";
+        const reason = !profile ? "Профиль недоступен" : !profile.enabled ? "Профиль отключён"
+          : profile.duplicate_targets ? "Адресаты повторяются" : stopping ? "Остановка…" : queue.paused ? "На паузе" : "";
+        if (reason) {
+          action.disabled = true;
+          title.textContent = `${label} · ${reason}`;
+        }
       } else {
         action.addEventListener("click", () => {
           if (state.loginInProgress) { toast("Сначала завершите или отмените вход."); return; }
@@ -1807,20 +2526,31 @@ function renderWorkerQueue(queue) {
           loadSelectedBrowserProfile().catch(error => toast(error.message));
         });
       }
-      row.append(action);
+      actions.append(action);
     }
     const cancel = document.createElement("button");
     cancel.className = "btn secondary mini";
     cancel.textContent = "Отменить";
+    cancel.title = `Отменить ожидание для профиля ${label}`;
     cancel.addEventListener("click", async () => {
       try {
-        await api('/api/worker-queue/cancel', { method: 'POST', body: JSON.stringify({ profile: item.profile }) });
+        await api('/api/worker-queue/cancel', { method: 'POST', body: JSON.stringify({ profile: item.profile, cancel_token: item.cancel_token }) });
         await refresh();
       } catch (error) { toast(error.message); }
     });
-    row.prepend(title);
-    row.append(cancel);
-    box.append(row);
+    actions.append(cancel);
+    row.append(title, actions);
+    put(row, "pending:" + item.profile + ":" + item.cancel_token);
+  }
+  for (const old of previous.values()) old.remove();
+  const animate = box.offsetWidth && !document.hidden && !matchMedia("(prefers-reduced-motion: reduce)").matches;
+  for (const [index, row] of rows.entries()) {
+    if (box.children[index] === row) continue;
+    const changed = !row.isConnected;
+    box.insertBefore(row, box.children[index] || null);
+    if (animate && changed) {
+      row.animate([{backgroundColor: "var(--blue-soft)"}, {backgroundColor: "transparent"}], {duration: 300, easing: "ease-out"});
+    }
   }
 }
 
@@ -1837,14 +2567,24 @@ function bindSimpleLogin() {
   let currentField = null;
   let revision = null;
   const terminal = new Set(["done", "failed", "cancelled"]);
+  const setLoginBusy = (active, key) => {
+    const select = $("#bot-profile");
+    state.loginInProgress = active;
+    state.loginProfile = active ? key || state.loginProfile : null;
+    select.disabled = active;
+    if (state.loginProfile && select.value !== state.loginProfile && select.options.length) {
+      select.value = state.loginProfile;
+      loadSelectedBrowserProfile().catch(error => toast(error.message));
+    }
+    for (const button of $$('[data-login-method], #dedicated-login-open, #dedicated-login-verify, #dedicated-login-cancel')) {
+      button.disabled = active || !select.value;
+    }
+  };
   const show = (result) => {
     if (result.id && result.id !== loginId) return;
     $("#simple-login-status").textContent = result.message;
     const active = !terminal.has(result.stage);
-    state.loginInProgress = active;
-    $("#bot-profile").disabled = active;
-    ["open", "verify", "cancel"].forEach((action) => { $(`#dedicated-login-${action}`).disabled = active; });
-    $$('[data-login-method]').forEach((button) => { button.disabled = active; });
+    setLoginBusy(active, result.profile);
     $("#simple-login-actions").hidden = !active;
     $("#simple-login-refresh").hidden = result.stage !== "qr";
     $("#simple-login-request_code").hidden = result.stage !== "code" && result.stage !== "code_request";
@@ -1871,7 +2611,7 @@ function bindSimpleLogin() {
       clearTimeout(timer);
       remember("");
       loginId = "";
-      if (result.stage === "done") refresh().catch(() => {});
+      if (result.stage === "done") refresh({full: true}).catch(() => {});
     }
   };
   const poll = async () => {
@@ -1897,22 +2637,21 @@ function bindSimpleLogin() {
       $("#simple-login-value").value = "";
       remember("");
       loginId = "";
-      state.loginInProgress = false;
-      $("#bot-profile").disabled = false;
+      setLoginBusy(false);
       $("#simple-login-form").hidden = true;
       $("#simple-login-actions").hidden = true;
       $("#simple-login-qr").hidden = true;
       $("#simple-login-qr").removeAttribute("src");
-      ["open", "verify", "cancel"].forEach((action) => { $(`#dedicated-login-${action}`).disabled = false; });
-      $$('[data-login-method]').forEach((button) => { button.disabled = false; });
     }
   };
   $$('[data-login-method]').forEach((button) => button.addEventListener("click", async () => {
+    const key = $("#bot-profile").value;
+    if (!key || state.loginInProgress) return;
     try {
-      $$('[data-login-method]').forEach((item) => { item.disabled = true; });
+      setLoginBusy(true, key);
       $("#simple-login-status").textContent = "Открываем вход…";
       const result = await api('/api/login/start', { method: 'POST', body: JSON.stringify({
-        profile: $("#bot-profile").value, method: button.dataset.loginMethod,
+        profile: key, method: button.dataset.loginMethod,
       }) });
       loginId = result.id;
       revision = null;
@@ -1921,7 +2660,7 @@ function bindSimpleLogin() {
       if (loginId) timer = setTimeout(poll, 500);
     } catch (error) {
       $("#simple-login-status").textContent = error.message;
-      $$('[data-login-method]').forEach((item) => { item.disabled = false; });
+      setLoginBusy(false);
     }
   }));
   $("#simple-login-form").addEventListener("submit", async (event) => {
@@ -1941,6 +2680,7 @@ function bindSimpleLogin() {
       } catch (error) { $("#simple-login-status").textContent = error.message; }
     });
   }
+  setLoginBusy(Boolean(loginId));
   if (loginId) poll();
 }
 
@@ -1951,47 +2691,60 @@ function bindNavigation() {
 }
 
 function bindActions() {
+  $("#home-next-step").addEventListener("click", event => openHomeDestination(event.currentTarget.dataset.destination));
+  $("#home-open-queue").addEventListener("click", () => openHomeDestination("queue"));
+  $("#home-edit-schedule").addEventListener("click", () => {
+    activateView("services");
+    $("#schedule-enabled").focus({preventScroll: true});
+    $(".schedule-panel").scrollIntoView({block: "center"});
+  });
   $("#launch-profile").addEventListener("change", () => {
     state.launchProfileKey = $("#launch-profile").value;
-    state.homeQueue = null;
-    state.homeReadiness = null;
-    setText("#home-protection", "Защита: проверяется…");
+    clearHomeProfile();
     renderProfileSelectors(state.diagnostics || {});
-    renderHomeQueue();
-    renderHealth({});
-    $("#launch-selected").disabled = true;
     loadHomeProfile().catch(error => toast(error.message));
   });
   $("#launch-selected").addEventListener("click", async () => {
     const button = $("#launch-selected");
-    button.disabled = true;
+    const key = state.launchProfileKey;
+    if (!key || state.pendingHomeLaunches.has(key)) return;
+    const dryRun = button.dataset.dryRun === "true";
+    state.pendingHomeLaunches.add(key);
+    markPendingLaunch(button);
+    renderHomeQueue();
+    let result;
     try {
-      const result = await api('/api/profile-action', { method: 'POST', body: JSON.stringify({action: 'start', profile_key: state.launchProfileKey}) });
-      toast(result.queued ? `В очереди: место ${result.queue_position}` : "Отправка запущена");
-      await refresh();
-    } catch (error) { toast(error.message); await loadHomeProfile(); }
+      result = await api('/api/profile-action', { method: 'POST', body: JSON.stringify({action: 'start', profile_key: key, launch_revision: button.dataset.launchRevision}) });
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      state.pendingHomeLaunches.delete(key);
+    }
+    if (result) {
+      const notice = result.queued ? `${dryRun ? "Проверка в очереди" : "В очереди"}: место ${result.queue_position}`
+        : dryRun ? "Проверка запущена. Сообщения не отправляются." : "Отправка запущена";
+      toast(key === state.launchProfileKey ? notice : `${key} · ${notice}`);
+      try { await refresh(); }
+      catch { if (key === state.launchProfileKey) clearHomeProfile("Не удалось обновить состояние. Проверьте запуск."); }
+    } else if (key === state.launchProfileKey) {
+      await loadHomeProfile();
+    }
   });
   $("#message-scope").addEventListener("change", async () => {
-    const selector = $("#message-scope");
-    if (state.messageDirty && !await confirmAction({title: "Текст не сохранён", message: "Перейти к другому профилю и убрать несохранённые изменения?", confirmLabel: "Перейти"})) {
-      selector.value = state.messageScope;
-      return;
+    if (await selectMessageScope($("#message-scope").value)) {
+      await loadMessages().catch(error => toast(error.message));
     }
-    state.messageScope = selector.value;
-    state.messageLoaded = false;
-    state.messageDirty = false;
-    state.messageRevision = null;
-    $("#message-editor").value = "";
-    $("#message-save").disabled = true;
-    await loadMessages(true).catch(error => toast(error.message));
   });
   $("#message-use-shared").addEventListener("click", async () => {
     if (!state.messageScope) return;
     if (!await confirmAction({title: "Вернуть общий набор?", message: "Свой текст этого профиля будет заменён общим набором.", confirmLabel: "Вернуть общий набор"})) return;
+    setMessageControls(true);
     try {
-      await api('/api/profile-messages', {method:'POST', body:JSON.stringify({profile_key:state.messageScope, revision:state.messageRevision, use_shared:true})});
-      await loadMessages(true); toast("Профиль использует общий набор");
+      const result = await api('/api/profile-messages', {method:'POST', body:JSON.stringify({profile_key:state.messageScope, revision:state.messageRevision, use_shared:true})});
+      displayMessages(result);
+      toast("Профиль использует общий набор");
     } catch (error) { toast(error.message); }
+    finally { setMessageControls(false); }
   });
   document.addEventListener("click", async event => {
     const button = event.target.closest('[data-remove-target]');
@@ -2009,17 +2762,22 @@ function bindActions() {
   bindProtection();
   $("#worker-queue-clear").addEventListener("click", async () => {
     try {
-      await api('/api/worker-queue/cancel', { method: 'POST', body: JSON.stringify({}) });
+      await api('/api/worker-queue/cancel', { method: 'POST', body: JSON.stringify({cancel_token: $("#worker-queue-clear").dataset.cancelToken}) });
       toast("Ожидающие запуски отменены. Текущая отправка продолжается.");
       await refresh();
     } catch (error) { toast(error.message); }
   });
-  $("#worker-queue-resume").addEventListener("click", async () => {
+  $("#worker-queue-resume").addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
     try {
-      await api('/api/worker-queue/resume', { method: 'POST', body: JSON.stringify({}) });
+      await api('/api/worker-queue/resume', { method: 'POST', body: JSON.stringify({resume_token: button.dataset.resumeToken}) });
       toast("Очередь продолжена.");
-      await refresh();
     } catch (error) { toast(error.message); }
+    finally {
+      button.disabled = false;
+      refresh().catch(error => toast(error.message));
+    }
   });
   bindSimpleLogin();
   bindTelegramSettings();
@@ -2028,13 +2786,13 @@ function bindActions() {
     const form = event.currentTarget;
     const button = form.querySelector("button");
     const status = $("#profile-create-status");
+    status.textContent = "";
     button.disabled = true;
     try {
       const result = await api("/api/profile-action", { method: "POST", body: JSON.stringify({ action: "create", profile_key: $("#new-profile-key").value.trim() }) });
       state.selectedProfileKey = result.key;
       form.reset();
       await refresh({ full: true });
-      $("#create-profile-details").open = false;
       toast(`Профиль ${result.key} создан. Добавьте адресата и войдите в TikTok.`);
     } catch (error) { status.textContent = error.message; }
     finally { button.disabled = false; }
@@ -2045,17 +2803,23 @@ function bindActions() {
     const form = event.currentTarget;
     const button = form.querySelector("button");
     const status = $("#target-create-status");
-    const profileKey = state.selectedProfileKey;
-    if (!profileKey) { status.textContent = "Сначала создайте или откройте профиль слева."; return; }
+    const profileKey = form.dataset.profile;
+    if (!profileKey || profileKey !== state.selectedProfileKey) { status.textContent = "Сначала создайте или выберите профиль."; return; }
+    const name = $("#new-target-name").value;
+    const url = $("#new-target-url").value;
+    status.textContent = "";
     button.disabled = true;
     try {
-      await api("/api/target-action", { method: "POST", body: JSON.stringify({ action: "add", profile_key: profileKey, target_name: $("#new-target-name").value.trim(), profile_url: $("#new-target-url").value.trim() }) });
-      form.reset();
+      await api("/api/target-action", { method: "POST", body: JSON.stringify({ action: "add", profile_key: profileKey, target_name: name.trim(), profile_url: url.trim() }) });
+      if (form.dataset.profile === profileKey && name === $("#new-target-name").value && url === $("#new-target-url").value) form.reset();
+      const saved = targetDrafts.get(profileKey);
+      if (saved?.name === name && saved.url === url) targetDrafts.delete(profileKey);
       await refresh({ full: true });
-      status.textContent = `Адресат добавлен в профиль ${profileKey}.`;
-      $("#add-target-details").open = false;
-      toast("Адресат добавлен.");
-    } catch (error) { status.textContent = error.message; }
+      toast(`Адресат добавлен в профиль ${profileKey}.`);
+    } catch (error) {
+      if (form.dataset.profile === profileKey) status.textContent = error.message;
+      else toast(`Профиль ${profileKey}. ${error.message}`);
+    }
     finally { button.disabled = false; }
   });
 
@@ -2070,6 +2834,7 @@ function bindActions() {
   document.addEventListener("click", async (event) => {
     const button = event.target.closest("[data-action]");
     if (!button) return;
+    const restoreFocus = document.activeElement === button;
     button.disabled = true;
     try {
       await runAction(button.dataset.action);
@@ -2077,6 +2842,11 @@ function bindActions() {
       toast(error.message);
     } finally {
       button.disabled = false;
+      const focused = document.activeElement;
+      if (restoreFocus && button.isConnected &&
+          (focused === document.body || focused?.closest("#confirm-dialog:not([open])"))) {
+        button.focus({preventScroll: true});
+      }
     }
   });
 
@@ -2085,6 +2855,10 @@ function bindActions() {
     if (!button) return;
     state.selectedProfileKey = button.dataset.profileSelect;
     renderProfiles(state.diagnostics || {});
+    const recipients = $("#profile-targets");
+    const singleColumn = recipients.offsetTop > $("#profiles-list").offsetTop;
+    if (singleColumn) recipients.focus();
+    else $("#profiles-list .selected [data-profile-select]")?.focus({preventScroll: true});
   });
 
   document.addEventListener("click", (event) => {
@@ -2096,12 +2870,7 @@ function bindActions() {
   document.addEventListener("click", (event) => {
     const button = event.target.closest("[data-open-log-source]");
     if (!button) return;
-    activateView("logs");
-    const source = $("#log-source");
-    if (source) {
-      source.value = button.dataset.openLogSource || "app_shell_perf";
-    }
-    loadLogs().catch((error) => toast(error.message));
+    activateView("logs", button.dataset.openLogSource);
   });
 
   document.addEventListener("click", async (event) => {
@@ -2114,6 +2883,9 @@ function bindActions() {
         payload = { path: state.currentLogPath };
       } else if (button.dataset.openKind) {
         payload = { kind: button.dataset.openKind };
+        if (payload.kind === "browser_profile") {
+          payload.bot_profile_key = button.closest("#view-browser") ? $("#bot-profile").value : state.diagnostics?.state?.active_profile;
+        }
       } else {
         let targetPath = button.dataset.openPath || "";
         if (button.dataset.openParent === "1") {
@@ -2178,6 +2950,10 @@ function bindActions() {
         method: "POST",
         body: JSON.stringify({
           action: button.dataset.profileAction,
+          pid: button.dataset.pid ? Number(button.dataset.pid) : undefined,
+          started_at: button.dataset.startedAt ? Number(button.dataset.startedAt) : undefined,
+          launch_revision: button.dataset.launchRevision,
+          cancel_token: button.dataset.cancelToken,
           profile_key: button.dataset.profileKey,
           index: Number(button.dataset.index || 0),
         }),
@@ -2189,6 +2965,7 @@ function bindActions() {
       toast(op === "start" ? (result?.queued ? `Профиль в очереди. Место: ${result.queue_position}` : "Запуск начат. Результат появится в журнале.") : op === "stop" ? "Отправка профиля остановлена" : op === "cancel_queue" ? "Ожидание отменено" : op === "set_active" ? "Профиль выбран для расписания" : "Профиль обновлён");
       await refresh({ full: true });
     } catch (error) {
+      if (["start", "stop", "cancel_queue"].includes(button.dataset.profileAction)) await refresh({ full: true });
       toast(error.message);
     } finally {
       button.disabled = false;
@@ -2211,18 +2988,20 @@ function bindActions() {
       }
       if (button.dataset.targetAction === "set_streak") {
         const input = button.closest(".target-item")?.querySelector("[data-streak-input]");
-        value = Math.max(0, Number(input ? input.value : 0) || 0);
+        if (!input?.reportValidity()) return;
+        value = input.valueAsNumber;
       }
       await api("/api/target-action", {
         method: "POST",
         body: JSON.stringify({
           action: button.dataset.targetAction,
+          reviewed_guard: button.dataset.unconfirmed === "true" ? button.dataset.guardRevision : "",
           profile_key: button.dataset.profileKey,
           target_name: button.dataset.targetName,
           value,
         }),
       });
-      toast(button.dataset.targetAction === "set_streak" ? "Серия сохранена" : "Cooldown сброшен");
+      toast(button.dataset.targetAction === "set_streak" ? "Серия сохранена" : "Пауза сброшена");
       await refresh({ full: true });
     } catch (error) {
       toast(error.message);
@@ -2232,6 +3011,10 @@ function bindActions() {
   });
 
   $("#refresh-button").addEventListener("click", () => {
+    if (state.activeView === "diagnostics" && !state.diagnosticBusy) {
+      loadAppChecks();
+      loadCheckHistory();
+    }
     const full = state.fullDiagnosticsLoaded || isAdvancedView(state.activeView);
     refresh({ full }).catch((error) => toast(error.message));
   });
@@ -2268,9 +3051,7 @@ function bindActions() {
   }
 
   $("#message-save").addEventListener("click", async () => {
-    const button = $("#message-save");
-    button.disabled = true;
-    $("#message-scope").disabled = true;
+    setMessageControls(true);
     try {
       const result = await api(state.messageScope ? "/api/profile-messages" : "/api/message-pool", {
         method: "POST",
@@ -2282,18 +3063,19 @@ function bindActions() {
           normalize: false,
         }),
       });
-      state.messageRevision = result.revision || null;
-      state.messageLoaded = true;
-      state.messageDirty = false;
+      if (state.messageScope) displayMessages(result);
+      else {
+        state.messageRevision = result.revision;
+        state.messageDirty = false;
+        renderMessagesStats(result?.count != null ? result : messageStatsFromText(editor.value));
+      }
       $("#message-editor-state").textContent = "Сохранено";
-      renderMessagesStats(state.messageScope ? messageStatsFromText(result.text || "") : result || {});
       toast("Сообщения сохранены");
-      await refresh();
+      refresh().catch(error => toast(error.message));
     } catch (error) {
       toast(error.message);
     } finally {
-      button.disabled = false;
-      $("#message-scope").disabled = false;
+      setMessageControls(false);
     }
   });
 
@@ -2306,8 +3088,7 @@ function bindActions() {
   });
 
   $("#message-backup").addEventListener("click", async () => {
-    const button = $("#message-backup");
-    button.disabled = true;
+    setMessageControls(true);
     try {
       await api("/api/message-pool/backup", {
         method: "POST",
@@ -2317,19 +3098,30 @@ function bindActions() {
     } catch (error) {
       toast(error.message);
     } finally {
-      button.disabled = false;
+      setMessageControls(false);
     }
   });
 
   $("#logs-refresh").addEventListener("click", () => loadLogs().catch((error) => toast(error.message)));
-  $("#log-source").addEventListener("change", () => loadLogs().catch((error) => toast(error.message)));
+  $("#log-source").addEventListener("change", event => {
+    state.logSource = event.target.value;
+    loadLogs().catch(error => toast(error.message));
+  });
+  $("#log-profile").addEventListener("change", event => {
+    state.logProfile = event.target.value;
+    loadLogs().catch(error => toast(error.message));
+  });
   $("#log-filter").addEventListener("change", () => loadLogs().catch((error) => toast(error.message)));
   $("#log-lines").addEventListener("change", () => loadLogs().catch((error) => toast(error.message)));
   $("#log-search").addEventListener("input", () => {
+    ++state.logRequest;
     clearTimeout(state.logSearchTimer);
     state.logSearchTimer = setTimeout(() => loadLogs().catch((error) => toast(error.message)), 220);
   });
 
+  for (const input of $$("#schedule-enabled, #schedule-12h")) {
+    input.addEventListener("change", () => { state.scheduleDirty = true; });
+  }
   $("#schedule-save").addEventListener("click", async () => {
     const button = $("#schedule-save");
     if (state.scheduleSaveInFlight) return;
@@ -2338,7 +3130,8 @@ function bindActions() {
     const oldText = button.textContent;
     button.textContent = "Сохраняю";
     try {
-      await api("/api/schedule", {
+      $("#schedule-enabled").disabled = $("#schedule-12h").disabled = true;
+      const result = await api("/api/schedule", {
         method: "POST",
         body: JSON.stringify({
           enabled: $("#schedule-enabled").checked,
@@ -2347,13 +3140,19 @@ function bindActions() {
           every_12_hours: $("#schedule-12h").checked,
         }),
       });
+      if (result?.busy) {
+        toast("Расписание уже сохраняется. Ваши изменения не применены. Повторите позже.");
+        return;
+      }
+      state.scheduleDirty = false;
       toast("Автозапуск сохранён");
-      await refresh();
+      await refresh({fresh: true});
     } catch (error) {
       toast(error.message);
     } finally {
       state.scheduleSaveInFlight = false;
-      button.disabled = false;
+      $("#schedule-enabled").disabled = $("#schedule-12h").disabled = false;
+      button.disabled = scheduleState(state.diagnostics?.worker_schedule) === "unknown";
       button.textContent = oldText;
     }
   });
@@ -2367,14 +3166,14 @@ function bindActions() {
 
   $("#auth-backup-button").addEventListener("click", async () => {
     const button = $("#auth-backup-button");
+    const key = $("#bot-profile").value;
     button.disabled = true;
     try {
       const result = await api("/api/auth-backup", {
         method: "POST",
-        body: JSON.stringify({
-          bot_profile_key: $("#bot-profile").value,
-        }),
+        body: JSON.stringify({ bot_profile_key: key }),
       });
+      if ($("#bot-profile").value !== key) { toast(`Копия авторизации создана для профиля «${key}».`); return; }
       renderMaintenanceResult("Резервная копия авторизации", result);
       const status = $("#auth-backup-result");
       if (status) {
@@ -2392,7 +3191,7 @@ function bindActions() {
     } catch (error) {
       toast(error.message);
     } finally {
-      button.disabled = false;
+      if ($("#bot-profile").value === key) button.disabled = !key;
     }
   });
 
@@ -2421,9 +3220,9 @@ function bindActions() {
 
   $("#maintenance-button").addEventListener("click", async () => {
     const button = $("#maintenance-button");
-    const confirmed = await confirmAction({
+    const confirmed = await confirmBrowserAction({
       title: "Очистить кэш и старые копии?",
-      message: "Будут удалены ненужные временные данные. Последние резервные копии сохранятся.",
+      message: `Профиль «${$("#bot-profile").value}». Будут удалены ненужные временные данные. Последние резервные копии сохранятся.`,
       confirmLabel: "Очистить",
     });
     if (!confirmed) return;
@@ -2455,25 +3254,32 @@ function bindActions() {
         ? "Открываем TikTok…"
         : action === "verify" ? "Проверяем вход…" : "Отменяем вход…";
       try {
-        const result = await api(`/api/dedicated-login/${action}`, {
+        await api(`/api/dedicated-login/${action}`, {
           method: "POST", body: JSON.stringify({ bot_profile_key: profileKey }),
         });
+        if ($("#bot-profile").value !== profileKey) return;
         status.textContent = action === "open"
-          ? "Войдите в открывшемся окне. Затем закройте его и нажмите «Я вошёл — проверить»."
+          ? "Окно входа открыто."
           : action === "verify"
-            ? "Вы вошли. Можно отправлять сообщения."
+            ? "Вход в TikTok подтверждён."
             : "Вход отменён.";
-        await refresh();
+        await refresh({full: true});
       } catch (error) {
+        if ($("#bot-profile").value !== profileKey) return;
         status.textContent = error.message;
+        // Если Chrome не открылся, отметка начатого входа могла сохраниться.
+        if (action === "open") await loadSelectedBrowserProfile().catch(err => toast(err.message));
       } finally {
-        buttons.forEach((button) => { button.disabled = false; });
+        if ($("#bot-profile").value === profileKey && !state.loginInProgress) {
+          buttons.forEach((button) => { button.disabled = !profileKey; });
+        }
       }
     });
   }
 
   $("#session-import-button").addEventListener("click", async () => {
     const button = $("#session-import-button");
+    const key = $("#bot-profile").value;
     const input = $("#session-request");
     const status = $("#session-import-result");
     if (!input.value.trim()) {
@@ -2484,22 +3290,23 @@ function bindActions() {
     button.disabled = true;
     status.textContent = "Проверяем вход в отдельном профиле браузера… Дождитесь результата.";
     try {
-      const body = JSON.stringify({ request_text: input.value, bot_profile_key: $("#bot-profile").value });
+      const body = JSON.stringify({ request_text: input.value, bot_profile_key: key });
       input.value = "";
       const result = await api("/api/import-chrome-request", { method: "POST", body });
+      if ($("#bot-profile").value !== key) return;
       status.textContent = `Вход подтверждён и сохранён в профиле «${result.bot_profile_key}». Можно запускать worker.${result.backup ? " Предыдущая авторизация сохранена в резервной копии." : ""}`;
       toast("Авторизация TikTok сохранена");
-      await refresh();
+      await refresh({full: true});
     } catch (error) {
-      status.textContent = error.message;
+      if ($("#bot-profile").value === key) status.textContent = error.message;
     } finally {
-      button.disabled = false;
+      if ($("#bot-profile").value === key) button.disabled = !key;
     }
   });
 
   $("#import-button").addEventListener("click", async () => {
     const button = $("#import-button");
-    const confirmed = await confirmAction({
+    const confirmed = await confirmBrowserAction({
       title: "Импортировать данные из Chrome?",
       message: "Данные выбранного профиля Chrome будут скопированы в профиль приложения. Текущая авторизация может измениться.",
       confirmLabel: "Импортировать",
@@ -2532,7 +3339,7 @@ function bindActions() {
 
   $("#compact-browser-button").addEventListener("click", async () => {
     const button = $("#compact-browser-button");
-    const confirmed = await confirmAction({
+    const confirmed = await confirmBrowserAction({
       title: "Очистить кэш профиля?",
       message: "Временные файлы браузера будут удалены. Авторизация и рабочие cookies сохранятся.",
       confirmLabel: "Очистить",
@@ -2560,15 +3367,13 @@ function bindActions() {
 
   $("#prune-backups-button").addEventListener("click", async () => {
     try {
-      const browser = state.selectedBrowserProfile || (state.diagnostics && state.diagnostics.browser_profile) || {};
-      const backupCount = Number(browser.backup_count || 0) + Number(browser.auth_backup_count || 0);
-      if (backupCount <= 1) {
+      if (!hasOldBackups(state.selectedBrowserProfile)) {
         toast("Старых копий нет");
         return;
       }
-      const confirmed = await confirmAction({
+      const confirmed = await confirmBrowserAction({
         title: "Удалить старые резервные копии?",
-        message: `Для профиля ${$("#bot-profile").value} будет оставлена только последняя копия.`,
+        message: `Для профиля ${$("#bot-profile").value} останется последняя копия каждого вида.`,
         confirmLabel: "Удалить",
       });
       if (!confirmed) return;
@@ -2597,7 +3402,7 @@ function bindActions() {
       toast("Эта копия не прошла проверку");
       return;
     }
-    const confirmed = await confirmAction({
+    const confirmed = await confirmBrowserAction({
       title: "Восстановить авторизацию?",
       message: `Текущая авторизация профиля ${$("#bot-profile").value} будет сохранена в отдельной резервной копии перед восстановлением.`,
       confirmLabel: "Восстановить",
@@ -2631,7 +3436,7 @@ function bindActions() {
       toast("Выберите копию для удаления");
       return;
     }
-    const confirmed = await confirmAction({
+    const confirmed = await confirmBrowserAction({
       title: "Удалить выбранные резервные копии?",
       message: `Профиль: ${$("#bot-profile").value}. Будет удалено копий: ${items.length}.`,
       confirmLabel: "Удалить",
@@ -2717,12 +3522,19 @@ function startAutoRefresh() {
 
 function renderHomeQueue() {
   const queue = state.homeQueue;
-  if (!queue) { setPlainText("#queue-value", "Проверяем…"); setPlainText("#queue-meta", ""); return; }
+  if (!queue) { setPlainText("#queue-value", state.homeReadiness ? "Нет данных" : "Проверяем…"); setPlainText("#queue-meta", ""); return; }
+  if (queue.duplicate_targets) {
+    setPlainText("#queue-value", "Адресаты повторяются");
+    setPlainText("#queue-meta", "Проверьте имена и ссылки в профиле");
+    return;
+  }
   const nextAt = Number(queue.next_send_at || 0);
-  const left = nextAt ? Math.max(0, Math.round(nextAt - Date.now() / 1000)) : Number(queue.next_send_in_s || 0);
+  const left = nextAt ? Math.max(0, Math.ceil(nextAt - Date.now() / 1000)) : Number(queue.next_send_in_s || 0);
   const ready = Number(queue.ready_count || 0);
   const unknown = Number(queue.unconfirmed_count || 0);
-  const value = !queue.target_count ? "Нет адресата" : unknown ? "Проверьте чат" : ready > 0 ? "Можно отправить" : formatDuration(left);
+  const canSend = state.homeReadiness?.kind === "ok" && !$("#launch-selected").disabled;
+  const value = !queue.target_count ? "Нет адресата" : unknown ? "Проверьте чат"
+    : ready > 0 ? (canSend ? "Можно отправить" : "Без ожидания по времени") : formatDuration(left);
   const meta = !queue.target_count ? "Добавьте адресата в профиле" : unknown ? "Есть отправка без подтверждения" : ready ? `Готовы адресаты: ${ready} из ${queue.target_count}` : queue.next_target ? `Адресат: ${queue.next_target}` : "Пауза между отправками";
   setPlainText("#queue-value", value);
   setPlainText("#queue-meta", meta);
@@ -2745,7 +3557,7 @@ function bindShortcuts() {
   document.addEventListener("keydown", async (event) => {
     if (event.key === "F5") {
       event.preventDefault();
-      refresh({ full: state.fullDiagnosticsLoaded || isAdvancedView(state.activeView) }).catch((error) => toast(error.message));
+      $("#refresh-button").click();
       return;
     }
     if (event.ctrlKey && !event.shiftKey && /^[1-8]$/.test(event.key)) {

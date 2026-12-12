@@ -42,6 +42,82 @@ def checks(report):
     return {item['key']: item for item in report['checks']}
 
 
+def test_duplicate_recipient_is_reported_without_changing_profiles(diagnostic_app):
+    adapter = diagnostic_app
+    data = read_json(adapter.profiles_path)
+    data['alpha'].append({'name': 'alias', 'url': '@Alpha_friend'})
+    atomic_write_text(adapter.profiles_path, json.dumps(data))
+    before = adapter.profiles_path.read_bytes()
+    report = DiagnosticService(adapter).collect('alpha')
+    assert checks(report)['recipients']['blocking']
+    assert 'повтор' in checks(report)['recipients']['state']
+    assert adapter.profiles_path.read_bytes() == before
+
+
+def test_incomplete_stop_warns_about_schedule_until_cleared(diagnostic_app):
+    service = DiagnosticService(diagnostic_app)
+    diagnostic_app.update_control_state({'stop_requested': True})
+    controls = checks(service.collect('alpha'))['controls']
+    assert controls['status'] == 'warning'
+    assert 'по расписанию будет пропущен' in controls['details']
+    assert diagnostic_app.get_control_state()['stop_requested']
+    diagnostic_app.update_control_state({'stop_requested': False})
+    assert checks(service.collect('alpha'))['controls']['status'] == 'ok'
+
+
+def test_selected_log_never_uses_schedule_or_shared_errors(diagnostic_app):
+    adapter = diagnostic_app
+    alpha = adapter._bot_profile_root('alpha') / 'logs'
+    beta = adapter._bot_profile_root('beta') / 'logs'
+    for path in (alpha, beta):
+        path.mkdir(exist_ok=True)
+    (alpha / 'tiktok_worker.out.log').write_text('[ERROR] other failure\n')
+    (beta / 'tiktok_worker.out.log').touch()
+    (beta / 'tiktok_bot.log').write_text('[WARNING] private-entry\n')
+    adapter.launcher_log_path.write_text('[ERROR] launcher\n')
+    service = DiagnosticService(adapter)
+    report = service.run('beta')
+    item = checks(report)['logs']
+    assert item['errors'] == 0 and item['warnings'] == 1 and item['source'] == 'log'
+    assert 'private-entry' not in json.dumps(service.history())
+    assert checks(service.collect('alpha'))['logs']['errors'] == 1
+    assert adapter.get_control_state()['active_profile'] == 'alpha'
+
+
+def test_queue_and_cooldown_explain_skip_without_starting(diagnostic_app, monkeypatch):
+    adapter = diagnostic_app
+    service = DiagnosticService(adapter)
+    monkeypatch.setattr(adapter, 'get_target_state', lambda *_a, **_kw: {
+        'ready': False, 'cooldown_left_s': 90, 'next_send_at_text': '2026-12-12 21:00:00'})
+    entry = {'id': 'job', 'profile': 'beta', 'fingerprint': 'f', 'ignore_cooldown': False,
+             'boot_force': False, 'dry_run': False}
+    path = adapter.worker_queue().path
+    atomic_write_text(path, json.dumps({'waiting': [], 'history': [], 'awaiting_login': [entry]}))
+    before = path.read_bytes()
+    beta = checks(service.collect('beta'))
+    assert beta['queue']['status'] == 'warning' and 'продолжить' in beta['queue']['state']
+    assert beta['timing']['status'] == 'warning' and '21:00:00' in beta['timing']['details']
+    assert not beta['timing']['blocking']
+    assert checks(service.collect('alpha'))['queue']['status'] == 'ok'
+    monkeypatch.setattr(adapter, 'profile_login_confirmed', lambda _key: False)
+    assert checks(service.collect('beta'))['queue']['action'] == 'browser'
+    assert path.read_bytes() == before
+
+
+def test_unconfirmed_delivery_and_broken_history_remain_separate(diagnostic_app, monkeypatch):
+    adapter = diagnostic_app
+    monkeypatch.setattr(adapter, 'get_target_state', lambda *_a, **_kw: {'delivery_unconfirmed': True})
+    path = adapter.common_logs_dir / 'diagnostics_history.json'
+    atomic_write_text(path, '[{"checks":[null]}]')
+    service = DiagnosticService(adapter)
+    report = service.run('beta')
+    assert checks(report)['timing']['blocking']
+    assert checks(report)['timing']['action'] == 'profiles'
+    assert not report['log_saved'] and path.read_text() == '[{"checks":[null]}]'
+    with pytest.raises(ValueError):
+        service.history()
+
+
 def test_report_uses_selected_profile_own_text_and_does_not_write_settings(diagnostic_app, monkeypatch):
     adapter = diagnostic_app
     raw = read_json(adapter.profiles_path)
@@ -86,6 +162,20 @@ def test_independent_failures_are_reported_and_old_log_errors_do_not_block(diagn
     assert items['logs']['status'] == 'info'
     assert report['unknown'] == 2 and report['status'] != 'ok'
     assert adapter.worker_queue().path.read_text() == '{broken'
+
+
+def test_diagnostics_flags_disabled_startup_while_repeat_is_active(diagnostic_app, monkeypatch):
+    monkeypatch.setattr(diagnostic_app, 'get_worker_schedule_status_cached', lambda **_kw: {
+        'installed': True, 'enabled': True, 'every_12_hours': True,
+        'tasks': {'startup': {'installed': True, 'enabled': False}},
+    })
+    report = DiagnosticService(diagnostic_app).collect('beta')
+    schedule = checks(report)['schedule']
+    assert schedule['status'] == 'warning'
+    assert not schedule['blocking']
+    assert 'При входе в Windows: не включено' in schedule['details']
+    assert 'Повтор по времени: включён' in schedule['details']
+    assert 'Профиль расписания: alpha' in schedule['details']
 
 
 def test_self_test_and_audit_exclude_secrets_and_preserve_damaged_history(diagnostic_app, monkeypatch):
@@ -180,3 +270,11 @@ def test_diagnostic_page_runs_checks_and_self_test_and_opens_history(diagnostic_
         server.server_close()
         thread.join(3)
         AppShellHandler._clear_diagnostics_cache()
+
+
+def test_long_running_worker_warning_without_killing_process(diagnostic_app, monkeypatch):
+    adapter = diagnostic_app
+    adapter.update_control_state({'last_run_pid': 876, 'last_run_started_at': 1})
+    monkeypatch.setattr(adapter, '_pid_matches_script', lambda *args, **kwargs: True)
+    checks = DiagnosticService(adapter).collect()['checks']
+    assert any(item['status'] == 'warning' and 'двух часов' in str(item) for item in checks)

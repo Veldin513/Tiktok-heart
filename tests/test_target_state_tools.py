@@ -4,14 +4,35 @@ import datetime
 import json
 from pathlib import Path
 
+import pytest
+
 import yara_app.project_adapter as project_adapter
 from yara_app.project_adapter import ProjectAdapter
-from yara_app.ttbot.models import legacy_safe_filename, safe_name_key
+from yara_app.ttbot.models import ControlStore, StateStore, legacy_safe_filename, safe_name_key
 
 
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding='utf-8')
+
+
+@pytest.mark.parametrize('hours,elapsed,left', [
+    (1.5, 3600, 1800), ('0.5', 30, 1770), (0, 15, 43185),
+    (1, 3599.8, 1), (1, 3600, 0), (1, -60, 3660),
+])
+def test_worker_and_window_agree_on_remaining_time(tmp_path, monkeypatch, hours, elapsed, left):
+    raw = {'active_profile': 'alpha', 'cooldown_hours': hours}
+    _write(tmp_path / 'control/control_state.json', json.dumps(raw))
+    _write(tmp_path / 'control/profiles.json', json.dumps({'alpha': [{'name': 'demo'}]}))
+    folder = tmp_path / 'profiles/alpha/state'
+    _write(folder / f'last_send_{safe_name_key("demo")}.txt', '10000')
+    monkeypatch.setattr(project_adapter.time, 'time', lambda: 10000 + elapsed)
+    worker = StateStore(folder, ControlStore._state_from(raw).cooldown_hours).get_cooldown_status('demo')
+    adapter = ProjectAdapter(tmp_path)
+    view = adapter.get_target_state('demo', 'alpha')
+    queue = adapter.queue_snapshot('alpha')
+    assert worker.seconds_left == view['cooldown_left_s'] == queue['next_send_in_s'] == left
+    assert worker.allowed == view['ready'] == bool(queue['ready_count']) == (left == 0)
 
 
 def test_reset_target_cooldown_removes_only_active_runtime_last_send_file_for_unicode_name(tmp_path: Path) -> None:

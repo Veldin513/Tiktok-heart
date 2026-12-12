@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from pathlib import Path
 
 from yara_app.redaction import redact_secrets
+from yara_app.run_results import outcome
 from yara_app.telegram_setup import TelegramSetup, parse_chat_ids
 
 logger = logging.getLogger(__name__)
@@ -15,12 +17,13 @@ REASONS = {
     'session_import_required': 'Нужно снова войти в TikTok в разделе «Браузер».',
     'auth_failed': 'Не удалось подтвердить вход в TikTok.',
     'auth_check_inconclusive': 'TikTok не удалось проверить. Сообщения не отправлялись.',
-    'offline': 'Нет соединения с интернетом.',
+    'offline': 'Нет соединения с TikTok. Проверьте сеть.',
     'delivery_unconfirmed': 'TikTok не подтвердил доставку. Проверьте чат; повтор заблокирован.',
     'chat_not_confirmed': 'Не удалось подтвердить чат адресата.',
     'chat_blocked': 'Открытию чата мешает окно или ограничение TikTok.',
     'chat_not_ready': 'Чат TikTok не открылся. Отправка не начиналась.',
     'send_failed': 'Во время отправки произошла ошибка. Проверьте чат перед повтором.',
+    'recent_guard': 'Сообщение недавно отправлено. Повтор пропущен.',
     'send_rejected': 'TikTok отклонил отправку.',
     'send_not_attempted': 'Отправка не выполнялась: чат недоступен.',
     'local_state_write_failed': 'Сообщение принято TikTok, но пауза не записалась. Повтор заблокирован.',
@@ -31,6 +34,7 @@ REASONS = {
     'session_import_running': 'Профиль занят переносом входа.',
     'auth_backoff': 'Проверка входа отложена после предыдущей ошибки.',
     'no_targets': 'В профиле нет адресатов.',
+    'duplicate_targets': 'В профиле повторяется имя или ссылка адресата. Проверьте список перед запуском.',
     'unhandled_exception': 'Произошла ошибка запуска. Подробности в журнале приложения.',
     'worker_start_failed': 'Не удалось запустить рабочий процесс. Подробности в журнале.',
     'target_error': 'Ошибка обработки адресата. Подробности в журнале.',
@@ -46,17 +50,27 @@ def _telegram_text(text: str, limit: int) -> str:
 
 def report_text(summary: dict, *, status: str, reason: str = '', dry_run: bool = False) -> str:
     results = summary.get('results') or []
-    confirmed = sum(bool(item.get('success')) and item.get('confirmation') == 'server_ack' for item in results)
-    unknown = any(item.get('reason') in {'delivery_unconfirmed', 'send_failed'} for item in results)
-    reported = int(summary.get('success_count') or 0)
-    failed = int(summary.get('failed_count') or 0)
-    if dry_run:
+    reason = reason or summary.get('reason') or ''
+    dry_run = dry_run or summary.get('dry_run') is True
+    result = outcome({**summary, 'status': status, 'reason': reason, 'dry_run': dry_run})
+    confirmed = result['confirmed_count']
+    # Общие ошибки запуска входят в failed_count, но не относятся к адресатам.
+    run_errors = sum(item.get('target') == '__run__' and not item.get('success') and not item.get('skipped')
+                     for item in results)
+    failed = max(0, int(summary.get('failed_count') or 0) - run_errors)
+    if dry_run and result['code'] in {'failed', 'stopped', 'unknown'}:
+        title = '🧪 ' + result['label'] + ' — отправка отключена'
+    elif dry_run:
         title = '🧪 Проверочный запуск — отправка отключена'
-    elif unknown or reason == 'delivery_unconfirmed' or reported > confirmed:
+    elif result['code'] == 'unknown':
         title = '⚠️ Результат отправки требует проверки'
-    elif status == 'failed' or failed:
-        title = '⚠️ Отправлено не всё' if confirmed else '❌ Отправка не выполнена'
-    elif confirmed:
+    elif result['code'] == 'partial':
+        title = '⚠️ Отправлено не всё'
+    elif result['code'] in {'failed', 'rejected'}:
+        title = '❌ ' + result['label']
+    elif result['code'] == 'stopped':
+        title = '⏹ Отправка остановлена'
+    elif result['code'] == 'accepted':
         title = '✅ TikTok подтвердил отправку'
     else:
         title = '⏸ Отправка пропущена'
@@ -70,7 +84,7 @@ def report_text(summary: dict, *, status: str, reason: str = '', dry_run: bool =
             if item.get('error'):
                 lines.append('Причина: ' + redact_secrets(str(item['error']))[:1500])
             continue
-        if item.get('success') and item.get('confirmation') == 'server_ack':
+        if item.get('success') is True and item.get('confirmation') == 'server_ack':
             detail = 'отправлено; TikTok подтвердил'
             if item.get('reason'):
                 detail += '. ' + REASONS.get(item['reason'], 'Ошибка записи состояния.')
@@ -90,15 +104,16 @@ def error_photos(adapter, summary: dict) -> list[tuple[Path, str]]:
     seen = set()
     for item in summary.get('results') or []:
         raw = item.get('screenshot_path')
-        if not raw or item.get('success'):
+        if (not raw or item.get('success') or item.get('reason') != 'chat_blocked'
+                or item.get('target') in (None, '', '__run__')):
             continue
         try:
             folder = adapter._bot_profile_root(summary.get('profile_name')).resolve() / 'artifacts'
             path = Path(raw).resolve(strict=True)
-            if (not path.is_relative_to(folder) or path.suffix.lower() != '.png' or not path.name.startswith('error_')
+            if (not path.is_relative_to(folder) or path.suffix.lower() != '.png' or not re.fullmatch(r'error_notice_[a-f0-9]{32}\.png', path.name)
                     or not path.is_file() or path.stat().st_size > 8 * 1024 * 1024 or path in seen):
                 continue
-            caption = f'Скриншот ошибки · {summary.get("profile_name") or "default"}'
+            caption = f'Уведомление TikTok · {summary.get("profile_name") or "default"}'
             if item.get('target') != '__run__':
                 caption += f'\nАдресат: {item.get("target") or "—"}'
             caption += '\n' + str(item.get('error') or REASONS.get(item.get('reason'), 'Ошибка обработки страницы.'))
@@ -119,9 +134,12 @@ def notify_worker_result(adapter, summary: dict, *, status: str, reason: str = '
         config = setup._read()
         if not config.get('token') or not config.get('notify_worker_results', True):
             return {'ok': False, 'reason': 'not_configured'}
+        # Разовые отчёты работают и при выключенном боте. Список для текста и фото
+        # формируется здесь независимо от проверки прав в TelegramControlBot.
         admins = parse_chat_ids(config.get('admin_chat_ids', config.get('allowed_chat_ids', [])))
         owners = parse_chat_ids((config.get('profile_owners') or {}).get(summary.get('profile_name'), []))
-        ids = sorted(set(admins) | set(owners))
+        allowed = set(parse_chat_ids(config.get('allowed_chat_ids', [])))
+        ids = sorted(set(admins) | (set(owners) & allowed))
         text = report_text(summary, status=status, reason=reason, dry_run=dry_run)
         photos = error_photos(adapter, summary)
         sent = 0

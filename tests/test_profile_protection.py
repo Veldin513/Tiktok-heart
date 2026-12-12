@@ -259,3 +259,22 @@ def test_normal_settings_stay_compatible_when_protection_disabled(tmp_path):
     path = tmp_path / 'control/profiles.json'
     atomic_write_text(path, '{"normal":[]}')
     assert json.loads(path.read_text()) == {'normal': []}
+
+
+def test_backup_encryption_failure_never_publishes_plaintext(protected, monkeypatch):
+    adapter, _ = protected
+    enable_protection(adapter)
+    folder = adapter.base_dir / 'backups/auth'
+    import yara_app.profile_vault as vault
+    original = vault.encrypt_file
+
+    def fail(source, destination, key, purpose):
+        if purpose == 'auth-backup':
+            assert not list(folder.glob('*.zip'))
+            raise OSError('disk error')
+        return original(source, destination, key, purpose)
+
+    monkeypatch.setattr(vault, 'encrypt_file', fail)
+    with pytest.raises(OSError, match='disk error'):
+        adapter.create_auth_backup('default')
+    assert not list(folder.iterdir())

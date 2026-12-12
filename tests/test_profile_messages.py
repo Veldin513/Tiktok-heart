@@ -20,6 +20,19 @@ def adapter(tmp_path):
     return adapter
 
 
+def test_utf8_signature_does_not_turn_first_comment_into_a_message(adapter, monkeypatch):
+    adapter.message_pool_path.write_text('# Note\nHello\nHello\n', encoding='utf-8-sig')
+    monkeypatch.setattr(models, 'PROFILES_FILE', adapter.profiles_path)
+    monkeypatch.setattr(models, 'MESSAGE_POOL_FILE', adapter.message_pool_path)
+    store = object.__new__(models.ControlStore)
+    assert store.load_messages('alpha') == ['Hello']
+    assert adapter.get_profile_messages('alpha')['text'] == 'Hello'
+    assert adapter.get_message_pool_stats()['count'] == 1
+    snapshot = adapter.get_message_pool_snapshot()
+    assert snapshot['stats']['comment_lines'] == 1
+    assert snapshot['text'].startswith('# Note')
+
+
 def test_profile_text_reaches_worker_without_changing_other_profiles(adapter, monkeypatch):
     original_pool = adapter.message_pool_path.read_bytes()
     beta = read_json(adapter.profiles_path)['beta']

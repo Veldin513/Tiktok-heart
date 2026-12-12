@@ -247,7 +247,7 @@ def test_oversized_zip_is_rejected_before_decompression(tmp_path, monkeypatch):
     adapter = ProjectAdapter(tmp_path)
     folder = tmp_path / 'backups/auth'
     folder.mkdir(parents=True)
-    path = folder / 'auth_backup_main_test.zip'
+    path = folder / 'auth_backup_main_20261010_100000.zip'
     with zipfile.ZipFile(path, 'w') as archive:
         archive.writestr('profiles/main/state/a', 'a')
     original = zipfile.ZipFile.infolist
@@ -282,8 +282,11 @@ def test_telegram_form_save_and_edit_in_hidden_browser(local_server, monkeypatch
         page.on('pageerror', lambda error: errors.append(str(error)))
         try:
             page.goto(f'http://127.0.0.1:{local_server}/')
-            page.locator('#mode-toggle').click()
-            page.locator('[data-view="services"]').click()
+            assert page.locator('[data-view="services"]').is_visible()
+            page.locator('#home-telegram').click()
+            assert page.locator('#view-services').is_visible()
+            assert page.locator('#telegram-toggle').is_hidden()
+            assert page.locator('#telegram-send-test').is_hidden()
             page.wait_for_function('window.document.querySelector("#telegram-admin").value === "Admin"')
             page.locator('#telegram-token').fill(TOKEN)
             page.locator('#telegram-check').click()
@@ -297,9 +300,26 @@ def test_telegram_form_save_and_edit_in_hidden_browser(local_server, monkeypatch
             response = page.request.get(f'http://127.0.0.1:{local_server}/api/telegram/settings')
             assert TOKEN not in response.text()
             assert response.json()['data']['allowed_chat_ids'] == [12345]
+            page.locator('#telegram-toggle').wait_for()
+            page.locator('#telegram-send-test').click()
+            assert 'Все сохранённые' in page.locator('#confirm-message').inner_text()
+            page.keyboard.press('Escape')
             page.locator('#telegram-admin').fill('Edited owner')
+            assert page.locator('#telegram-send-test').is_disabled()
             page.locator('#telegram-settings-form button[type=submit]').click()
             page.get_by_text('Сохранено. Нажмите', exact=False).wait_for()
             assert not errors
         finally:
             browser.close()
+
+
+def test_telegram_stale_form_cannot_overwrite_access_changes(tmp_path, monkeypatch):
+    adapter = ProjectAdapter(tmp_path)
+    adapter.ensure_runtime_files()
+    monkeypatch.setattr(adapter, 'get_telegram_bot_status', lambda: SimpleNamespace(running=False))
+    setup = TelegramSetup(adapter)
+    saved = setup.save({'token': TOKEN, 'admin_chat_ids': [123], 'allowed_chat_ids': []})
+    setup.change_access(123, 456, 'user')
+    with pytest.raises(ValueError, match='Настройки изменились'):
+        setup.save({'revision': saved['revision'], 'admin_chat_ids': [123], 'allowed_chat_ids': []})
+    assert setup.public_settings()['allowed_chat_ids'] == [123, 456]

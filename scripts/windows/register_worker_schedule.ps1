@@ -177,6 +177,8 @@ else {
     Remove-WorkerTaskIfExists $TaskName
 }
 
+# Both saved options refer to the same interactive sign-in task. Only this task
+# receives --boot-force. The repeating task uses the normal sending interval.
 if ($AtStartupEnabled -or $AtLogonEnabled) {
     $startupTrigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
     try {

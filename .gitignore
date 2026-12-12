@@ -54,6 +54,8 @@ control/*.lock
 release/
 
 # Runtime control/state files
+/message_pool.txt
+/message_pool.txt.lock
 control/*.json
 !control/*.example.json
 !control/.gitkeep

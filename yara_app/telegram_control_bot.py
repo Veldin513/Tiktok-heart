@@ -9,8 +9,10 @@ import os
 import time
 import urllib.error
 import urllib.request
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Thread
 from typing import Any
 
 from yara_app.fileio import atomic_write_text, file_lock, read_json
@@ -19,8 +21,9 @@ from yara_app.project_adapter import ProjectAdapter
 from yara_app.redaction import RedactingFormatter
 from yara_app.telegram_errors import TelegramAPIError
 from yara_app.telegram_login import TelegramLoginControls
-from yara_app.telegram_profiles import PersonalProfileControls
+from yara_app.telegram_profiles import PersonalProfileControls, profile_token, run_token
 from yara_app.telegram_setup import TelegramSetup, parse_chat_ids
+from yara_app.worker_queue import launch_revision
 
 CONFIG_NAME = "telegram_bot_v2.json"
 LOCK_NAME = "telegram_bot_v2.lock"
@@ -107,27 +110,25 @@ class MenuBuilder:
 
     @classmethod
     def main_inline(cls, *, admin: bool = True) -> dict[str, Any]:
-        rows = [[("👤 Все профили" if admin else "👤 Мой профиль", "nav:recipients")],
-                [("📊 Статус", "nav:status"), ("🆔 Мой ID", "nav:myid")]]
+        rows = [[("👤 Все профили" if admin else "👤 Мои профили", "nav:recipients"),
+                 ("📋 Очередь", "nav:queue")]]
         if admin:
-            rows += [[("🛠 Общее управление", "nav:control")],
-                     [("💬 Сообщения", "nav:messages"), ("🧪 Диагностика", "nav:diag")],
-                     [("🔑 Пользователи и права", "nav:access")]]
-        rows.append([('❔ Как пользоваться', 'nav:help')])
-        rows.append([('📋 Очередь отправки', 'nav:queue')])
+            rows += [[("▶ Управление", "nav:control"), ("🔑 Пользователи и права", "nav:access")],
+                     [("💬 Общие тексты", "nav:messages"), ("🧪 Диагностика", "nav:diag")]]
+        rows += [[("📊 Статус", "nav:status"), ("🆔 Мой ID", "nav:myid"), ("❔ Помощь", "nav:help")]]
         return cls.inline(rows)
 
     @classmethod
-    def control(cls, worker_running: bool, paused: bool) -> dict[str, Any]:
-        worker_button = ("⏹ Остановить" if worker_running else "▶ Запустить", "act:worker:toggle")
-        pause_button = ("▶ Снять паузу" if paused else "⏸ Пауза", "act:pause:toggle")
-        return cls.inline(
-            [
-                [worker_button, ("🔁 Перезапуск", "act:worker:restart")],
-                [pause_button, ("📊 Статус", "nav:status")],
-                [("⬅ Назад", "nav:main")],
-            ]
-        )
+    def control(cls, actions: dict[str, str], paused: bool, *, can_resume=True, dry_run=False) -> dict[str, Any]:
+        labels = {"stop": "⏹ Остановить отправку", "start": "▶ Запустить отправку", "restart": "🔁 Перезапуск"}
+        if dry_run:
+            labels = {"stop": "⏹ Остановить проверку", "start": "▶ Запустить проверку", "restart": "🔁 Перезапустить проверку"}
+        pause_button = ("▶ Снять общую паузу", "act:pause:off") if paused else ("⏸ Общая пауза", "act:pause:on")
+        rows = [[(labels[op], command)] for op, command in actions.items()]
+        if not paused or can_resume:
+            rows.append([pause_button])
+        rows.append([("⬅ Меню", "nav:main"), ("Обновить", "nav:control")])
+        return cls.inline(rows)
 
     @classmethod
     def profiles(cls, profiles_text_chunk: list[tuple[int, str, bool]], page: int, total_pages: int) -> dict[str, Any]:
@@ -147,8 +148,11 @@ class MenuBuilder:
         return cls.inline(rows)
 
     @classmethod
-    def secondary(cls) -> dict[str, Any]:
-        return cls.inline([[ ("⬅ Назад", "nav:main"), ("♻ Обновить", "nav:refresh") ]])
+    def secondary(cls, route: str = "status") -> dict[str, Any]:
+        row = [("⬅ Главное меню", "nav:main")]
+        if route != "help":
+            row.append(("Обновить", f"nav:{route}"))
+        return cls.inline([row])
 
 
 class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
@@ -165,6 +169,7 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
         self.pending_profile_inputs = {}
         self.pending_access_inputs = {}
         self.access_confirmations = {}
+        self._running_panels = {}
         self.logger = self._configure_logger()
         self._init_login()
 
@@ -234,9 +239,8 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
         except TimeoutError:
             return False
         existing_pid = self.adapter._read_pid_file(self.lock_path)
-        launcher = (existing_pid == os.getppid() and self.adapter._pid_matches_script(
-            existing_pid, self.adapter.telegram_script_path)) if existing_pid else False
-        if existing_pid and existing_pid != self.instance_pid and self.adapter._pid_exists(existing_pid) and not launcher:
+        if (existing_pid and existing_pid not in (self.instance_pid, os.getppid())
+                and self.adapter._pid_matches_script(existing_pid, self.adapter.telegram_script_path)):
             lease.__exit__(None, None, None)
             return False
         try:
@@ -311,19 +315,22 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
         text: str,
         reply_markup: dict[str, Any],
         message_id: int | None = None,
-    ) -> None:
+        *, home: bool = False,
+    ) -> bool:
+        """Return True only when the original message still displays this menu."""
         reply_markup = copy.deepcopy(reply_markup)
         rows = reply_markup.get('inline_keyboard', [])
-        if rows and rows[-1] != [{'text': '🏠 Главное меню', 'callback_data': 'nav:main'}]:
+        if rows and not home and not any(b['callback_data'] == 'nav:main' for row in rows for b in row):
             rows.append([{'text': '🏠 Главное меню', 'callback_data': 'nav:main'}])
         if message_id is None:
             self.api.send_message(chat_id, text, reply_markup)
-            return
+            return False
         try:
             self.api.edit_message_text(chat_id, message_id, text, reply_markup)
+            return True
         except TelegramAPIError as exc:
             if exc.unchanged:
-                return
+                return True
             if exc.code != 400:
                 raise
             self.api.send_message(chat_id, text, reply_markup)
@@ -331,35 +338,135 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
             if exc.code != 400:
                 raise
             self.api.send_message(chat_id, text, reply_markup)
+        return False
+
+    def _watch_launch_panel(self, chat_id, message_id, started, profile_key=None):
+        # Один раз после запуска, без опроса очереди и ожидания в потоке команд.
+        if not getattr(started, 'pid', None) or not started.running:
+            return
+        marker = self._running_panels[chat_id] = object()
+        token = self.settings.token
+
+        def finish():
+            try:
+                # Не редактируем карточку сразу после ответа Telegram на нажатие.
+                time.sleep(1.1)
+                if self._running_panels.get(chat_id) is not marker:
+                    return
+                current = self.adapter.get_worker_status()
+                if current.running and current.pid != started.pid:
+                    return
+                # После загрузки модулей тот же процесс уточняет время старта в control_state.
+                started_at = current.started_at if current.running else started.started_at
+                if not self.adapter.wait_for_worker_exit(started.pid, started_at):
+                    return
+                if self.adapter.get_worker_status().running:
+                    return
+                settings = self._load_settings()
+                if settings.token != token or chat_id not in settings.allowed_chat_ids:
+                    return
+                if chat_id not in settings.admin_chat_ids and chat_id not in settings.profile_owners.get(profile_key, []):
+                    return
+                route = ('Открыть профиль', f'p:{profile_token(profile_key)}:open') if profile_key else ('Управление', 'nav:control')
+                if self._running_panels.get(chat_id) is marker:
+                    # При удалении сообщения или отказе Telegram не отправляем новое.
+                    self.api.edit_message_text(chat_id, message_id, 'Запуск больше не активен. Проверьте итог в истории.',
+                                               MenuBuilder.inline([[route, ('Главное меню', 'nav:main')]]))
+            except (OSError, ValueError, RuntimeError) as exc:
+                self.logger.warning('Не удалось обновить карточку запуска: %s', type(exc).__name__)
+            finally:
+                if self._running_panels.get(chat_id) is marker:
+                    self._running_panels.pop(chat_id, None)
+
+        Thread(target=finish, daemon=True).start()
 
     def _render_main_text(self, chat_id: int) -> str:
-        role = 'Администратор: доступны все профили и общие настройки.' if self._is_admin(chat_id) else 'Вам доступны только ваши личные профили.'
-        return 'TikTok Heart\n' + role + '\n\nОткройте профиль, чтобы войти в TikTok, выбрать получателя или отправить сообщение.'
+        if self._is_admin(chat_id):
+            return 'TikTok Heart · Администратор\nВыберите профиль для отправки или откройте общие настройки.'
+        return 'TikTok Heart\nВыберите свой профиль.'
 
-    def _send_main_entry(self, chat_id: int) -> None:
+    def _send_main_entry(self, chat_id: int, message_id=None) -> None:
         self._remember_chat(chat_id)
         self._clear_pending(chat_id)
-        self.api.send_message(chat_id, self._render_main_text(chat_id), MenuBuilder.main_inline(admin=self._is_admin(chat_id)))
+        admin = self._is_admin(chat_id)
+        if not admin:
+            profiles = self._user_profiles(chat_id)
+            if len(profiles) == 1:
+                self._send_profile_panel(chat_id, profiles[0], message_id, personal_home=True)
+                return
+        markup = MenuBuilder.main_inline(admin=admin)
+        self._safe_edit_or_send(chat_id, self._render_main_text(chat_id), markup, message_id, home=True)
+
+    def _send_help(self, chat_id: int, message_id=None) -> None:
+        self._safe_edit_or_send(chat_id,
+            '1. В профиле войдите в TikTok и добавьте адресата.\n'
+            '2. В «Мой текст» выберите, что отправить.\n'
+            '3. Нажмите «Запустить отправку». Если идёт другая отправка, ваша подождёт.\n\n'
+            'Результат появится в «Истории». Остановка одной отправки сохраняет расписание.',
+            MenuBuilder.secondary("help"), message_id)
+
+    def _cancel_input(self, chat_id: int, message_id=None) -> None:
+        pending = self.pending_profile_inputs.get(chat_id)
+        self._clear_pending(chat_id)
+        if pending:
+            profile = next((p for p in self._user_profiles(chat_id) if p.key == pending['profile']), None)
+            if profile:
+                self._send_profile_panel(chat_id, profile, message_id, notice='Изменение отменено.')
+                return
+        self._send_main_entry(chat_id, message_id)
 
     def _send_profiles(self, chat_id: int, message_id: int | None = None, page: int = 0) -> None:
         self._send_profile_list(chat_id, message_id, page)
 
-    def _send_control(self, chat_id: int, message_id: int | None = None) -> None:
+    def _control_snapshot(self):
+        # Подписи и кнопки должны относиться к одному и тому же профилю и запуску.
         state = self.adapter.get_control_state()
         worker = self.adapter.get_worker_status()
-        self._safe_edit_or_send(
-            chat_id,
-            self._view_status(chat_id),
-            MenuBuilder.control(worker.running, bool(state.get("paused"))),
-            message_id,
-        )
+        profiles = self.adapter.get_profiles()
+        text = self._admin_status(state, worker.running, profiles)
+        actions = {}
+        run = run_token(worker.pid, worker.started_at) if worker.running else '-'
+        if worker.running:
+            actions['stop'] = f'act:worker:stop:{run}'
+        # При ошибке очереди нельзя прервать текущую работу ради заведомо неудачного перезапуска.
+        can_resume = not state.get('stop_requested')
+        try:
+            self.adapter.worker_queue().read()
+        except (ValueError, OSError):
+            text += '\nНе удалось прочитать очередь. Проверьте её в приложении.'
+            can_resume = False
+        if can_resume and not state.get('paused'):
+            profile = next((p for p in profiles if p.key == state.get('active_profile')), None)
+            messages = None
+            if profile and profile.enabled and profile.raw.get('targets') and not profile.raw.get('duplicate_targets'):
+                # Остановка доступна даже при ошибке чтения текста.
+                with suppress(ValueError, OSError):
+                    messages = self.adapter.get_profile_messages(profile.key)
+            if messages and messages['count']:
+                revision = launch_revision(profile, messages, state.get('dry_run'))
+                if not worker.running:
+                    actions['start'] = f'act:worker:start:{revision}'
+                actions['restart'] = f'act:worker:restart:{run}:{revision}'
+            else:
+                text += '\nДля запуска проверьте профиль расписания, адресатов и текст.'
+        return state, text, actions, can_resume
+
+    def _send_control(self, chat_id: int, message_id: int | None = None, notice: str = '') -> bool:
+        state, text, actions, can_resume = self._control_snapshot()
+        if notice:
+            text = notice + '\n\n' + text
+        markup = MenuBuilder.control(actions, bool(state.get('paused')), can_resume=can_resume, dry_run=state.get('dry_run'))
+        return self._safe_edit_or_send(chat_id, text, markup, message_id) and 'stop' in actions
 
     def _handle_text_action(self, chat_id: int, text: str) -> bool:
         """Handle slash commands only — reply keyboard removed, inline only."""
         normalized = text.strip()
         if normalized in {'/start', '/menu', '/help', '/status', '/profiles', '/control', '/diag'}:
             self._clear_pending(chat_id)
-        if normalized in {"/start", "/menu", "/help"}:
+        if normalized == "/help":
+            self._send_help(chat_id)
+            return True
+        if normalized in {"/start", "/menu"}:
             self._send_main_entry(chat_id)
             return True
         if normalized in {"/status"}:
@@ -372,7 +479,7 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
             self._send_control(chat_id)
             return True
         if normalized in {"/diag"}:
-            self.api.send_message(chat_id, self.adapter.render_diagnostics_text(), MenuBuilder.secondary())
+            self.api.send_message(chat_id, self.adapter.render_diagnostics_text(), MenuBuilder.secondary("diag"))
             return True
         return False
 
@@ -388,6 +495,7 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
         elif self._handle_login_input(message):
             return
         if command == '/id' or text == '🆔 Мой ID':
+            self._clear_pending(chat_id)
             self._send_id(chat_id)
             return
         if not self._authorized(chat_id):
@@ -396,8 +504,7 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
         self._ensure_user_profile(message)
         self._remember_chat(chat_id)
         if command == '/cancel':
-            self._clear_pending(chat_id)
-            self._safe_edit_or_send(chat_id, 'Изменение отменено.', MenuBuilder.main_inline(admin=self._is_admin(chat_id)))
+            self._cancel_input(chat_id)
             return
         if not text.startswith('/') and self._handle_access_input(chat_id, text):
             return
@@ -436,14 +543,7 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
             return
 
         if route == 'help':
-            self._safe_edit_or_send(chat_id,
-                '1. Откройте свой профиль.\n2. Нажмите «Войти» и выберите QR или пароль.\n'
-                '3. Укажите получателя и нажмите «Запустить отправку».\n\n'
-                'Если TikTok попросит код, пришлите его в этот чат.', MenuBuilder.secondary(), message_id)
-            return
-
-        if route == 'myid':
-            self._send_id(chat_id)
+            self._send_help(chat_id, message_id)
             return
         if route == 'recipients':
             self._send_profile_list(chat_id, message_id, int(parts[2]) if len(parts) > 2 else 0)
@@ -454,16 +554,16 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
         if not self._is_admin(chat_id) and route not in {'main', 'status', 'refresh'}:
             raise PermissionError('Общие настройки доступны только администратору.')
         if route == "main":
-            self._safe_edit_or_send(chat_id, self._render_main_text(chat_id), MenuBuilder.main_inline(admin=self._is_admin(chat_id)), message_id)
+            self._send_main_entry(chat_id, message_id)
             return
         if route in {"refresh", "status"}:
             self._safe_edit_or_send(chat_id, self._view_status(chat_id), MenuBuilder.secondary(), message_id)
             return
         if route == "messages":
-            self._safe_edit_or_send(chat_id, self.adapter.render_messages_text(), MenuBuilder.secondary(), message_id)
+            self._safe_edit_or_send(chat_id, self.adapter.render_messages_text(), MenuBuilder.secondary("messages"), message_id)
             return
         if route == "diag":
-            self._safe_edit_or_send(chat_id, self.adapter.render_diagnostics_text(), MenuBuilder.secondary(), message_id)
+            self._safe_edit_or_send(chat_id, self.adapter.render_diagnostics_text(), MenuBuilder.secondary("diag"), message_id)
             return
         if route == "control":
             self._send_control(chat_id, message_id)
@@ -481,22 +581,33 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
 
         if target == "worker":
             op = parts[2]
-            if op == "toggle":
-                worker = self.adapter.get_worker_status()
-                if worker.running:
-                    self.adapter.stop_worker()
+            notice = ''
+            started = None
+            with file_lock(self.adapter.control_dir / 'worker_launch'):
+                state, _, actions, _ = self._control_snapshot()
+                if actions.get(op) != command:
+                    notice = 'Кнопка устарела. Проверьте состояние и выберите действие заново.'
                 else:
-                    self.adapter.start_profile_worker(self.adapter.get_control_state()['active_profile'], ignore_cooldown=True, requester_id=chat_id)
-            elif op == "restart":
-                self.adapter.stop_worker()
-                self.adapter.start_profile_worker(self.adapter.get_control_state()['active_profile'], ignore_cooldown=True, requester_id=chat_id)
-            self._send_control(chat_id, message_id)
+                    if op in {'stop', 'restart'} and 'stop' in actions:
+                        stopped = self.adapter.stop_worker()
+                        if op == 'restart' and getattr(stopped, 'running', False):
+                            raise ValueError('Остановка ещё не завершена. Повторный запуск отменён.')
+                    if op in {'start', 'restart'}:
+                        started = self.adapter.start_profile_worker(state['active_profile'], ignore_cooldown=True, requester_id=chat_id)
+            if self._send_control(chat_id, message_id, notice) and started:
+                self._watch_launch_panel(chat_id, message_id, started)
             return
 
         if target == "pause":
-            state = self.adapter.get_control_state()
-            paused = not bool(state.get("paused"))
-            self.adapter.set_paused(paused)
+            op = parts[2]
+            with file_lock(self.adapter.control_dir / 'worker_launch'):
+                state = self.adapter.get_control_state()
+                if op == 'off' and state.get('paused') and not state.get('stop_requested'):
+                    # Проверяем очередь до снятия паузы, чтобы ошибка чтения не изменила настройку.
+                    self.adapter.worker_queue().read()
+                    self.adapter.set_paused(False)
+                elif op == 'on' and not state.get('paused'):
+                    self.adapter.set_paused(True)
             self._send_control(chat_id, message_id)
             return
 
@@ -523,7 +634,9 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
             return
         if data == 'nav:myid':
             self._answer_callback(query_id)
-            self._send_id(chat_id)
+            self.login.cancel(chat_id)
+            self._clear_pending(chat_id)
+            self._send_id(chat_id, message_id)
             return
 
         if not self._authorized(chat_id):
@@ -533,7 +646,7 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
         self._remember_chat(chat_id)
         fresh = self._answer_callback(query_id)
         if not fresh and (data.startswith(('act:', 'access:', 'auth:', 'q:')) or
-                          (data.startswith('p:') and data.split(':')[2] != 'open')):
+                          (data.startswith('p:') and data.split(':')[2:3] != ['open'])):
             self._safe_edit_or_send(chat_id, 'Эта кнопка нажата слишком давно. Выберите действие ещё раз.',
                                     MenuBuilder.main_inline(admin=self._is_admin(chat_id)), message_id)
             return
@@ -542,8 +655,7 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
             return
         if data == 'input:cancel':
             self.login.cancel(chat_id)
-            self._clear_pending(chat_id)
-            self._safe_edit_or_send(chat_id, 'Изменение отменено.', MenuBuilder.main_inline(admin=self._is_admin(chat_id)), message_id)
+            self._cancel_input(chat_id, message_id)
             return
         if data.startswith('access:'):
             self._handle_access_callback(chat_id, message_id, data)
@@ -552,6 +664,7 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
             self._handle_login_callback(chat_id, data)
             return
         if data.startswith('q:'):
+            self._clear_pending(chat_id)
             self._handle_worker_queue_callback(chat_id, message_id, data)
             return
         if data.startswith('p:'):
@@ -561,6 +674,7 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
             self._handle_navigation(chat_id, message_id, data)
             return
         if data.startswith("act:"):
+            self._clear_pending(chat_id)
             self._handle_action(chat_id, message_id, data)
             return
         self._safe_edit_or_send(chat_id, 'Меню обновилось. Выберите нужный пункт.',
@@ -576,9 +690,12 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
             return False
 
     def process_update(self, update: dict[str, Any]) -> None:
+        # Права могли измениться между показом меню и нажатием кнопки или вводом ответа.
         self.settings = self._load_settings()
         message = update.get('message') or (update.get('callback_query') or {}).get('message') or {}
         chat_id = (message.get('chat') or {}).get('id')
+        if isinstance(chat_id, int):
+            self._running_panels.pop(chat_id, None)
         try:
             if isinstance(update.get('message'), dict) and message.get('text'):
                 self._handle_command(message)

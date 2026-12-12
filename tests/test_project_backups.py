@@ -29,6 +29,7 @@ def test_auth_backup_includes_authorization_files_and_skips_heavy_caches(tmp_pat
     with zipfile.ZipFile(result["path"]) as archive:
         names = set(archive.namelist())
     assert "BACKUP_MANIFEST.json" in names
+    assert not any(name.endswith(".lock") for name in names)
     assert "profiles/main/browser/user_data/Local State" in names
     assert "profiles/main/browser/user_data/Default/Network/Cookies" in names
     assert "profiles/main/browser/user_data/Default/Local Storage/leveldb/auth.ldb" in names
@@ -43,6 +44,8 @@ def test_public_project_backup_excludes_runtime_private_files(tmp_path: Path, mo
     _write(tmp_path / "README.md", "# App")
     _write(tmp_path / "pyproject.toml", "[tool.ruff]\n")
     _write(tmp_path / "yara.zip", "old archive")
+    _write(tmp_path / "message_pool.txt", "private text")
+    _write(tmp_path / "scripts" / ".env.local", "private settings")
     _write(tmp_path / "app_shell" / "web" / "app.js", "console.log('ok')")
     _write(tmp_path / "control" / "control_state.example.json", "{}")
     _write(tmp_path / "control" / "control_state.json", "{}")
@@ -66,6 +69,8 @@ def test_public_project_backup_excludes_runtime_private_files(tmp_path: Path, mo
     assert "README.md" in names
     assert "pyproject.toml" in names
     assert "yara.zip" not in names
+    assert "message_pool.txt" not in names
+    assert "scripts/.env.local" not in names
     assert "app_shell/web/app.js" in names
     assert "control/control_state.example.json" in names
     assert "control/control_state.json" not in names
@@ -145,3 +150,16 @@ def test_restore_auth_backup_rejects_zip_slip_member(tmp_path: Path) -> None:
 
     assert validation["ok"] is False
     assert validation["blocked_count"] == 1
+
+
+def test_backup_cleanup_distinguishes_profiles_with_common_prefix(tmp_path):
+    adapter = ProjectAdapter(tmp_path)
+    folder = tmp_path / 'backups/auth'
+    own = folder / 'auth_backup_main_20261212_190000_1.zip'
+    other = folder / 'auth_backup_main_work_20261212_190000.zip'
+    for path in (own, other):
+        _write(path)
+    assert adapter._auth_backup_files('main') == [own]
+    assert adapter._auth_backup_files('main_work') == [other]
+    adapter.prune_auth_backups('main', keep_latest=0)
+    assert other.exists() and not own.exists()

@@ -5,13 +5,15 @@ import os
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import psutil
 import pytest
 
 from yara_app.fileio import file_lock
 from yara_app.project_adapter import ProjectAdapter, WorkerStatus
-from yara_app.worker_queue import LoginRequired, WorkerQueue
+from yara_app.worker_queue import LoginRequired, WorkerQueue, cancellation_token
 
 
 @pytest.fixture
@@ -305,6 +307,35 @@ def test_stop_all_cancels_waiting_work_before_stopping_current(runtime, monkeypa
     assert len(stopped) == 2
 
 
+@pytest.mark.parametrize('failed', [('queue',), ('telegram',), ('worker',), ('worker', 'telegram')])
+def test_partial_stop_tries_every_component_without_restarting(runtime, monkeypatch, failed):
+    adapter, _state = runtime
+    adapter.update_control_state({'paused': True, 'custom': 'keep'})
+    calls = []
+
+    def action(name):
+        calls.append(name)
+        if name in failed:
+            raise RuntimeError('private detail')
+        return WorkerStatus(False, None)
+
+    monkeypatch.setattr(WorkerQueue, 'cancel', lambda _q: action('queue'))
+    monkeypatch.setattr(adapter, 'stop_worker', lambda: action('worker'))
+    monkeypatch.setattr(adapter, 'stop_telegram_bot', lambda: action('telegram'))
+    monkeypatch.setattr(adapter, 'start_all', lambda: pytest.fail('partial stop must not restart'))
+    with pytest.raises(RuntimeError) as error:
+        adapter.restart_all()
+    assert calls == ['queue', 'worker', 'telegram']
+    labels = {'worker': 'отправку', 'telegram': 'управление Telegram', 'queue': 'очередь'}
+    for key, label in labels.items():
+        assert (label in str(error.value)) == (key in failed)
+    log = adapter.launcher_log_path.read_text(encoding='utf-8')
+    assert 'private detail' not in log + str(error.value)
+    assert all(f'stop_all {key} RuntimeError' in log for key in failed)
+    state = adapter.get_control_state()
+    assert state['paused'] and state['active_profile'] == 'alpha' and state['custom'] == 'keep'
+
+
 @pytest.mark.parametrize('flag', ['paused', 'stop_requested'])
 def test_pause_and_stop_hold_waiting_jobs(runtime, flag):
     adapter, state = runtime
@@ -316,6 +347,95 @@ def test_pause_and_stop_hold_waiting_jobs(runtime, flag):
     adapter.update_control_state({flag: False})
     WorkerQueue(adapter).run()
     assert [p for p, _ in state['starts']] == ['beta']
+
+
+@pytest.mark.parametrize('reset', [False, True])
+def test_unpause_waits_for_exiting_dispatcher(runtime, monkeypatch, reset):
+    adapter, _state = runtime
+    enqueue(adapter, 'beta')
+    adapter.set_paused(True)
+    queue = adapter.worker_queue()
+    resumed = []
+    attempted = threading.Event()
+
+    def observe_launch_lock(path, **kwargs):
+        if path == queue.launch_lock:
+            attempted.set()
+        return file_lock(path, **kwargs)
+
+    def kick(self):
+        try:
+            with file_lock(self.dispatch_lock, timeout=0):
+                resumed.append(True)
+        except TimeoutError:
+            pass  # Existing dispatcher is assumed to take over.
+        attempted.set()
+        return True
+
+    monkeypatch.setattr('yara_app.project_adapter.file_lock', observe_launch_lock)
+    monkeypatch.setattr(WorkerQueue, 'kick', kick)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        # Dispatcher has observed the pause and is just about to release its lease.
+        with file_lock(queue.launch_lock), file_lock(queue.dispatch_lock):
+            future = pool.submit(adapter.reset_runtime_flags if reset else lambda: adapter.set_paused(False))
+            assert attempted.wait(3)
+            assert not future.done()
+        future.result(timeout=3)
+    assert resumed == [True]
+
+
+def test_exception_without_message_does_not_stall_queue(runtime, monkeypatch):
+    adapter, state = runtime
+    enqueue(adapter, 'alpha')
+    enqueue(adapter, 'beta')
+    start = adapter._start_worker_profile
+
+    def fail_first(profile, **kwargs):
+        if profile == 'alpha':
+            raise TimeoutError()
+        return start(profile, **kwargs)
+
+    monkeypatch.setattr(adapter, '_start_worker_profile', fail_first)
+    WorkerQueue(adapter).run()
+    assert [profile for profile, _ in state['starts']] == ['beta']
+    assert state['reports'][0][0] == 'alpha' and state['reports'][0][1]
+    assert [job['status'] for job in adapter.worker_queue().read()['history']] == ['failed', 'finished']
+
+
+def test_manual_resume_rechecks_pending_jobs_and_control_flags(runtime, monkeypatch):
+    adapter, state = runtime
+    resumes = []
+    monkeypatch.setattr(adapter, 'resume_worker_queue', lambda: resumes.append(True) or True)
+    queue = adapter.worker_queue()
+    enqueue(adapter, 'beta')
+    old = queue.snapshot()['resume_token']
+    queue.cancel('beta')
+    enqueue(adapter, 'beta')
+    current = queue.snapshot()['resume_token']
+    for token in ('', old):
+        with pytest.raises(ValueError, match='изменилась'):
+            adapter.resume_displayed_queue(token)
+    for flag in ('paused', 'stop_requested'):
+        adapter.update_control_state({flag: True})
+        with pytest.raises(ValueError):
+            adapter.resume_displayed_queue(current)
+        adapter.update_control_state({flag: False})
+    state.update(running=True, pid=111)
+    with pytest.raises(ValueError, match='изменилась'):
+        adapter.resume_displayed_queue(current)
+    state.update(running=False, pid=None)
+    assert not resumes
+    assert adapter.resume_displayed_queue(current)
+    assert resumes == [True]
+
+
+def test_stop_after_preview_blocks_desktop_launch(runtime):
+    adapter, state = runtime
+    revision = adapter.get_profile_overview('alpha', compact=True)['launch_revision']
+    adapter.update_control_state({'stop_requested': True})
+    with pytest.raises(ValueError, match='Остановка'):
+        adapter.start_displayed_profile('alpha', revision)
+    assert not state['starts'] and adapter.get_control_state()['stop_requested']
 
 
 def test_crashed_current_is_never_replayed(runtime):
@@ -484,3 +604,43 @@ def test_kick_is_hidden_and_does_not_leak_boot_exception(tmp_path, monkeypatch):
     if os.name == 'nt':
         assert args[0].lower().endswith('pythonw.exe')
         assert options['creationflags'] & subprocess.CREATE_NO_WINDOW
+
+
+def test_shared_text_change_only_invalidates_shared_jobs(runtime):
+    adapter, state = runtime
+    adapter.save_profile_messages('beta', 'Personal')
+    enqueue(adapter, 'alpha')
+    enqueue(adapter, 'beta')
+    adapter.save_message_pool_text_raw('Changed')
+    WorkerQueue(adapter).run()
+    assert [key for key, _ in state['starts']] == ['beta']
+    assert state['reports'][0][0] == 'alpha' and 'Текст' in state['reports'][0][1]
+
+
+def test_stale_cancel_does_not_remove_replacement(runtime):
+    adapter, _ = runtime
+    queue = WorkerQueue(adapter)
+    enqueue(adapter, 'alpha')
+    token = cancellation_token(queue.read()['waiting'])
+    queue.cancel('alpha')
+    enqueue(adapter, 'alpha')
+    with pytest.raises(ValueError, match='изменилась'):
+        queue.cancel('alpha', expected_token=token)
+    assert len(queue.read()['waiting']) == 1
+
+
+def test_timeout_warns_once_and_never_starts_another_profile_in_parallel(runtime, monkeypatch, caplog):
+    adapter, state = runtime
+    enqueue(adapter, 'alpha')
+    enqueue(adapter, 'beta')
+    waits = []
+    def wait(pid):
+        waits.append(pid)
+        if len(waits) <= 2:
+            raise psutil.TimeoutExpired(7200, pid=pid)
+        state.update(running=False, pid=None)
+    monkeypatch.setattr(WorkerQueue, 'wait_for_process', staticmethod(wait))
+    WorkerQueue(adapter).run()
+    assert waits == [1000, 1000, 1000, 1001]
+    assert caplog.text.count('более двух часов') == 1
+    assert [key for key, _ in state['starts']] == ['alpha', 'beta']

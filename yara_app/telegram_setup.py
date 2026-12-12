@@ -1,6 +1,7 @@
 """Desktop setup for a BotFather bot. Never returns stored credentials to the UI."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import secrets
@@ -41,23 +42,29 @@ class TelegramSetup:
         return data
 
     def public_settings(self) -> dict:
-        data = self._read()
+        return self._public_settings(self._read())
+
+    @staticmethod
+    def _public_settings(data: dict) -> dict:
         token = str(data.get('token') or '').strip()
         allowed = parse_chat_ids(data.get('allowed_chat_ids', []))
         admins = parse_chat_ids(data.get('admin_chat_ids', allowed))
-        return {'token_configured': bool(TOKEN_PATTERN.fullmatch(token)),
+        revision = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+        return {'revision': revision, 'token_configured': bool(TOKEN_PATTERN.fullmatch(token)),
                 'allowed_chat_ids': allowed, 'admin_chat_ids': admins,
                 'profile_owners': data.get('profile_owners') or {},
                 'admin_name': str(data.get('admin_name') or 'Admin')}
 
     def _require_stopped(self):
         if self.adapter.get_telegram_bot_status().running:
-            raise ValueError('Сначала остановите Telegram-бота кнопкой «Остановить» выше.')
+            raise ValueError('Сначала нажмите «Выключить бота».')
 
     def save(self, payload: dict) -> dict:
         self._require_stopped()
         with file_lock(self.path):
             data = self._read()
+            if 'revision' in payload and payload['revision'] != self._public_settings(data)['revision']:
+                raise ValueError('Настройки изменились. Загрузите их заново и проверьте список доступа.')
             token = str(payload.get('token') or data.get('token') or '').strip()
             if not TOKEN_PATTERN.fullmatch(token):
                 raise ValueError('Введите токен, полученный от BotFather.')
@@ -90,7 +97,7 @@ class TelegramSetup:
             data.update(token=token, allowed_chat_ids=ids, admin_chat_ids=admins, profile_owners=owners, admin_name=admin,
                         state_file='control/telegram_bot_v2_state.json')
             atomic_write_text(self.path, json.dumps(data, ensure_ascii=False, indent=2) + '\n')
-        return self.public_settings()
+            return self._public_settings(data)
 
     def _call(self, method: str, payload: dict, token: str = '', *, photo_path: Path | None = None):
         token = (token or str(self._read().get('token') or '')).strip()
@@ -189,7 +196,7 @@ class TelegramSetup:
                     allowed.add(user_id)
                 else:
                     allowed.discard(user_id)
-                    config['profile_owners'] = {key: [item for item in values if item != user_id]
+                    config['profile_owners'] = {key: [item for item in parse_chat_ids(values) if item != user_id]
                                                for key, values in (config.get('profile_owners') or {}).items()}
             config.update(admin_chat_ids=sorted(admins), allowed_chat_ids=sorted(allowed | admins))
             atomic_write_text(self.path, json.dumps(config, ensure_ascii=False, indent=2) + '\n')

@@ -19,7 +19,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WEB_ROOT = Path(__file__).resolve().parent / "web"
 SERVER_STATE_FILE = PROJECT_ROOT / "control" / "app_shell_server.json"
 SERVER_LOCK_FILE = PROJECT_ROOT / "control" / "app_shell_server.lock"
-PERF_LOG_FILE = PROJECT_ROOT / "logs" / "app_shell_perf.log"
+PERF_LOG_FILE = Path(os.getenv("YARA_BASE_DIR") or PROJECT_ROOT) / "logs" / "app_shell_perf.log"
 SLOW_REQUEST_MS = int(os.getenv("APP_SHELL_SLOW_REQUEST_MS", "250"))
 MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
 SECURITY_HEADERS = {
@@ -34,19 +34,24 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from yara_app.local_login import LocalLogin  # noqa: E402
+from yara_app.log_events import classify_log_line  # noqa: E402
 from yara_app.project_adapter import ProjectAdapter  # noqa: E402
 from yara_app.redaction import redact_secrets, redact_value  # noqa: E402
+from yara_app.scheduler import schedule_enabled  # noqa: E402
 from yara_app.single_instance import SingleInstanceGuard  # noqa: E402
 from yara_app.telegram_setup import TelegramSetup  # noqa: E402
 
 LOG_LABELS = {
-    "worker_stdout": "Worker stdout",
-    "log": "Worker app log",
-    "auth_debug": "Auth debug",
-    "launcher_log": "Launcher",
-    "telegram_log": "Telegram bot",
-    "app_shell_perf": "UI performance",
+    "worker_stdout": "Запуск отправки",
+    "log": "События отправки",
+    "auth_debug": "Вход в TikTok",
+    "worker_scheduler": "Планировщик Windows",
+    "worker_queue": "Очередь",
+    "launcher_log": "Запуск приложения",
+    "telegram_log": "Бот Telegram",
+    "app_shell_perf": "Быстродействие",
 }
+PROFILE_LOGS = {"worker_stdout", "log", "auth_debug"}
 LOG_FILTERS = {"all", "errors", "warnings", "success", "important"}
 
 
@@ -173,35 +178,19 @@ def normalize_log_filter(value: str) -> str:
     return mode if mode in LOG_FILTERS else "all"
 
 
-def keep_log_line(line: str, *, mode: str, search: str) -> bool:
+def keep_log_line(line: str, *, mode: str, search: str, kind: str | None = None) -> bool:
     low = line.lower()
-    if mode == "errors" and not ("error" in low or "[error]" in low or "ошибка" in low or "traceback" in low):
+    if search and search not in low:
         return False
-    if mode == "warnings" and not ("warning" in low or "[warning]" in low or "предупрежд" in low):
-        return False
-    if mode == "success" and not ("success" in low or "успех" in low or "✅" in line):
-        return False
-    if mode == "important" and not any(
-        token in low
-        for token in ("error", "warning", "success", "успех", "auth", "login", "captcha", "409", "ошибка")
-    ) and "✅" not in line:
-        return False
-    return not (search and search not in low)
-
-
-def classify_log_line(line: str) -> str:
-    low = line.lower()
-    if any(token in low for token in ("[error]", "[fatal]", "traceback", "exception", "ошибка")):
-        return "error"
-    if "[warning]" in low or "предупрежд" in low or "warning" in low:
-        return "warning"
-    if "✅" in line or "[success]" in low or "успех" in low or "success" in low:
-        return "success"
-    if "[debug]" in low:
-        return "debug"
-    if "[info]" in low:
-        return "info"
-    return ""
+    if mode == "all":
+        return True
+    if kind is None:
+        kind = classify_log_line(line)
+    if mode == "important":
+        return kind in {"error", "warning", "success"} or any(
+            token in low for token in ("auth", "login", "captcha", "409")
+        )
+    return kind == {"errors": "error", "warnings": "warning", "success": "success"}.get(mode)
 
 
 class AppShellHandler(BaseHTTPRequestHandler):
@@ -213,6 +202,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
     _live_cache_at = 0.0
     _live_cache_ttl = 1.25
     _schedule_lock = threading.Lock()
+    _process_action_lock = threading.Lock()
     _diagnostic_run_lock = threading.Lock()
     _login_lock = threading.Lock()
     _login_service = None
@@ -352,6 +342,8 @@ class AppShellHandler(BaseHTTPRequestHandler):
                 if parsed.path == '/api/telegram/settings':
                     self._send_json({'ok': True, 'data': TelegramSetup(self.adapter).public_settings()})
                     return
+                # /api/live обновляет текущие показатели, /api/diagnostics собирает данные панелей.
+                # Проверки конкретного профиля и их история находятся в /api/checks.
                 if parsed.path == "/api/diagnostics":
                     query = parse_qs(parsed.query)
                     self._send_json({"ok": True, "data": self._get_diagnostics(fresh=query.get("fresh") == ["1"])})
@@ -367,6 +359,17 @@ class AppShellHandler(BaseHTTPRequestHandler):
                 if parsed.path == "/api/live":
                     query = parse_qs(parsed.query)
                     self._send_json({"ok": True, "data": self._get_live_status(fresh=query.get("fresh") == ["1"])})
+                    return
+                if parsed.path == '/api/worker-exit':
+                    query = parse_qs(parsed.query)
+                    pid = int(query.get('pid', ['0'])[0])
+                    if pid <= 0:
+                        raise ValueError('Не указан процесс отправки.')
+                    stamp = query.get('started_at', [''])[0]
+                    changed = self.adapter.wait_for_worker_exit(pid, float(stamp) if stamp else None)
+                    if changed:
+                        self._clear_diagnostics_cache()
+                    self._send_json({'ok': True, 'data': {'changed': changed}})
                     return
                 if parsed.path in {'/api/login/status', '/api/login/photo'}:
                     sid = (parse_qs(parsed.query).get('id') or [''])[0]
@@ -387,7 +390,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     return
                 if parsed.path == "/api/browser-profile":
                     query = parse_qs(parsed.query)
-                    profile_key = (query.get("profile_key") or [""])[0].strip() or None
+                    profile_key = self._browser_profile_key((query.get("profile_key") or [""])[0])
                     self._send_json({"ok": True, "data": self.adapter.browser_profile_summary(profile_key)})
                     return
                 if parsed.path == "/api/profiles":
@@ -415,13 +418,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     self._send_json({"ok": True, "data": self.adapter.get_worker_schedule_status()})
                     return
                 if parsed.path == "/api/message-pool":
-                    self._send_json({
-                        "ok": True,
-                        "data": {
-                            "text": self.adapter.get_message_pool_text(),
-                            "stats": self.adapter.get_message_pool_stats(),
-                        },
-                    })
+                    self._send_json({"ok": True, "data": self.adapter.get_message_pool_snapshot()})
                     return
                 if parsed.path == "/api/logs":
                     self._handle_get_logs(parsed.query)
@@ -438,7 +435,8 @@ class AppShellHandler(BaseHTTPRequestHandler):
                 return
             self._send_static(parsed.path)
         finally:
-            append_perf_log("GET", parsed.path, (time.perf_counter() - started) * 1000)
+            if parsed.path != '/api/worker-exit':
+                append_perf_log("GET", parsed.path, (time.perf_counter() - started) * 1000)
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
@@ -484,7 +482,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
                         result = service.start(str(payload.get('profile') or ''), str(payload.get('method') or ''))
                     elif action == 'input':
                         result = service.submit(sid, str(payload.get('value') or ''))
-                    elif action in {'cancel', 'check', 'refresh'}:
+                    elif action in {'cancel', 'check', 'refresh', 'request_code'}:
                         result = service.command(sid, action)
                     else:
                         raise ValueError('Неизвестный шаг входа.')
@@ -508,18 +506,26 @@ class AppShellHandler(BaseHTTPRequestHandler):
                         raise ValueError('Неизвестная операция Telegram.')
                     self._send_json({'ok': True, 'data': result})
                     return
-                if parsed.path == "/api/action":
-                    self._handle_action(payload)
+                if parsed.path in {"/api/action", "/api/profile-action"}:
+                    with self._process_action_lock:
+                        try:
+                            if parsed.path == "/api/action":
+                                self._handle_action(payload)
+                            else:
+                                self._handle_profile_action(payload)
+                        finally:
+                            # A refresh during a long stop can cache a process that has since exited.
+                            self._clear_diagnostics_cache()
                     return
                 if parsed.path == '/api/worker-queue/cancel':
-                    removed = self.adapter.worker_queue().cancel(str(payload.get('profile') or '') or None)
+                    removed = self.adapter.worker_queue().cancel(
+                        str(payload.get('profile') or '') or None, expected_token=payload.get('cancel_token') or ''
+                    )
                     self._send_json({'ok': True, 'data': {'removed': removed}})
                     return
                 if parsed.path == '/api/worker-queue/resume':
-                    if self.adapter.get_control_state().get('paused'):
-                        raise ValueError('Сначала снимите общую паузу.')
-                    if not self.adapter.resume_worker_queue():
-                        raise ValueError('Не удалось запустить очередь. Обновите приложение.')
+                    self.adapter.resume_displayed_queue(str(payload.get('resume_token') or ''))
+                    self._clear_diagnostics_cache()
                     self._send_json({'ok': True, 'data': {'resumed': True}})
                     return
                 if parsed.path == "/api/schedule":
@@ -530,9 +536,6 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     return
                 if parsed.path == "/api/message-pool/backup":
                     self._handle_message_pool_backup(payload)
-                    return
-                if parsed.path == "/api/profile-action":
-                    self._handle_profile_action(payload)
                     return
                 if parsed.path == '/api/profile-messages':
                     revision = str(payload.get('revision') or '')
@@ -562,7 +565,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     self._handle_import_chrome(payload)
                     return
                 if parsed.path in {"/api/dedicated-login/open", "/api/dedicated-login/verify", "/api/dedicated-login/cancel"}:
-                    profile_key = str(payload.get("bot_profile_key") or "") or None
+                    profile_key = self._browser_profile_key(payload.get("bot_profile_key"))
                     if parsed.path.endswith("/open"):
                         result = self.adapter.begin_dedicated_login(profile_key)
                     elif parsed.path.endswith("/verify"):
@@ -575,7 +578,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
                 if parsed.path == "/api/import-chrome-request":
                     result = self.adapter.import_chrome_request(
                         request_text=payload.get("request_text", ""),
-                        bot_profile_key=str(payload.get("bot_profile_key") or "") or None,
+                        bot_profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
                     )
                     self._send_json({"ok": True, "data": result})
                     return
@@ -643,26 +646,27 @@ class AppShellHandler(BaseHTTPRequestHandler):
         self._send_json({"ok": True, "data": result})
 
     def _handle_get_logs(self, raw_query: str) -> None:
-        params = parse_qs(raw_query)
+        params = parse_qs(raw_query, keep_blank_values=True)
         name = str((params.get("name") or ["worker_stdout"])[0]).strip()
         lines = int_query(params, "lines", 160, 40, 900)
         mode = normalize_log_filter(str((params.get("filter") or ["all"])[0]))
         search = str((params.get("search") or [""])[0]).strip().lower()
-        log_files = self.adapter.log_files()
-        if name not in log_files:
+        if name not in LOG_LABELS:
             name = "worker_stdout"
-        path = log_files[name]
+        profile_key = (params.get("profile_key") or [None])[0] if name in PROFILE_LOGS else None
+        path = self.adapter.log_files(profile_key)[name]
         raw_lines = self.adapter.tail_file(path, lines=lines)
-        filtered = [
-            {"text": line, "kind": classify_log_line(line)}
-            for line in raw_lines
-            if keep_log_line(line, mode=mode, search=search)
-        ]
+        filtered = []
+        for line in raw_lines:
+            kind = classify_log_line(line)
+            if keep_log_line(line, mode=mode, search=search, kind=kind):
+                filtered.append({"text": line, "kind": kind})
         self._send_json({
             "ok": True,
             "data": {
                 "name": name,
                 "label": LOG_LABELS.get(name, name),
+                "profile_key": path.parent.parent.name if name in PROFILE_LOGS else None,
                 "path": str(path),
                 "exists": path.exists(),
                 "line_limit": lines,
@@ -670,7 +674,8 @@ class AppShellHandler(BaseHTTPRequestHandler):
                 "search": search,
                 "shown": len(filtered),
                 "total": len(raw_lines),
-                "options": [{"value": key, "label": label} for key, label in LOG_LABELS.items()],
+                "options": [{"value": key, "label": label, "profile": key in PROFILE_LOGS}
+                            for key, label in LOG_LABELS.items()],
                 "filters": sorted(LOG_FILTERS),
                 "lines": filtered,
             },
@@ -680,6 +685,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
         health = dict(diag.get("health") or {})
         browser = dict(diag.get("browser_profile") or {})
         schedule = dict(diag.get("worker_schedule") or {})
+        automatic = schedule_enabled(schedule)
         run = dict(diag.get("run") or {})
         lines = [
             "TikTok Heart diagnostics",
@@ -698,9 +704,10 @@ class AppShellHandler(BaseHTTPRequestHandler):
             f"size: {browser.get('size_bytes', 0)} bytes",
             "",
             "Schedule",
-            f"installed: {'yes' if schedule.get('installed') else 'no'}",
+            f"installed: {'unknown' if automatic is None else 'yes' if schedule.get('installed') else 'no'}",
+            f"enabled: {'unknown' if automatic is None else 'yes' if automatic else 'no'}",
             f"triggers: windows={bool(schedule.get('at_startup') or schedule.get('at_logon'))}, 12h={bool(schedule.get('every_12_hours'))}",
-            f"next run: {schedule.get('next_run_time') or '—'}",
+            f"next run: {(schedule.get('next_run_time') if automatic else None) or '—'}",
             "",
             "Current run",
             json.dumps(run, ensure_ascii=False, indent=2),
@@ -747,13 +754,15 @@ class AppShellHandler(BaseHTTPRequestHandler):
         return first_run_at or None
 
     def _handle_message_pool(self, payload: dict[str, Any]) -> None:
+        revision = str(payload.get('revision') or '')
+        if not revision:
+            raise ValueError('Сначала загрузите общий набор сообщений.')
         text = str(payload.get("text") or "")
-        if bool(payload.get("backup", True)):
-            self.adapter.create_message_pool_backup()
         if bool(payload.get("normalize", True)):
-            result = self.adapter.save_message_pool_text(text)
-        else:
-            result = self.adapter.save_message_pool_text_raw(text)
+            text = self.adapter.normalize_message_pool_text(text)
+        result = self.adapter.save_message_pool_text_raw(
+            text, expected_revision=revision, backup=bool(payload.get("backup", True)),
+        )
         self._send_json({"ok": True, "data": result})
 
     def _handle_message_pool_backup(self, payload: dict[str, Any]) -> None:
@@ -774,15 +783,17 @@ class AppShellHandler(BaseHTTPRequestHandler):
         elif action == 'start':
             if not profile_key:
                 raise ValueError('Выберите профиль для отправки.')
-            result = self.adapter.start_profile_worker(profile_key)
+            result = self.adapter.start_displayed_profile(profile_key, payload.get('launch_revision'))
         elif action == 'stop':
             if not profile_key:
                 raise ValueError('Выберите профиль для остановки.')
-            result = self.adapter.stop_profile_worker(profile_key)
+            result = self.adapter.stop_displayed_worker(profile_key, payload.get('pid'), payload.get('started_at'))
         elif action == 'cancel_queue':
             if not profile_key:
                 raise ValueError('Выберите профиль для отмены ожидания.')
-            result = {'removed': self.adapter.worker_queue().cancel(profile_key)}
+            result = {'removed': self.adapter.worker_queue().cancel(
+                profile_key, expected_token=payload.get('cancel_token') or ''
+            )}
         else:
             raise ValueError(f"Unknown profile action: {action}")
         self._send_json({"ok": True, "data": result})
@@ -799,7 +810,9 @@ class AppShellHandler(BaseHTTPRequestHandler):
             result = self.adapter.remove_target(profile_key or '', int(payload.get('index', -1)),
                 expected_name=target_name, expected_url=payload.get('profile_url'))
         elif action == "reset_cooldown":
-            removed, path = self.adapter.reset_target_cooldown(target_name, profile_key)
+            removed, path = self.adapter.reset_target_cooldown(
+                target_name, profile_key, reviewed_guard=str(payload.get('reviewed_guard') or '')
+            )
             result = {"removed": removed, "path": path}
         elif action == "set_streak":
             value = int(payload.get("value") or 0)
@@ -808,6 +821,12 @@ class AppShellHandler(BaseHTTPRequestHandler):
         else:
             raise ValueError(f"Unknown target action: {action}")
         self._send_json({"ok": True, "data": result})
+
+    def _browser_profile_key(self, value: Any) -> str:
+        # Удалённый или пустой профиль не должен незаметно стать профилем расписания.
+        if not isinstance(value, str) or not value.strip() or not any(p.key == value for p in self.adapter.get_profiles()):
+            raise ValueError("Выберите существующий профиль для работы с браузером.")
+        return value
 
     def _resolve_project_path(self, payload: dict[str, Any]) -> Path:
         kind = str(payload.get("kind") or "").strip()
@@ -822,8 +841,8 @@ class AppShellHandler(BaseHTTPRequestHandler):
             target.mkdir(parents=True, exist_ok=True)
             return target
         if kind == "browser_profile":
-            active = str(self.adapter.get_control_state().get("active_profile") or "") or None
-            return Path(str(self.adapter.browser_profile_summary(active).get("user_data_dir") or PROJECT_ROOT))
+            key = self._browser_profile_key(payload.get("bot_profile_key"))
+            return Path(self.adapter.browser_profile_summary(key)["user_data_dir"])
 
         raw = str(payload.get("path") or "").strip()
         if not raw:
@@ -876,27 +895,27 @@ class AppShellHandler(BaseHTTPRequestHandler):
 
     def _handle_auth_backup(self, payload: dict[str, Any]) -> None:
         result = self.adapter.create_auth_backup(
-            profile_key=str(payload.get("bot_profile_key") or "") or None,
+            profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
         )
         self._send_json({"ok": True, "data": result})
 
     def _handle_import_chrome(self, payload: dict[str, Any]) -> None:
         result = self.adapter.import_google_chrome_profile(
             chrome_profile_id=str(payload.get("chrome_profile_id") or "Default"),
-            bot_profile_key=str(payload.get("bot_profile_key") or "") or None,
+            bot_profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
             copy_mode=str(payload.get("copy_mode") or "tiktok_session"),
         )
         self._send_json({"ok": True, "data": result})
 
     def _handle_compact_browser(self, payload: dict[str, Any]) -> None:
         result = self.adapter.compact_browser_profile(
-            profile_key=str(payload.get("bot_profile_key") or "") or None,
+            profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
             filter_cookies=bool(payload.get("filter_cookies", True)),
         )
         self._send_json({"ok": True, "data": result})
 
     def _handle_prune_browser_backups(self, payload: dict[str, Any]) -> None:
-        profile_key = str(payload.get("bot_profile_key") or "") or None
+        profile_key = self._browser_profile_key(payload.get("bot_profile_key"))
         keep_latest = int(payload.get("keep_latest") or 1)
         browser_result = self.adapter.prune_browser_backups(profile_key=profile_key, keep_latest=keep_latest)
         auth_result = self.adapter.prune_auth_backups(profile_key=profile_key, keep_latest=keep_latest)
@@ -915,14 +934,14 @@ class AppShellHandler(BaseHTTPRequestHandler):
             raise ValueError("items must be a list")
         items = [item for item in raw_items if isinstance(item, dict)]
         result = self.adapter.delete_selected_backups(
-            profile_key=str(payload.get("bot_profile_key") or "") or None,
+            profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
             selections=items,
         )
         self._send_json({"ok": True, "data": result})
 
     def _handle_restore_auth_backup(self, payload: dict[str, Any]) -> None:
         result = self.adapter.restore_auth_backup(
-            profile_key=str(payload.get("bot_profile_key") or "") or None,
+            profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
             backup_name=str(payload.get("name") or ""),
             include_global=bool(payload.get("include_global", False)),
         )
@@ -930,7 +949,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
 
     def _handle_validate_auth_backup(self, payload: dict[str, Any]) -> None:
         result = self.adapter.validate_auth_backup(
-            profile_key=str(payload.get("bot_profile_key") or "") or None,
+            profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
             backup_name=str(payload.get("name") or ""),
             include_global=bool(payload.get("include_global", False)),
             deep=bool(payload.get("deep", False)),
@@ -939,7 +958,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
 
     def _handle_maintenance(self, payload: dict[str, Any]) -> None:
         result = self.adapter.run_maintenance(
-            profile_key=str(payload.get("bot_profile_key") or "") or None,
+            profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
         )
         self._send_json({"ok": True, "data": result})
 
@@ -950,10 +969,19 @@ class AppShellHandler(BaseHTTPRequestHandler):
         self._send_json({"ok": True, "data": result})
 
 
+def _watch_desktop(server: ThreadingHTTPServer) -> None:
+    # Only the owning Tauri process holds the write end. No timer or public shutdown route.
+    try:
+        sys.stdin.buffer.read(1)
+    finally:
+        server.shutdown()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Modern local web shell for TikTok Heart desktop.")
     parser.add_argument("--port", type=int, default=5874)
     parser.add_argument("--open-browser", action="store_true")
+    parser.add_argument("--desktop", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     guard = SingleInstanceGuard.acquire(SERVER_LOCK_FILE, app_name="app_shell_server")
@@ -969,12 +997,9 @@ def main() -> int:
         write_server_state(port, url)
         from yara_app.profile_vault import seal_idle_profiles
         seal_idle_profiles(AppShellHandler.adapter)
-        state = AppShellHandler.adapter.get_control_state()
-        if not state.get('paused') and not state.get('stop_requested'):
-            try:
-                AppShellHandler.adapter.resume_worker_queue()
-            except Exception:
-                print('Очередь сохранена, но не запущена. Проверьте её в приложении.', flush=True)
+        # Opening the panel is read-only for sending. The dispatcher lives independently.
+        if args.desktop:
+            threading.Thread(target=_watch_desktop, args=(server,), daemon=True).start()
         print(f"TikTok Heart Desktop: {url}", flush=True)
         print("Press Ctrl+C to stop.", flush=True)
 
@@ -986,9 +1011,12 @@ def main() -> int:
         except KeyboardInterrupt:
             print("\nStopping...")
         finally:
+            server.server_close()
+            # HTTP request threads are daemons. Finish an accepted start/stop before exiting.
+            with AppShellHandler._process_action_lock:
+                pass
             if AppShellHandler._login_service is not None:
                 AppShellHandler._login_service.close()
-            server.server_close()
     finally:
         guard.release()
     return 0

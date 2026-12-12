@@ -29,6 +29,9 @@ TikTok Heart is a Windows desktop control app for a local TikTok worker. It keep
 
 ### 2.2 Highlights
 
+- The home screen separates a one-off run from the scheduled profile. A quick skip releases the run controls even with automatic refresh disabled.
+- Diagnostics lists blockers first and shows the selected profile's history. In advanced mode use Ctrl+8 to view the profile logs, queue or Windows scheduler.
+
 - Scheduled runs verify the worker script and process creation time; reused Windows PIDs no longer block a run.
 - Worker locks recover after reboot, and completed workers clear their saved PID.
 - The silent Windows launcher correctly passes startup and self-test switches to PowerShell.
@@ -79,6 +82,10 @@ scripts\windows\start_app_shell.bat
 ```
 
 The Tauri window uses a local backend, usually `http://127.0.0.1:5874/`. For daily use, double-click `start_app.vbs` to open the app without a console.
+
+Closing the desktop window leaves the current run, queue and manually enabled Telegram bot running. Reopening the window does not send anything. **Stop all** cancels pending requests and stops the current run and bot. It keeps the Windows schedule and any existing pause.
+
+When upgrading an older checkout, rebuild the desktop executable as described in [INSTALL.md](INSTALL.md#73-выполните-сборку). An old executable can still stop background work when you close the window.
 
 ### Configuration
 
@@ -207,6 +214,9 @@ TikTok Heart - Windows-приложение для локального TikTok w
 
 ### Что нового в 2.2
 
+- На главной разовый запуск отделён от расписания. После быстрого пропуска кнопка запуска снова доступна даже при выключенном автообновлении.
+- Диагностика показывает препятствия для запуска и историю выбранного профиля. В расширенном режиме по Ctrl+8 доступны журналы профиля, очереди и планировщика Windows. [Как найти записи о запуске](INSTALL.md#как-найти-записи-о-запуске).
+
 - Запуск по расписанию проверяет скрипт и время создания процесса: повторно выданный Windows номер процесса больше не блокирует работу.
 - Блокировки worker восстанавливаются после перезагрузки, а завершённый worker очищает свой сохранённый PID.
 - Тихий Windows-запуск правильно передаёт параметры автозапуска и самопроверки в PowerShell.
@@ -258,6 +268,12 @@ scripts\windows\start_app_shell.bat
 
 Окно Tauri работает через локальный backend, обычно `http://127.0.0.1:5874/`. Для ежедневного запуска без cmd дважды щёлкните `start_app.vbs`. Команды в содержимое этого файла вставлять не нужно.
 
+**Крестик** закрывает окно управления. Текущая отправка, очередь и включённый бот Telegram продолжат работу. Открытие ярлыка само по себе ничего не отправляет.
+
+**Остановить всё** отменяет ожидание, останавливает текущую отправку и выключает бота. Расписание и установленная ранее пауза сохраняются. Если что-то не остановилось, на главной появится предупреждение.
+
+При обновлении старой копии [пересоберите окно по инструкции](INSTALL.md#73-выполните-сборку). Старый файл `yara-control.exe` может останавливать фоновую работу при закрытии окна.
+
 ### Настройка
 
 Файл `.env.example` перечисляет поддерживаемые переменные окружения. Автоматической загрузки `.env` нет: задайте переменные в окружении процесса или используйте локальные настройки приложения.
@@ -271,11 +287,9 @@ scripts\windows\start_app_shell.bat
 
 Telegram можно также настроить через `control/telegram_bot_v2.json`. Это локальный файл, его нельзя коммитить.
 
-В **Расширенном режиме → Управление** есть мастер настройки Telegram: переход к BotFather, проверка токена, поиск своего ID после `/start`, выбор пользователей и сохранение или редактирование настроек. Перед изменением остановите бота, после сохранения нажмите **Включить кнопки Telegram**. [Пошаговая инструкция](INSTALL.md#14-создайте-telegram-бота--по-желанию).
+Откройте **Настроить Telegram** на главной или **Управление → Telegram** в любом режиме. Подключите бота, выберите, кому дать доступ, и нажмите **Сохранить Telegram**. [Пошаговая инструкция](INSTALL.md#14-создайте-telegram-бота--по-желанию).
 
-В боте пользователи и права настраиваются кнопками с подтверждением, без обязательных команд. Есть подсказки по профилю, **Отмена**, **Главное меню** и **Как пользоваться**. После обновления откройте новое меню через `/start`. Вход в TikTok открывает Chrome на компьютере с приложением. Если управление Telegram выключено, кнопки не отвечают; итоговые отчёты продолжают приходить.
-
-Администратор управляет всеми профилями. Разрешённый пользователь получает личный профиль с ником и Telegram ID: свой адресат, серия, вход и worker. Для итогового уведомления постоянный бот не нужен; для кнопок управления он должен работать.
+Для управления из чата нажмите **Включить бота** и отправьте ему `/start`. Если у пользователя один профиль, он сразу увидит адресатов, текст, историю и доступные действия. Администратор видит все профили и раздел **Пользователи и права**. Для получения отчётов держать бота управления включённым не нужно.
 
 ### Авторизация браузера
 

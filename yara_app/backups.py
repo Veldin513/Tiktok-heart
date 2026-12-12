@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import stat
 import tempfile
@@ -13,7 +14,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from yara_app.project_adapter import ProjectAdapter
 
-from yara_app.profile_vault import MAGIC, is_encrypted, protect_backup, protected_zip, vault_path
+from yara_app.fileio import file_lock
+from yara_app.profile_vault import MAGIC, is_encrypted, new_auth_archive, protected_zip, vault_path
 
 
 @contextmanager
@@ -41,11 +43,10 @@ class BackupService:
         backup_dir = self.adapter.base_dir / "backups" / "auth"
         if not backup_dir.exists():
             return []
-        return [
-            path
-            for path in backup_dir.iterdir()
-            if path.is_file() and path.name.startswith(f"auth_backup_{profile_key}_") and path.suffix.lower() == ".zip"
-        ]
+        # Для main нельзя показывать и удалять копии main_work.
+        name = re.compile(rf"auth_backup_{re.escape(profile_key)}_[0-9]{{8}}_[0-9]{{6}}(?:_[0-9]+)?[.](?i:zip)")
+        return [path for path in backup_dir.iterdir()
+                if name.fullmatch(path.name) and not path.is_symlink() and path.is_file()]
 
     def auth_backup_by_name(self, profile_key: str, name: str) -> Path | None:
         backup_name = Path(str(name or "")).name
@@ -455,7 +456,9 @@ class BackupService:
             "BUILD_INFO.json",
             "LICENSE",
             "README.md",
-            "message_pool.txt",
+            "INSTALL.md",
+            "SECURITY.md",
+            "recover_profiles.vbs",
             "package.json",
             "package-lock.json",
             "pyproject.toml",
@@ -502,6 +505,9 @@ class BackupService:
         def is_blocked(path: Path) -> bool:
             rel = path.relative_to(adapter.base_dir).as_posix()
             parts = rel.split("/")
+            if (path.is_symlink() or path.is_junction() or path.name.casefold() == "message_pool.txt"
+                    or path.name.casefold().startswith(".env") and rel != ".env.example"):
+                return True
             if any(name in blocked_names for name in parts):
                 return True
             return any(rel == root or rel.startswith(f"{root}/") for root in blocked_roots)
@@ -563,6 +569,11 @@ class BackupService:
         }
 
     def create_auth_backup(self, profile_key: str | None = None) -> dict[str, Any]:
+        # Имя до секунды. Одновременные запросы не должны заменить готовую копию.
+        with file_lock(self.adapter.control_dir / 'auth_backup'):
+            return self._create_auth_backup_locked(profile_key)
+
+    def _create_auth_backup_locked(self, profile_key: str | None) -> dict[str, Any]:
         adapter = self.adapter
         profile_root = adapter._bot_profile_root(profile_key)
         backup_dir = adapter.base_dir / "backups" / "auth"
@@ -590,7 +601,7 @@ class BackupService:
             "component_crx_cache",
             "pnacl",
         }
-        skip_suffixes = {".log", ".tmp", ".bak", ".pma"}
+        skip_suffixes = {".log", ".tmp", ".bak", ".pma", ".lock"}
         roots = [
             profile_root / "browser" / "user_data",
             profile_root / "state",
@@ -613,7 +624,8 @@ class BackupService:
                 parts = ()
             if any(part in cache_dir_names for part in parts):
                 return False
-            return path.suffix.lower() not in skip_suffixes
+            # Файлы блокировок не содержат данных профиля и заняты при создании копии.
+            return path.name.casefold() != 'lock' and path.suffix.lower() not in skip_suffixes
 
         def add_file(archive: zipfile.ZipFile, path: Path) -> bool:
             if not path.exists() or not path.is_file() or not should_include(path):
@@ -627,7 +639,7 @@ class BackupService:
 
         worker = adapter.get_worker_status()
         telegram = adapter.get_telegram_bot_status()
-        with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+        with new_auth_archive(adapter.base_dir, target) as archive:
             manifest = {
                 "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "profile_key": profile_root.name,
@@ -672,7 +684,6 @@ class BackupService:
                 if add_file(archive, path):
                     included_count += 1
 
-        protect_backup(adapter.base_dir, target)
         return {
             "path": str(target),
             "name": target.name,

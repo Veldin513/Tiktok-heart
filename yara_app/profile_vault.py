@@ -117,6 +117,29 @@ def protected_zip(root, path, purpose='auth-backup'):
                 yield archive
 
 
+@contextmanager
+def new_auth_archive(root, destination):
+    """Публикуем копию только после закрытия ZIP и проверки шифрования."""
+    manager = ProfileProtection(root)
+    with file_lock(manager.path):
+        key = manager.key() if manager.config() else None
+        if key is not None:
+            # При сбое даже незавершённый ZIP не попадает в каталог резервных копий.
+            with private_temp() as plain:
+                with zipfile.ZipFile(plain, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+                    yield archive
+                encrypt_file(plain, destination, key, 'auth-backup')
+        else:
+            with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False, suffix='.tmp') as tmp:
+                staged = Path(tmp.name)
+            try:
+                with zipfile.ZipFile(staged, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+                    yield archive
+                os.replace(staged, destination)
+            finally:
+                staged.unlink(missing_ok=True)
+
+
 def protect_backup(root, path):
     manager = ProfileProtection(root)
     if manager.config() and not is_encrypted(path):
@@ -275,6 +298,8 @@ def seal_browser(browser):
         with zipfile.ZipFile(plain, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
             for path in files:
                 archive.write(path, path.relative_to(browser).as_posix())
+        # При сбое в фазе sealing восстановление опирается на новый архив.
+        # Записываем эту фазу только после завершения шифрования и до удаления рабочих файлов.
         encrypt_file(plain, vault_path(browser), manager.key(), 'browser:' + browser.parent.name)
     atomic_write_text(browser / STATUS, json.dumps(metadata))
     atomic_write_text(browser / JOURNAL, json.dumps({'phase': 'sealing'}))
@@ -316,7 +341,7 @@ def enable_protection(adapter):
                 if chrome_profile_running(browser / 'user_data'):
                     raise ProtectionError('Закройте отдельные окна Chrome профилей перед включением защиты.')
                 leases.enter_context(browser_lease(browser))
-            with file_lock(adapter.profiles_path):
+            with file_lock(manager.path), file_lock(adapter.profiles_path):
                 data = adapter._read_json(adapter.profiles_path, {})
                 identity = manager.initialize()
                 adapter._write_json(adapter.profiles_path, data)

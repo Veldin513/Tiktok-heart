@@ -7,9 +7,13 @@ are neither persisted nor logged.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import math
+import os
 from contextlib import suppress
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlparse
 
 MAX_PACKET_BYTES = 2 * 1024 * 1024
@@ -162,6 +166,8 @@ class DeliveryTracker:
             packet = _packet(data)
             if packet.get(1) != 100:
                 return
+            # Номер запроса связывает ответ с соединением. Затем сверяем ID именно
+            # этого сообщения, чтобы чужой ответ не засчитался как успешная отправка.
             client_id = self.pending.get((transport, packet.get(2)))
             if not client_id:
                 return
@@ -213,3 +219,29 @@ def attach_delivery_tracker(page) -> DeliveryTracker:
         tracker = DeliveryTracker(page)
         page._heart_delivery_tracker = tracker
     return tracker
+
+
+def send_guard_seconds() -> int:
+    try:
+        return max(30, int(os.getenv('TIKTOK_TARGET_GUARD_SECONDS', '300')))
+    except ValueError:
+        return 300
+
+
+def read_send_guard(path: Path) -> dict | None:
+    """Оборванная запись может означать отправку без подтверждения. Повтор требует проверки чата."""
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {'status': 'unconfirmed'}
+    try:
+        data = json.loads(raw.decode('utf-8-sig'))
+        if isinstance(data, dict) and data.get('status') == 'sent':
+            stamp = data.get('sent_at', data.get('started_at'))
+            if not isinstance(stamp, bool) and math.isfinite(float(stamp)) and 0 < float(stamp) < 32_503_680_000:
+                return {**data, 'started_at': float(stamp)}
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        pass
+    return {'status': 'unconfirmed', 'revision': hashlib.sha256(raw).hexdigest()}

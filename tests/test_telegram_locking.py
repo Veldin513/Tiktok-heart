@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import urllib.error
 from pathlib import Path
+
+import pytest
 
 from yara_app.project_adapter import ProjectAdapter
 from yara_app.telegram_control_bot import TelegramControlBot
@@ -26,6 +29,7 @@ def test_start_telegram_bot_reuses_live_lock_pid(tmp_path: Path, monkeypatch) ->
     adapter = setup_project(tmp_path)
     adapter._write_pid_file(adapter.telegram_lock_path, 999)
     monkeypatch.setattr(ProjectAdapter, '_pid_exists', lambda self, pid: pid == 999)
+    monkeypatch.setattr(adapter, '_pid_matches_script', lambda pid, script: pid == 999)
 
     popen_called = {'value': False}
 
@@ -76,8 +80,39 @@ def test_telegram_bot_refuses_duplicate_lock_owner(tmp_path: Path, monkeypatch) 
 
     bot = TelegramControlBot(tmp_path)
     monkeypatch.setattr(bot.adapter, '_pid_exists', lambda pid: pid == 555)
+    monkeypatch.setattr(bot.adapter, '_pid_matches_script', lambda pid, script: pid == 555)
 
     assert bot._acquire_instance_lock() is False
+
+
+def test_telegram_stale_pid_cannot_stop_another_program_or_block_a_new_bot(tmp_path, monkeypatch):
+    adapter = setup_project(tmp_path)
+    adapter.update_control_state({'telegram_bot_pid': os.getpid()})
+    adapter._write_pid_file(adapter.telegram_lock_path, os.getpid())
+    monkeypatch.setattr(adapter, '_terminate_pid', lambda *_a, **_kw: pytest.fail('unrelated process'))
+    assert not adapter.get_telegram_bot_status().running
+    assert not adapter.stop_telegram_bot().running
+    adapter._write_pid_file(adapter.telegram_lock_path, os.getppid() + 100)
+    bot = TelegramControlBot(tmp_path)
+    monkeypatch.setattr(bot.adapter, '_pid_exists', lambda pid: True)
+    monkeypatch.setattr(bot.adapter, '_pid_matches_script', lambda pid, script: False)
+    assert bot._acquire_instance_lock()
+    bot._release_instance_lock()
+
+
+def test_failed_stop_keeps_bot_visible_for_retry(tmp_path, monkeypatch):
+    adapter = setup_project(tmp_path)
+    adapter.update_control_state({'telegram_bot_pid': 222})
+    adapter._write_pid_file(adapter.telegram_lock_path, 222)
+    monkeypatch.setattr(adapter, '_discover_running_script_pids', lambda *_a: [222])
+    monkeypatch.setattr(adapter, '_pid_matches_script', lambda *_a, **_kw: True)
+    def failed(*_a, **_kw):
+        raise RuntimeError('busy')
+    monkeypatch.setattr(adapter, '_terminate_pid', failed)
+    with pytest.raises(RuntimeError, match='busy'):
+        adapter.stop_telegram_bot()
+    assert adapter._read_pid_file(adapter.telegram_lock_path) == 222
+    assert adapter.get_telegram_bot_status().pid == 222
 
 
 def test_telegram_bot_stops_on_http_409_conflict(tmp_path: Path, monkeypatch) -> None:

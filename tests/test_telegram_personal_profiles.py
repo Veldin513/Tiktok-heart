@@ -58,6 +58,12 @@ def bot(tmp_path):
     return bot
 
 
+def start_data(bot, user, key):
+    profile = next(p for p in bot.adapter.get_profiles() if p.key == key)
+    bot._send_profile_panel(user, profile)
+    return button_data(bot, ':start:')
+
+
 def owned_key(bot, user_id):
     return next(key for key, ids in bot.settings.profile_owners.items() if user_id in ids)
 
@@ -84,6 +90,21 @@ def test_personal_text_is_isolated_and_ownership_rechecked_on_submit(bot):
     bot.adapter.telegram_config_path.write_text(json.dumps(config))
     bot.process_update(message(200, 'No longer allowed'))
     assert bot.adapter.get_profile_messages(alice)['text'] == 'My own text'
+
+
+def test_duplicate_recipient_hides_launch_but_keeps_correction_buttons(bot, monkeypatch):
+    key = add_recipient(bot, 200, 'recipient')
+    raw = json.loads(bot.adapter.profiles_path.read_text(encoding='utf-8'))
+    raw[key]['targets'].append({'name': 'alias', 'url': '@RECIPIENT'})
+    bot.adapter.profiles_path.write_text(json.dumps(raw), encoding='utf-8')
+    monkeypatch.setattr(bot.adapter, 'profile_login_confirmed', lambda _key: True)
+    bot.adapter.set_active_profile_key(key)
+    bot.process_update(callback(200, f'p:{profile_token(key)}:open'))
+    assert 'Повторяется' in bot.api.messages[-1][1]
+    assert not any(':start:' in b['callback_data'] for b in buttons(bot))
+    assert button_data(bot, ':remove:1:')
+    bot.process_update(callback(100, 'nav:control'))
+    assert not any(b['callback_data'].startswith('act:worker:') for b in buttons(bot))
 
 
 def test_telegram_delete_is_confirmed_and_old_button_cannot_delete_new_recipient(bot):
@@ -140,7 +161,8 @@ def test_only_own_recipient_and_streak_are_changed(bot):
     profiles = {p.key: p for p in bot.adapter.get_profiles()}
     assert profiles[alice].raw['targets'][0]['url'].endswith('/@alice_target')
     assert profiles[bob].raw['targets'][0]['url'].endswith('/@bob_target')
-    bot.process_update(callback(200, f'p:{profile_token(alice)}:streak:0'))
+    bot.process_update(callback(200, 'nav:main'))
+    bot.process_update(callback(200, button_data(bot, ':streak:0:')))
     bot.process_update(message(200, '321'))
     assert bot.adapter.get_target_state('alice_target', alice)['streak_count'] == 321
     assert bot.adapter.get_target_state('bob_target', bob)['streak_count'] == 0
@@ -149,6 +171,9 @@ def test_only_own_recipient_and_streak_are_changed(bot):
 @pytest.mark.parametrize('operation', ['login', 'verify', 'cancel_login', 'start', 'stop'])
 def test_own_profile_operations_keep_exact_profile_key(bot, monkeypatch, operation):
     key = owned_key(bot, 200)
+    if operation == 'start':
+        key = add_recipient(bot, 200, 'recipient')
+        monkeypatch.setattr(bot.adapter, 'profile_login_confirmed', lambda _key: True)
     method = {'login': 'begin_dedicated_login', 'verify': 'finish_dedicated_login',
               'cancel_login': 'cancel_dedicated_login', 'start': 'start_profile_worker',
               'stop': 'stop_profile_worker'}[operation]
@@ -159,7 +184,15 @@ def test_own_profile_operations_keep_exact_profile_key(bot, monkeypatch, operati
             assert options == {'ignore_cooldown': True, 'requester_id': 200}
         return SimpleNamespace(running=True) if operation in {'start', 'stop'} else {'ok': True}
     monkeypatch.setattr(bot.adapter, method, action)
-    bot.process_update(callback(200, f'p:{profile_token(key)}:{operation}'))
+    command = f'p:{profile_token(key)}:{operation}'
+    if operation == 'start':
+        command = start_data(bot, 200, key)
+    elif operation == 'stop':
+        monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=456))
+        monkeypatch.setattr(bot.adapter, '_running_worker_profile', lambda _status: key)
+        bot.process_update(callback(200, 'nav:main'))
+        command = button_data(bot, ':stop:')
+    bot.process_update(callback(200, command))
     assert calls == [key]
 
 
@@ -170,10 +203,11 @@ def test_old_global_control_button_is_denied_to_regular_user(bot, monkeypatch):
 
 
 def test_admin_can_control_foreign_profile_and_manage_roles(bot, monkeypatch):
-    key = owned_key(bot, 300)
+    monkeypatch.setattr(bot.adapter, 'profile_login_confirmed', lambda _key: True)
+    key = add_recipient(bot, 300, 'recipient')
     calls = []
     monkeypatch.setattr(bot.adapter, 'start_profile_worker', lambda p, **_kw: calls.append(p) or SimpleNamespace(running=True))
-    bot.process_update(callback(100, f'p:{profile_token(key)}:start'))
+    bot.process_update(callback(100, start_data(bot, 100, key)))
     assert calls == [key]
     bot.process_update(message(100, '/user 400', 'admin'))
     bot.process_update(message(400, '/start', 'new_user'))
@@ -242,8 +276,9 @@ def test_queue_menu_hides_other_profiles_and_scopes_cancel(bot, monkeypatch):
     monkeypatch.setattr('yara_app.worker_queue.WorkerQueue.kick', lambda _self: True)
     monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=456))
     monkeypatch.setattr(bot.adapter, '_running_worker_profile', lambda _s: 'default')
+    monkeypatch.setattr(bot.adapter, 'profile_login_confirmed', lambda _key: True)
     for user, profile in [(200, alice), (300, bob)]:
-        bot.process_update(callback(user, f'p:{profile_token(profile)}:start'))
+        bot.process_update(callback(user, start_data(bot, user, profile)))
         assert 'Ваше место:' in bot.api.messages[-1][1]
     bot.process_update(callback(200, 'nav:queue'))
     assert '200' in bot.api.messages[-1][1] and '300' not in bot.api.messages[-1][1]
@@ -253,11 +288,13 @@ def test_queue_menu_hides_other_profiles_and_scopes_cancel(bot, monkeypatch):
     bot.process_update(callback(200, 'q:all:cancel'))
     assert 'администратор' in bot.api.messages[-1][1]
     assert len(bot.adapter.worker_queue().read()['waiting']) == 2
-    bot.process_update(callback(200, f'q:{profile_token(alice)}:cancel'))
+    bot.process_update(callback(200, 'nav:queue'))
+    bot.process_update(callback(200, button_data(bot, f'q:{profile_token(alice)}:cancel:')))
     assert [j['profile'] for j in bot.adapter.worker_queue().read()['waiting']] == [bob]
     bot.process_update(callback(100, 'nav:queue'))
     assert '300' in bot.api.messages[-1][1]
-    bot.process_update(callback(100, 'q:all:cancel'))
+    bot.process_update(callback(100, 'nav:queue'))
+    bot.process_update(callback(100, button_data(bot, 'q:all:cancel:')))
     assert not bot.adapter.worker_queue().read()['waiting']
 
 
@@ -285,9 +322,11 @@ def test_login_wait_menu_hides_other_users_and_cancels_only_own_job(bot, monkeyp
     assert 'недоступен' in bot.api.messages[-1][1]
     bot.process_update(callback(200, f'p:{profile_token(alice)}:open'))
     assert 'Заявка сохранена' in bot.api.messages[-1][1]
-    bot.process_update(callback(200, f'q:{profile_token(alice)}:cancel'))
+    bot.process_update(callback(200, 'nav:queue'))
+    bot.process_update(callback(200, button_data(bot, f'q:{profile_token(alice)}:cancel:')))
     assert [j['profile'] for j in WorkerQueue(adapter).read()['awaiting_login']] == [bob]
-    bot.process_update(callback(100, 'q:all:cancel'))
+    bot.process_update(callback(100, 'nav:queue'))
+    bot.process_update(callback(100, button_data(bot, 'q:all:cancel:')))
     assert not WorkerQueue(adapter).read()['awaiting_login']
 
 
@@ -385,6 +424,236 @@ def buttons(bot):
     return [button for row in bot.api.messages[-1][2]['inline_keyboard'] for button in row]
 
 
+def button_data(bot, fragment):
+    return next(b['callback_data'] for b in buttons(bot) if fragment in b['callback_data'])
+
+
+def test_personal_menu_opens_directly_without_repeating_home(bot, monkeypatch):
+    key = owned_key(bot, 200)
+    prefix = f'p:{profile_token(key)}:'
+    monkeypatch.setattr(bot.adapter, 'profile_login_confirmed', lambda _key: True)
+    bot.process_update(message(200, '/start', 'alice'))
+    menu = {item['callback_data'] for item in buttons(bot)}
+    assert prefix + 'target:0' in menu and prefix + 'start' not in menu
+    assert not {'nav:main', 'nav:recipients', 'nav:access', 'nav:control'} & menu
+    assert {'nav:myid', 'nav:queue'} <= menu
+    assert '@alice' in bot.api.messages[-1][1] and '@bob' not in bot.api.messages[-1][1]
+    add_recipient(bot, 200, 'first')
+    assert button_data(bot, ':start:').startswith(prefix + 'start:')
+    bot.process_update(callback(200, button_data(bot, ':add')))
+    bot.process_update(message(200, '@second', 'alice'))
+    assert '@first' in bot.api.messages[-1][1] and '@second' in bot.api.messages[-1][1]
+    assert all(len(item['callback_data'].encode()) <= 64 for item in buttons(bot))
+    for action in ['nav:help', 'nav:myid', 'nav:queue', 'nav:status', prefix + 'history']:
+        bot.process_update(callback(200, action))
+        assert [item['callback_data'] for item in buttons(bot)].count('nav:main') == 1
+    bot.process_update(message(200, '/help'))
+    assert 'Запустить отправку' in bot.api.messages[-1][1]
+
+
+def test_profile_text_preview_cancel_and_stale_return_to_shared(bot):
+    key = owned_key(bot, 200)
+    prefix = f'p:{profile_token(key)}:'
+    bot.adapter.save_profile_messages(key, 'My text')
+    bot.process_update(callback(200, prefix + 'messages'))
+    assert 'My text' in bot.api.messages[-1][1]
+    restore = button_data(bot, ':shared_messages:')
+    bot.process_update(callback(200, 'input:cancel'))
+    assert button_data(bot, ':history') == prefix + 'history'
+    bot.adapter.save_profile_messages(key, 'New text')
+    bot.process_update(callback(200, restore))
+    assert bot.adapter.get_profile_messages(key)['text'] == 'New text'
+    bot.process_update(callback(200, prefix + 'messages'))
+    bot.process_update(callback(200, button_data(bot, ':shared_messages:')))
+    assert bot.adapter.get_profile_messages(key)['source'] == 'shared'
+
+
+def test_stale_buttons_cannot_change_a_replacement_recipient(bot):
+    key = add_recipient(bot, 200, 'first')
+    edits = [button_data(bot, action) for action in [':target:0:', ':streak:0:']]
+    bot.adapter.update_target_recipient(key, 0, '@second', expected_name='first', expected_url='https://www.tiktok.com/@first')
+    for data in edits:
+        bot.process_update(callback(200, data))
+        assert 200 not in bot.pending_profile_inputs
+        assert 'заново' in bot.api.messages[-1][1]
+
+
+def test_old_profile_switch_and_stale_first_recipient_input_are_harmless(bot):
+    key = owned_key(bot, 200)
+    prefix = f'p:{profile_token(key)}:'
+    bot.process_update(callback(200, prefix + 'target:0'))
+    bot.adapter.add_target(key, 'existing', '@existing')
+    before = bot.adapter.profiles_path.read_bytes()
+    bot.process_update(message(200, '@unexpected', 'alice'))
+    assert 200 not in bot.pending_profile_inputs
+    bot.process_update(callback(100, prefix + 'enabled'))
+    assert bot.adapter.profiles_path.read_bytes() == before
+
+
+def test_admin_refresh_keeps_section_and_explicit_stop_never_starts(bot, monkeypatch):
+    bot.process_update(message(100, '/start'))
+    menu = {b['callback_data'] for b in buttons(bot)}
+    assert {'nav:access', 'nav:control', 'nav:recipients', 'nav:diag', 'nav:messages'} <= menu
+    assert 'nav:main' not in menu
+    monkeypatch.setattr(bot.adapter, 'render_diagnostics_text', lambda: 'Report')
+    for route in ['nav:diag', 'nav:messages', 'nav:control']:
+        bot.process_update(callback(100, route))
+        callbacks = [b['callback_data'] for b in buttons(bot)]
+        assert callbacks.count('nav:main') == 1 and route in callbacks
+    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: WorkerStatus(running=False, pid=None))
+    monkeypatch.setattr(bot.adapter, 'start_profile_worker', lambda *a, **k: pytest.fail('stop started a run'))
+    bot.process_update(callback(100, 'act:worker:toggle'))
+    bot.process_update(callback(100, 'act:worker:stop'))
+    bot.process_update(callback(100, 'act:pause:on'))
+    bot.process_update(callback(100, 'act:pause:on'))
+    bot.process_update(callback(100, 'act:pause:toggle'))
+    assert bot.adapter.get_control_state()['paused']
+    assert not any(b['callback_data'].startswith('act:worker:start') for b in buttons(bot))
+
+
+def test_stopping_blocks_launch_and_keeps_cancellation_available(bot, monkeypatch):
+    adapter = bot.adapter
+    key = add_recipient(bot, 200, 'recipient')
+    adapter.set_active_profile_key(key)
+    monkeypatch.setattr(adapter, 'profile_login_confirmed', lambda _key: True)
+    personal = start_data(bot, 200, key)
+    bot.process_update(callback(100, 'nav:control'))
+    admin = button_data(bot, 'act:worker:start:')
+    profile = next(p for p in adapter.get_profiles() if p.key == key)
+    adapter.worker_queue().enqueue_locked(profile, requester=200)
+    bot.process_update(callback(100, 'nav:queue'))
+    resume = button_data(bot, 'q:resume:run')
+    monkeypatch.setattr(adapter, 'resume_worker_queue', lambda: pytest.fail('resuming during stop'))
+    monkeypatch.setattr(adapter, 'start_profile_worker', lambda *a, **kw: pytest.fail('launch during stop'))
+    adapter.update_control_state({'stop_requested': True})
+    for user, command in [(200, personal), (100, admin), (100, resume)]:
+        bot.process_update(callback(user, command))
+        assert 'остановк' in bot.api.messages[-1][1].lower()
+    bot.process_update(callback(100, 'nav:queue'))
+    assert 'общей паузе' not in bot.api.messages[-1][1]
+    assert 'остановк' in bot.api.messages[-1][1].lower()
+    assert not any(b['callback_data'].startswith('q:resume:') for b in buttons(bot))
+    bot.process_update(callback(100, button_data(bot, 'q:all:cancel:')))
+    assert not adapter.worker_queue().read()['waiting']
+    for user, route in [(200, 'nav:main'), (100, 'nav:control')]:
+        bot.process_update(callback(user, route))
+        assert 'остановк' in bot.api.messages[-1][1].lower()
+        assert not any(':start:' in b['callback_data'] or ':restart:' in b['callback_data'] for b in buttons(bot))
+    adapter.update_control_state({'paused': True})
+    bot.process_update(callback(100, 'act:pause:off'))
+    assert adapter.get_control_state()['paused']
+    assert not any(b['callback_data'] == 'act:pause:off' for b in buttons(bot))
+
+
+def test_resume_button_checks_exact_waiting_jobs(bot, monkeypatch):
+    key = add_recipient(bot, 200, 'recipient')
+    profile = next(p for p in bot.adapter.get_profiles() if p.key == key)
+    queue = bot.adapter.worker_queue()
+    queue.enqueue_locked(profile, requester=200)
+    calls = []
+    monkeypatch.setattr(bot.adapter, 'resume_worker_queue', lambda: calls.append(True) or True)
+    bot.process_update(callback(100, 'nav:queue'))
+    old = button_data(bot, 'q:resume:run')
+    queue.cancel(key)
+    queue.enqueue_locked(profile, requester=200)
+    for command in [old, 'q:resume:run']:
+        bot.process_update(callback(100, command))
+        assert not calls
+    bot.process_update(callback(100, 'nav:queue'))
+    current = button_data(bot, 'q:resume:run')
+    assert len(current.encode()) <= 64
+    bot.process_update(callback(100, current))
+    assert calls == [True]
+    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=456))
+    monkeypatch.setattr(bot.adapter, '_running_worker_profile', lambda _worker: 'default')
+    bot.process_update(callback(100, current))
+    assert calls == [True]
+
+
+def test_admin_cannot_restart_with_broken_queue_but_can_stop(bot, monkeypatch):
+    adapter = bot.adapter
+    key = add_recipient(bot, 200, 'recipient')
+    adapter.set_active_profile_key(key)
+    monkeypatch.setattr(adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=456, started_at=2))
+    monkeypatch.setattr(adapter, 'stop_worker', lambda: pytest.fail('stopped before checking queue'))
+    bot.process_update(callback(100, 'nav:control'))
+    old = button_data(bot, 'act:worker:restart:')
+    adapter.worker_queue().path.write_text('{')
+    bot.process_update(callback(100, old))
+    assert button_data(bot, 'act:worker:stop:')
+    assert not any(':restart:' in b['callback_data'] for b in buttons(bot))
+    assert 'очередь' in bot.api.messages[-1][1].lower()
+
+
+def test_admin_restart_does_not_launch_during_incomplete_stop(bot, monkeypatch):
+    adapter = bot.adapter
+    adapter.set_active_profile_key(add_recipient(bot, 200, 'recipient'))
+    worker = WorkerStatus(running=True, pid=456, started_at=2)
+    monkeypatch.setattr(adapter, 'get_worker_status', lambda: worker)
+    monkeypatch.setattr(adapter, 'stop_worker', lambda: worker)
+    monkeypatch.setattr(adapter, 'start_profile_worker', lambda *a, **kw: pytest.fail('previous launch still active'))
+    bot.process_update(callback(100, 'nav:control'))
+    bot.process_update(callback(100, button_data(bot, 'act:worker:restart:')))
+    assert 'остановк' in bot.api.messages[-1][1].lower()
+
+
+def test_dry_run_is_named_in_control_and_personal_profile(bot, monkeypatch):
+    adapter = bot.adapter
+    key = add_recipient(bot, 200, 'recipient')
+    adapter.set_active_profile_key(key)
+    adapter.update_control_state({'dry_run': True})
+    monkeypatch.setattr(adapter, 'profile_login_confirmed', lambda _key: True)
+    monkeypatch.setattr(adapter, 'start_profile_worker', lambda *a, **kw: WorkerStatus(running=True, pid=456))
+    bot.process_update(callback(100, 'nav:control'))
+    assert any('Запустить проверку' in b['text'] for b in buttons(bot))
+    bot.process_update(callback(200, start_data(bot, 200, key)))
+    assert 'Проверка запущена' in bot.api.messages[-1][1]
+    monkeypatch.setattr(adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=456, started_at=2))
+    monkeypatch.setattr(adapter, '_running_worker_profile', lambda _s: key)
+    for user, route in [(200, 'nav:main'), (100, 'nav:control')]:
+        bot.process_update(callback(user, route))
+        assert any('Остановить проверку' in b['text'] for b in buttons(bot))
+
+
+def test_stale_personal_start_after_logout_is_rejected(bot, monkeypatch):
+    key = add_recipient(bot, 200, 'recipient')
+    monkeypatch.setattr(bot.adapter, 'profile_login_confirmed', lambda _key: True)
+    command = start_data(bot, 200, key)
+    monkeypatch.setattr(bot.adapter, 'profile_login_confirmed', lambda _key: False)
+    monkeypatch.setattr(bot.adapter, 'start_profile_worker', lambda *a, **kw: pytest.fail('logged out'))
+    bot.process_update(callback(200, command))
+    assert 'вход' in bot.api.messages[-1][1]
+
+
+def test_cancel_queue_button_cannot_stop_a_job_that_started(bot, monkeypatch):
+    key = add_recipient(bot, 200, 'first')
+    profile = next(p for p in bot.adapter.get_profiles() if p.key == key)
+    bot.adapter.worker_queue().enqueue_locked(profile, requester=200)
+    bot.process_update(callback(200, 'nav:main'))
+    cancel = next(b['callback_data'] for b in buttons(bot) if 'Убрать из очереди' in b['text'])
+    bot.adapter.worker_queue().cancel(key)
+    monkeypatch.setattr(bot.adapter, 'stop_profile_worker', lambda *a: pytest.fail('stopped current job'))
+    bot.process_update(callback(200, cancel))
+    assert 'уже изменилась' in bot.api.messages[-1][1]
+
+
+def test_current_profile_can_stop_even_if_message_list_is_unreadable(bot, monkeypatch):
+    key = owned_key(bot, 200)
+    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=456))
+    monkeypatch.setattr(bot.adapter, '_running_worker_profile', lambda _status: key)
+
+    def broken(_key):
+        raise ValueError('bad input')
+
+    monkeypatch.setattr(bot.adapter, 'get_profile_messages', broken)
+    bot.process_update(callback(200, 'nav:main'))
+    assert button_data(bot, ':stop').startswith(f'p:{profile_token(key)}:stop:')
+    assert 'Не удалось прочитать текст' in bot.api.messages[-1][1]
+    bot.process_update(callback(300, 'nav:queue'))
+    assert '200' not in bot.api.messages[-1][1]
+    assert not any(profile_token(key) in b['callback_data'] for b in buttons(bot))
+
+
 def test_expired_callback_does_not_break_profile_navigation(bot, monkeypatch):
     def expired(*_args):
         raise TelegramAPIError('answerCallbackQuery', 400, 'Bad Request: query is too old and response timeout expired')
@@ -480,7 +749,7 @@ def test_cancel_or_navigation_stops_old_recipient_input(bot):
 
 def test_failed_input_can_be_corrected_without_reopening_form(bot):
     key = add_recipient(bot, 200, 'target')
-    bot.process_update(callback(200, f'p:{profile_token(key)}:streak:0'))
+    bot.process_update(callback(200, button_data(bot, ':streak:0:')))
     bot.process_update(message(200, 'not a number'))
     assert 200 in bot.pending_profile_inputs
     assert any(item['callback_data'] == 'input:cancel' for item in buttons(bot))
@@ -524,7 +793,7 @@ def test_many_profiles_and_recipients_are_reachable_through_pages(bot):
     for index in range(9):
         bot.adapter.add_target(key, f'target{index}', '@target' + str(index))
     bot.process_update(callback(200, f'p:{profile_token(key)}:open:1'))
-    assert any(item['callback_data'].endswith(':target:8') for item in buttons(bot))
+    assert button_data(bot, ':target:8:')
     assert all(len(item['callback_data'].encode()) <= 64 for item in buttons(bot))
 
 
@@ -577,7 +846,8 @@ def test_telegram_launch_bypasses_only_this_run_without_changing_saved_timer(bot
     monkeypatch.setattr(adapter, '_launch_python_process', lambda **kw: launches.append(kw) or WorkerStatus(running=True, pid=123))
     monkeypatch.setattr(adapter, 'reset_target_cooldown', lambda *_a: pytest.fail('timer reset'))
     active = adapter.get_control_state()['active_profile']
-    bot.process_update(callback(200, f'p:{profile_token(key)}:start'))
+    monkeypatch.setattr(bot.adapter, 'profile_login_confirmed', lambda _key: True)
+    bot.process_update(callback(200, start_data(bot, 200, key)))
     assert launches[-1]['extra_args'] == [key, '--telegram-manual']
     assert timer.read_text() == 'original-timestamp'
     assert adapter.get_control_state()['active_profile'] == active
@@ -586,14 +856,83 @@ def test_telegram_launch_bypasses_only_this_run_without_changing_saved_timer(bot
     assert launches[-1]['extra_args'] == [key]
 
 
-@pytest.mark.parametrize('operation', ['toggle', 'restart'])
+@pytest.mark.parametrize('operation', ['start', 'restart'])
 def test_admin_global_telegram_launch_also_bypasses_cooldown(bot, monkeypatch, operation):
+    key = add_recipient(bot, 200, 'recipient')
+    bot.adapter.set_active_profile_key(key)
     calls = []
     monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: WorkerStatus(running=False, pid=None))
     monkeypatch.setattr(bot.adapter, 'stop_worker', lambda: WorkerStatus(running=False, pid=None))
     monkeypatch.setattr(bot.adapter, 'start_profile_worker', lambda key, **kw: calls.append((key, kw)) or WorkerStatus(running=True, pid=123))
-    bot.process_update(callback(100, f'act:worker:{operation}'))
+    bot.process_update(callback(100, 'nav:control'))
+    command = button_data(bot, f'act:worker:{operation}')
+    assert len(command.encode()) <= 64
+    bot.process_update(callback(100, command))
     assert calls == [(bot.adapter.get_control_state()['active_profile'], {'ignore_cooldown': True, 'requester_id': 100})]
+
+
+@pytest.mark.parametrize('operation,change', [('start', 'profile'), ('restart', 'text'), ('restart', 'pause'),
+                                               ('start', 'mode'), ('restart', 'worker'), ('stop', 'worker')])
+def test_admin_stale_worker_button_does_not_change_any_run(bot, monkeypatch, operation, change):
+    key = add_recipient(bot, 200, 'recipient')
+    other = add_recipient(bot, 300, 'another')
+    bot.adapter.set_active_profile_key(key)
+    worker = WorkerStatus(running=operation != 'start', pid=123, started_at=1)
+    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: worker)
+    monkeypatch.setattr(bot.adapter, '_running_worker_profile', lambda _status: other)
+    monkeypatch.setattr(bot.adapter, 'stop_worker', lambda: pytest.fail('stale stop'))
+    monkeypatch.setattr(bot.adapter, 'start_profile_worker', lambda *a, **k: pytest.fail('stale launch'))
+    bot.process_update(callback(100, 'nav:control'))
+    command = button_data(bot, f'act:worker:{operation}')
+    assert len(command.encode()) <= 64
+    if change == 'profile':
+        bot.adapter.set_active_profile_key(other)
+    elif change == 'text':
+        bot.adapter.save_profile_messages(key, 'Another text')
+    elif change == 'pause':
+        bot.adapter.update_control_state({'paused': True})
+    elif change == 'mode':
+        bot.adapter.update_control_state({'dry_run': not bot.adapter.get_control_state().get('dry_run')})
+    else:
+        worker.started_at = 2
+    bot.process_update(callback(100, command))
+    assert 'устарела' in bot.api.messages[-1][1]
+
+
+def test_old_profile_stop_cannot_cancel_later_run_or_queue_entry(bot, monkeypatch):
+    key = owned_key(bot, 200)
+    worker = WorkerStatus(running=True, pid=456, started_at=1)
+    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: worker)
+    monkeypatch.setattr(bot.adapter, '_running_worker_profile', lambda _status: key)
+    monkeypatch.setattr(bot.adapter, 'stop_profile_worker', lambda *_a: pytest.fail('stale stop'))
+    bot.process_update(callback(200, 'nav:main'))
+    command = button_data(bot, ':stop')
+    worker.started_at = 2
+    bot.process_update(callback(200, command))
+    assert 'устарела' in bot.api.messages[-1][1]
+    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: WorkerStatus(running=False, pid=None))
+    bot.process_update(callback(200, command))
+    assert 'устарела' in bot.api.messages[-1][1]
+
+
+@pytest.mark.parametrize('operation', ['restart', 'stop'])
+def test_admin_only_current_button_can_stop_running_worker(bot, monkeypatch, operation):
+    key = add_recipient(bot, 200, 'recipient')
+    bot.adapter.set_active_profile_key(key)
+    calls = []
+    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=456, started_at=2))
+    monkeypatch.setattr(bot.adapter, 'stop_worker', lambda: calls.append('stop'))
+    monkeypatch.setattr(bot.adapter, 'start_profile_worker', lambda profile, **kw: calls.append(profile))
+    if operation == 'stop':
+        def broken(_key):
+            raise OSError('unreadable')
+        monkeypatch.setattr(bot.adapter, 'get_profile_messages', broken)
+    bot.process_update(callback(100, f'act:worker:{operation}'))
+    assert not calls
+    command = button_data(bot, f'act:worker:{operation}:')
+    assert len(command.encode()) <= 64
+    bot.process_update(callback(100, command))
+    assert calls == (['stop', key] if operation == 'restart' else ['stop'])
 
 
 @pytest.mark.parametrize('method', ['qr', 'password'])
@@ -620,3 +959,82 @@ def test_telegram_password_is_deleted_and_not_written_to_profile_or_echoed(bot, 
     assert inputs == [(200, ' secret with spaces ')]
     assert 'secret with spaces' not in str(bot.api.messages)
     assert bot.adapter.profiles_path.read_bytes() == before
+
+
+def test_old_start_button_rejected_after_text_changed(bot, monkeypatch):
+    key = add_recipient(bot, 200, 'recipient')
+    monkeypatch.setattr(bot.adapter, 'profile_login_confirmed', lambda _key: True)
+    old = start_data(bot, 200, key)
+    bot.adapter.save_profile_messages(key, 'Another text')
+    monkeypatch.setattr(bot.adapter, 'start_profile_worker', lambda *a, **kw: pytest.fail('stale button'))
+    bot.process_update(callback(200, old))
+    assert 'устарела' in bot.api.messages[-1][1]
+
+
+@pytest.mark.parametrize('admin', [False, True])
+@pytest.mark.parametrize('change', ['skip', 'runtime', 'menu', 'rights', 'next_run', 'timeout', 'deleted'])
+def test_stop_button_after_quick_exit_only_edits_current_authorized_menu(bot, monkeypatch, admin, change):
+    from yara_app import telegram_control_bot as control
+
+    adapter = bot.adapter
+    key = add_recipient(bot, 200, 'recipient')
+    adapter.set_active_profile_key(key)
+    monkeypatch.setattr(adapter, 'profile_login_confirmed', lambda _key: True)
+    worker = WorkerStatus(running=False, pid=None)
+    monkeypatch.setattr(adapter, 'get_worker_status', lambda: worker)
+    monkeypatch.setattr(adapter, '_running_worker_profile', lambda _status: key)
+
+    def launch(*args, **kwargs):
+        nonlocal worker
+        worker = WorkerStatus(running=True, pid=456, started_at=2)
+        return worker
+    monkeypatch.setattr(adapter, 'start_profile_worker', launch)
+    tasks = []
+
+    def wait(pid, started_at):
+        nonlocal worker
+        if change == 'runtime':
+            assert (pid, started_at) == (456, 2.5)
+            worker = WorkerStatus(running=False, pid=None)
+        else:
+            assert (pid, started_at) == (456, 2)
+        return change != 'timeout'
+
+    monkeypatch.setattr(adapter, 'wait_for_worker_exit', wait)
+    monkeypatch.setattr(control, 'Thread', lambda *, target, daemon: SimpleNamespace(start=lambda: tasks.append(target)))
+    monkeypatch.setattr(control.time, 'sleep', lambda _delay: None)
+    chat_id = 100 if admin else 200
+    bot.process_update(callback(chat_id, 'nav:control' if admin else 'nav:main'))
+    bot.process_update(callback(chat_id, button_data(bot, ':start:')))
+    assert button_data(bot, ':stop:')
+    assert len(tasks) == 1
+    worker = WorkerStatus(running=False, pid=None)
+    if change == 'menu':
+        bot.process_update(callback(chat_id, 'nav:help'))
+    elif change == 'rights':
+        config = json.loads(adapter.telegram_config_path.read_text())
+        if admin:
+            config['admin_chat_ids'] = [300]
+        else:
+            config['profile_owners'][key] = [300]
+        adapter.telegram_config_path.write_text(json.dumps(config))
+    elif change == 'next_run':
+        worker = WorkerStatus(running=True, pid=789, started_at=3)
+    elif change == 'runtime':
+        worker = WorkerStatus(running=True, pid=456, started_at=2.5)
+    edits = []
+
+    def edit(user, mid, text, reply_markup):
+        edits.append((user, mid, reply_markup))
+        if change == 'deleted':
+            raise TelegramAPIError('editMessageText', 400, 'message to edit not found')
+    monkeypatch.setattr(bot.api, 'edit_message_text', edit)
+    monkeypatch.setattr(bot.api, 'send_message', lambda *a, **k: pytest.fail('must not send a new message'))
+    tasks[0]()
+    if change in ('skip', 'runtime', 'deleted'):
+        assert len(edits) == 1 and edits[0][:2] == (chat_id, 1)
+        commands = [b['callback_data'] for row in edits[0][2]['inline_keyboard'] for b in row]
+        assert not any(':stop:' in command for command in commands)
+        assert ('nav:control' if admin else f'p:{profile_token(key)}:open') in commands
+    else:
+        assert not edits

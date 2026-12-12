@@ -8,7 +8,6 @@ import time
 import unicodedata
 from collections.abc import Iterable
 from contextlib import suppress
-from urllib.parse import unquote, urlparse
 
 from yara_app.auth_flow import explicitly_logged_out
 from yara_app.delivery import (
@@ -19,6 +18,7 @@ from yara_app.delivery import (
     SendReceipt,
     attach_delivery_tracker,
 )
+from yara_app.profile_settings import profile_handle as _profile_handle
 
 logger = logging.getLogger(__name__)
 MESSAGES_URL = 'https://www.tiktok.com/messages'
@@ -73,20 +73,6 @@ def _names_match(expected: str, candidate: str) -> bool:
     expected_norm = _normalize_target_name(expected)
     first_line = next((line for line in (candidate or '').splitlines() if line.strip()), '')
     return bool(expected_norm and expected_norm == _normalize_target_name(first_line))
-
-
-def _profile_handle(value: str) -> str:
-    value = str(value or '').strip()
-    if not value.startswith('@'):
-        parsed = urlparse(value)
-        if parsed.scheme != 'https' or (parsed.hostname or '').lower() not in {'www.tiktok.com', 'tiktok.com'}:
-            return ''
-        value = unquote(parsed.path).rstrip('/')
-        if not value.startswith('/@'):
-            return ''
-        value = value[1:]
-    handle = value[1:]
-    return handle.casefold() if handle and not any(c.isspace() or c in '/?#' for c in handle) else ''
 
 
 def _notice_kind(overlay) -> str:

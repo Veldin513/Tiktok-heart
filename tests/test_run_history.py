@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from yara_app.project_adapter import ProjectAdapter
 from yara_app.tiktok_checker import trim_run_history
@@ -10,6 +13,49 @@ from yara_app.tiktok_checker import trim_run_history
 def write_json(path: Path, payload) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def test_unknown_target_is_preserved_when_run_fails_offline(tmp_path, monkeypatch):
+    import yara_app.tiktok_checker as checker
+    from yara_app.notifications import report_text
+
+    adapter = ProjectAdapter(tmp_path)
+    profiles = {'alpha': [{'name': 'alice'}, {'name': 'bob'}]}
+    write_json(tmp_path / 'control/profiles.json', profiles)
+    write_json(tmp_path / 'control/control_state.json', {'active_profile': 'alpha'})
+    artifacts = tmp_path / 'profiles/alpha/artifacts'
+    artifacts.mkdir(parents=True)
+    reports = []
+    state = SimpleNamespace(paused=False, dry_run=False, stop_requested=False, last_run_pid=None)
+    monkeypatch.setattr(checker, 'ACTIVE_PROFILE', 'alpha')
+    monkeypatch.setattr(checker, 'RUN_ID', None)
+    monkeypatch.setattr(checker, 'PATHS', SimpleNamespace(artifacts_dir=artifacts))
+    monkeypatch.setattr(checker, 'RUN_STATE_FILE', artifacts / 'run_state.json')
+    monkeypatch.setattr(checker, 'RUN_HISTORY_FILE', artifacts / 'run_history.jsonl')
+    monkeypatch.setattr(checker, 'run_lock', SimpleNamespace(acquire=lambda: True, release=lambda: None))
+    monkeypatch.setattr(checker.atexit, 'register', lambda *_a: None)
+    monkeypatch.setattr(checker, 'control_store', SimpleNamespace(load_state=lambda: state,
+        update_state=lambda **_k: None, load_profiles=lambda: profiles))
+    monkeypatch.setattr(checker, 'log_lifecycle', lambda *_a, **_kw: None)
+    monkeypatch.setattr(checker, 'save_run_summary', lambda _summary: None)
+    monkeypatch.setattr(checker, 'wait_for_internet', lambda: False)
+    monkeypatch.setattr(checker, 'notify_worker_result', lambda _a, summary, **kw: reports.append(report_text(summary, **kw)))
+    monkeypatch.setattr(checker, 'auth_coord_adapter', SimpleNamespace(base_dir=tmp_path,
+        scheduler=SimpleNamespace(reanchor_from_queue=lambda: {}), resume_worker_queue=lambda: None))
+
+    def ready(targets, summary):
+        summary.add_result(target=targets[0].name, success=False, skipped=True, reason='delivery_unconfirmed')
+        return targets[1:]
+
+    monkeypatch.setattr(checker, 'ready_targets_for_run', ready)
+    checker.check_tiktok_streak()
+    current = adapter.get_current_run_snapshot()
+    finished = next(entry for entry in adapter.get_run_history() if entry['event'] == 'run_finished')
+    assert current['outcome']['code'] == finished['outcome']['code'] == 'unknown'
+    assert current['reason'] == finished['reason'] == 'offline'
+    assert finished['total_targets'] == 2 and finished['unconfirmed_count'] == 1
+    assert finished['dry_run'] is current['summary']['dry_run'] is False
+    assert 'требует проверки' in reports[0] and 'Нет соединения' in reports[0]
 
 
 def test_get_run_history_reads_recent_jsonl_entries(tmp_path: Path) -> None:
@@ -150,3 +196,88 @@ def test_new_run_cannot_inherit_previous_success_or_telegram_report(tmp_path):
     assert run['notification'] is None
     write_json(artifacts / ('notification_' + 'a' * 32 + '.json'), {'run_id': 'a' * 32, 'notification': {'ok': False}})
     assert ProjectAdapter(tmp_path).get_current_run_snapshot()['notification'] == {'ok': False}
+
+
+def test_summary_alone_keeps_matching_notification_and_reason(tmp_path):
+    artifacts = tmp_path / 'profiles/alpha/artifacts'
+    run_id = 'a' * 32
+    write_json(artifacts / 'run_summary.json', {
+        'run_id': run_id, 'profile_name': 'alpha', 'reason': 'send_rejected',
+        'failed_count': 1, 'results': [{'success': False, 'reason': 'send_rejected'}],
+    })
+    write_json(artifacts / f'notification_{run_id}.json', {'run_id': run_id, 'notification': {'ok': True}})
+    run = ProjectAdapter(tmp_path).get_current_run_snapshot('alpha')
+    assert run['notification'] == {'ok': True}
+    assert run['reason'] == 'send_rejected' and run['outcome']['code'] == 'rejected'
+
+
+@pytest.mark.parametrize(('skip_reason', 'status'), [('cooldown', 'partial'), ('stop_requested', 'stopped')])
+def test_summary_alone_respects_skipped_targets_and_stop(tmp_path, skip_reason, status):
+    artifacts = tmp_path / 'profiles/alpha/artifacts'
+    write_json(artifacts / 'run_summary.json', {
+        'profile_name': 'alpha', 'success_count': 1, 'skipped_count': 1, 'total_targets': 2,
+        'results': [{'success': True, 'confirmation': 'server_ack'},
+                    {'success': False, 'skipped': True, 'reason': skip_reason}],
+    })
+    run = ProjectAdapter(tmp_path).get_current_run_snapshot('alpha')
+    assert run['status'] == status
+    assert run['outcome']['code'] == 'partial'
+
+
+def test_missing_receipts_do_not_turn_success_into_empty_history(tmp_path):
+    artifacts = tmp_path / 'profiles/alpha/artifacts'
+    write_json(artifacts / 'run_state.json', {'run_id': 'a' * 32, 'status': 'success'})
+    write_json(artifacts / 'run_summary.json', {'run_id': 'b' * 32, 'success_count': 1})
+    run = ProjectAdapter(tmp_path).get_current_run_snapshot('alpha')
+    assert run['outcome']['code'] == 'unknown'
+    assert not run['delivery_verified']
+
+
+@pytest.mark.parametrize('inline', [True, False])
+@pytest.mark.parametrize(('profile', 'state_id', 'summary_id'), [
+    ('alpha', 'a' * 32, 'b' * 32),
+    ('beta', 'a' * 32, 'a' * 32),
+    ('alpha', None, 'b' * 32),
+    ('alpha', 'broken', 'broken'),
+])
+def test_mismatched_results_never_appear_as_accepted(tmp_path, inline, profile, state_id, summary_id):
+    artifacts = tmp_path / 'profiles/alpha/artifacts'
+    state = {'profile_name': 'alpha', 'status': 'success', 'run_id': state_id}
+    summary = {'profile_name': profile, 'run_id': summary_id, 'success_count': 1, 'notification': {'ok': True},
+               'results': [{'target': 'someone', 'success': True, 'confirmation': 'server_ack'}]}
+    if inline:
+        state['summary'] = summary
+    else:
+        write_json(artifacts / 'run_summary.json', summary)
+    write_json(artifacts / 'run_state.json', state)
+    run = ProjectAdapter(tmp_path).get_current_run_snapshot('alpha')
+    assert run['summary'] == {} and run['notification'] is None
+    assert not run['delivery_verified'] and run['outcome']['code'] != 'accepted'
+
+
+def test_foreign_state_and_history_entries_are_not_exposed(tmp_path):
+    artifacts = tmp_path / 'profiles/alpha/artifacts'
+    write_json(artifacts / 'run_state.json', {'profile_name': 'beta', 'status': 'running', 'current_target': 'other'})
+    events = [{'profile_name': 'alpha', 'event': 'run_started'}, {'event': 'legacy'},
+              {'profile_name': 'beta', 'event': 'target_result', 'target': 'other'}]
+    (artifacts / 'run_history.jsonl').write_text('\n'.join(map(json.dumps, events)), encoding='utf-8')
+    adapter = ProjectAdapter(tmp_path)
+    run = adapter.get_current_run_snapshot('alpha')
+    assert not run['is_active'] and run['current_target'] is None
+    history = adapter.get_run_history_snapshot('alpha', limit=2)
+    assert [item['event'] for item in history['items']] == ['run_started', 'legacy']
+    assert history['damaged_records'] == 1
+
+
+def test_partial_summary_does_not_break_overview_or_mix_acknowledgements(tmp_path):
+    artifacts = tmp_path / 'profiles/alpha/artifacts'
+    write_json(artifacts / 'run_state.json', {'profile_name': 'alpha', 'run_id': 'a' * 32,
+                                             'status': 'failed', 'timestamp': 'bad'})
+    write_json(artifacts / 'run_summary.json', {'run_id': 'a' * 32, 'success_count': 'bad',
+                                               'results': 42, 'failed_count': 1, 'duration_seconds': 'NaN'})
+    run = ProjectAdapter(tmp_path).get_current_run_snapshot('alpha')
+    assert run['outcome']['code'] == 'failed' and run['failed_count'] == 1
+    assert not run['delivery_verified'] and run['results_count'] == 0
+    assert run['summary']['results'] == [] and run['updated_at'] is None
+    assert run['duration_seconds'] == 0
+    json.dumps(run, allow_nan=False)

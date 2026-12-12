@@ -1,0 +1,97 @@
+"""Check the profile and message editors with the isolated desktop fixture."""
+import pytest
+from test_desktop_profile_flow import WEB, desktop_page
+
+from yara_app.project_adapter import ProjectAdapter
+
+pytestmark = pytest.mark.skipif(not (WEB.parents[1] / '.playwright-browsers').exists(), reason='local Chromium not installed')
+
+
+@pytest.fixture
+def editor_page(monkeypatch):
+    monkeypatch.setenv('PLAYWRIGHT_BROWSERS_PATH', str(WEB.parents[1] / '.playwright-browsers'))
+    with desktop_page() as (page, calls, diag):
+        page.evaluate('refresh({ full: true })')
+        yield page, diag
+        assert not any(method == 'POST' for method, *_ in calls)
+
+
+def test_target_drafts_are_private_to_the_selected_profile(editor_page):
+    page, diag = editor_page
+    page.click('[data-view="profiles"]')
+    page.fill('#new-target-name', 'First')
+    page.fill('#new-target-url', '@first')
+    page.click('[data-profile-select="beta"]')
+    assert page.input_value('#new-target-name') == page.input_value('#new-target-url') == ''
+    page.fill('#new-target-name', 'Second')
+    page.click('[data-profile-select="alpha"]')
+    assert page.input_value('#new-target-name') == 'First'
+    assert page.input_value('#new-target-url') == '@first'
+    profile = diag['profiles']['items'].pop()
+    page.evaluate('refresh({ full: true })')
+    diag['profiles']['items'].append(profile)
+    page.evaluate('refresh({ full: true })')
+    page.click('[data-profile-select="beta"]')
+    assert page.input_value('#new-target-name') == ''
+
+
+def test_draft_stats_match_saved_stats_and_stay_with_editor(editor_page, tmp_path):
+    page, diag = editor_page
+    adapter = ProjectAdapter(tmp_path)
+    page.click('[data-view="messages"]')
+    page.locator('#message-editor:enabled').wait_for()
+    for raw in ['', 'a\n\n# test\n', '🙂\n🙂\nтест\n', 'hi\n🙂ж\n', '\n\n\n']:
+        displayed = page.evaluate('text => messageStatsFromText(text)', raw)
+        assert displayed == adapter._message_pool_stats_from_text(raw)
+    diag['message_pool_details'] = {'sample': ['Different list']}
+    page.evaluate('refresh({ full: true })')
+    assert page.locator('#message-sample').inner_text() == page.input_value('#message-editor') == 'Shared text'
+
+
+def test_diagnostics_update_the_open_recipient_panel_and_preserve_unmodified_rows(editor_page):
+    page, diag = editor_page
+    diag['profiles']['items'][1]['targets'] = [{'name': 'Second', 'state': {'ready': True, 'streak_count': 3}}]
+    page.evaluate('refresh({ full: true })')
+    page.click('[data-view="profiles"]')
+    page.click('[data-view="diagnostics"]')
+    page.locator('[data-check-action="messages"]').wait_for()
+    page.evaluate("""() => renderAppChecks({...state.diagnosticReport, profile_key: "beta",
+        checks: [{action: "profiles", status: "warning"}]})""")
+    page.click('[data-check-action="profiles"]')
+    assert page.inner_text('#target-profile-caption') == 'beta'
+    assert page.locator('#add-target-form').get_attribute('data-profile') == 'beta'
+    streak = page.locator('[data-streak-input]')
+    streak.fill('9')
+    page.evaluate('refresh({ full: true })')
+    assert streak.input_value() == '9'
+    assert streak.evaluate('field => document.activeElement === field')
+    streak.fill('')
+    page.click('[data-target-action="set_streak"]')
+    assert not streak.evaluate('field => field.checkValidity()')
+
+
+@pytest.mark.parametrize(('width', 'theme'), [(420, 'dark'), (980, 'light'), (1280, 'dark')])
+def test_editor_panels_fit_and_keep_main_actions_near_text(editor_page, width, theme, tmp_path):
+    page, diag = editor_page
+    page.set_viewport_size({'width': width, 'height': 820})
+    page.evaluate('theme => applyTheme(theme)', theme)
+    for profile in diag['profiles']['items']:
+        profile.update(supports_enabled=True, target_count=1, targets=[
+            {'name': 'Маша', 'url': 'https://www.tiktok.com/@masha', 'state': {'streak_count': 17, 'ready': True}}
+        ])
+    page.evaluate('refresh({ full: true })')
+    page.click('[data-view="profiles"]')
+    if width >= 980:
+        assert page.locator('#profiles-list').bounding_box()['x'] < page.locator('#targets-list').bounding_box()['x']
+    page.screenshot(path=str(tmp_path / 'profiles.png'), full_page=True, animations='disabled')
+    diag['profiles']['items'][0]['label'] = 'Profile' * 40
+    page.evaluate('refresh({ full: true })')
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.click('[data-view="messages"]')
+    page.fill('#message-editor', 'Привет!\nКак дела?\nХорошего дня!\n\n# Друзьям\nПривет!\n')
+    if width >= 980:
+        save = page.locator('#message-save').bounding_box()
+        assert save['y'] + save['height'] <= 820
+    page.screenshot(path=str(tmp_path / 'messages.png'), full_page=True, animations='disabled')
+    page.fill('#message-editor', 'x' * 500)
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')

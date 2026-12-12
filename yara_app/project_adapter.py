@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
+import math
 import os
 import platform
 import re
@@ -21,6 +23,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from yara_app.backups import BackupService
+from yara_app.delivery import read_send_guard, send_guard_seconds
 from yara_app.fileio import atomic_write_text, file_lock, read_json, read_text
 from yara_app.native_login import (
     LOGIN_PENDING,
@@ -33,11 +36,30 @@ from yara_app.native_login import (
 )
 from yara_app.performance import PerformanceService
 from yara_app.processes import run_bounded
-from yara_app.profile_settings import effective_messages, message_lines, messages_revision, profile_record
+from yara_app.profile_settings import (
+    effective_messages,
+    legacy_profile_mapping,
+    message_lines,
+    messages_revision,
+    profile_handle,
+    profile_record,
+    shared_message_lines,
+)
 from yara_app.run_results import outcome
 from yara_app.runtime_paths import browser_profile_needs_recovery, extend_env_with_site_packages
-from yara_app.scheduler import WorkerScheduleService
-from yara_app.ttbot.models import legacy_safe_filename, safe_name_key
+from yara_app.scheduler import WorkerScheduleService, schedule_enabled
+from yara_app.ttbot.models import (
+    DUPLICATE_RECIPIENTS,
+    InvalidSendTime,
+    cooldown_seconds,
+    has_duplicate_recipients,
+    normalize_display_name,
+    parse_cooldown_hours,
+    read_last_send,
+    remaining_seconds,
+    safe_name_key,
+    target_state_keys,
+)
 
 _PROFILE_EDIT_LOCK = RLock()
 
@@ -326,7 +348,7 @@ class ProjectAdapter:
             if not self.message_pool_path.exists():
                 atomic_write_text(self.message_pool_path, self.DEFAULT_MESSAGE_POOL)
 
-        self._refresh_runtime_paths(first_profile if first_profile else None)
+        self._refresh_runtime_paths()
         self._migrate_legacy_log_files()
         for path in self.log_files().values():
             if not path.exists():
@@ -334,15 +356,21 @@ class ProjectAdapter:
                 with suppress(FileExistsError), path.open('x', encoding='utf-8'):
                     pass
 
-    def log_files(self) -> dict[str, Path]:
-        self._refresh_runtime_paths()
+    def log_files(self, profile_key: str | None = None) -> dict[str, Path]:
+        # A manual launch may belong to a different profile. Never switch the
+        # adapter's shared runtime paths while another request reads the logs.
+        if profile_key is not None and not any(p.key == profile_key for p in self.get_profiles()):
+            raise ValueError("Профиль для просмотра журнала не найден.")
+        directory = self._profile_logs_dir(profile_key)
         return {
-            "log": self.log_path,
-            "auth_debug": self.auth_debug_log_path,
-            "worker_stdout": self.worker_stdout_path,
+            "log": directory / LOG_NAME,
+            "auth_debug": directory / AUTH_DEBUG_LOG_NAME,
+            "worker_stdout": directory / WORKER_STDOUT_NAME,
             "launcher_log": self.launcher_log_path,
             "telegram_log": self.telegram_log_path,
             "app_shell_perf": self.app_shell_perf_log_path,
+            "worker_scheduler": self.common_logs_dir / "worker_scheduler.log",
+            "worker_queue": self.common_logs_dir / "worker_queue.log",
         }
 
     def app_shell_performance_summary(self) -> dict[str, Any]:
@@ -424,6 +452,9 @@ class ProjectAdapter:
             state = self._read_json(self.control_state_path, None)
             if not isinstance(state, dict):
                 raise ValueError('Не удалось прочитать состояние; изменения не записаны.')
+            # Даже после возврата к прежнему профилю старый таймер уже не актуален.
+            if 'active_profile' in patch and patch['active_profile'] != state.get('active_profile'):
+                state['schedule_cancelled_at'] = time.time_ns()
             state.update(patch)
             self._write_json(self.control_state_path, state)
         if "active_profile" in patch:
@@ -459,6 +490,7 @@ class ProjectAdapter:
                     raw={
                         "target_count": len(targets),
                         "targets": targets,
+                        "duplicate_targets": has_duplicate_recipients(targets),
                         "index": index,
                         "supports_enabled": supports_enabled,
                         "source": raw,
@@ -468,29 +500,9 @@ class ProjectAdapter:
         return items
 
     def _profiles_from_sequence(self, payload: list[Any], active_name: str) -> list[ProfileEntry]:
-        items: list[ProfileEntry] = []
-        for index, raw in enumerate(payload):
-            if not isinstance(raw, dict):
-                continue
-            key = str(raw.get("key") or raw.get("id") or raw.get("name") or f"profile_{index}")
-            label = str(raw.get("name") or key)
-            targets = self._extract_targets(raw)
-            enabled = bool(raw.get("enabled", True))
-            items.append(
-                ProfileEntry(
-                    key=key,
-                    label=label,
-                    enabled=enabled,
-                    active=key == active_name,
-                    raw={
-                        "target_count": len(targets),
-                        "targets": targets,
-                        "index": index,
-                        "supports_enabled": True,
-                        "source": raw,
-                    },
-                )
-            )
+        items = self._profiles_from_mapping(legacy_profile_mapping(payload), active_name)
+        for item in items:
+            item.raw['supports_enabled'] = True
         return items
 
     def get_profiles(self) -> list[ProfileEntry]:
@@ -528,10 +540,21 @@ class ProjectAdapter:
             self._write_json(self.profiles_path, payload)
         return next(item for item in self.get_profiles() if item.key == key)
 
+    @staticmethod
+    def _check_duplicate_recipient(targets, name, url, *, skip_index=None):
+        display = normalize_display_name(name).casefold()
+        handle = profile_handle(url)
+        for index, target in enumerate(targets):
+            if index == skip_index:
+                continue
+            if (normalize_display_name(target.get('name')).casefold() == display
+                    or handle and profile_handle(target.get('url')) == handle):
+                raise ValueError('Этот адресат уже добавлен в выбранный профиль.')
+
     def add_target(self, profile_key: str, target_name: str, profile_url: str) -> dict[str, str]:
         name = str(target_name or '').strip()
         value = str(profile_url or '').strip()
-        if not name or len(name) > 80 or any(ord(c) < 32 or ord(c) == 127 for c in name):
+        if not normalize_display_name(name) or len(name) > 80 or any(ord(c) < 32 or ord(c) == 127 for c in name):
             raise ValueError('Укажите имя адресата из списка чатов TikTok (до 80 символов).')
         if value.startswith('@'):
             value = 'https://www.tiktok.com/' + value
@@ -539,22 +562,16 @@ class ProjectAdapter:
         if url.scheme != 'https' or url.netloc not in ('www.tiktok.com', 'tiktok.com') or not re.fullmatch(r'/@[A-Za-z0-9._]{1,64}/?', url.path):
             raise ValueError('Укажите @username или ссылку вида https://www.tiktok.com/@username.')
         target = {'name': name, 'url': 'https://www.tiktok.com/' + url.path.strip('/')}
-        with _PROFILE_EDIT_LOCK, file_lock(self.profiles_path):
+        with file_lock(self.control_dir / 'worker_launch'), _PROFILE_EDIT_LOCK, file_lock(self.profiles_path):
             if self.get_worker_status().running:
                 raise RuntimeError('Остановите worker перед добавлением адресата.')
             payload = self._read_json(self.profiles_path, {})
-            if not isinstance(payload, dict) or profile_key not in payload:
-                raise ValueError('Сначала выберите существующий профиль.')
-            raw = payload[profile_key]
-            targets = self._extract_targets(raw)
-            if any(str(t.get('name', '')).casefold() == name.casefold() or str(t.get('url', '')).rstrip('/').casefold() == target['url'].casefold() for t in targets):
-                raise ValueError('Этот адресат уже добавлен в выбранный профиль.')
-            if isinstance(raw, list):
-                raw.append(target)
-            elif isinstance(raw, dict) and isinstance(raw.get('targets'), list):
-                raw['targets'].append(target)
-            else:
+            raw = profile_record(payload, profile_key)
+            targets = raw.setdefault('targets', [])
+            if not isinstance(targets, list) or any(not isinstance(item, dict) for item in targets):
                 raise ValueError('Неподдерживаемый формат списка адресатов.')
+            self._check_duplicate_recipient(targets, name, target['url'])
+            targets.append(target)
             self._write_json(self.profiles_path, payload)
         return target
 
@@ -573,21 +590,17 @@ class ProjectAdapter:
             if self.get_worker_status().running:
                 raise RuntimeError('Сейчас идёт запуск. Дождитесь его завершения и повторите изменение.')
             data = self._read_json(self.profiles_path, None)
-            if not isinstance(data, dict) or profile_key not in data:
-                raise ValueError('Профиль не найден или использует старый формат. Обновите меню.')
-            raw = data[profile_key]
-            targets = raw.get('targets') if isinstance(raw, dict) else raw
-            if not isinstance(targets, list) or target_index < 0 or target_index >= len(targets):
+            targets = profile_record(data, profile_key).get('targets')
+            if (not isinstance(targets, list) or target_index < 0 or target_index >= len(targets)
+                    or any(not isinstance(item, dict) for item in targets)):
                 raise ValueError('Адресат больше не существует. Обновите меню.')
             target = targets[target_index]
             if target.get('name') != expected_name or target.get('url') != expected_url:
                 raise ValueError('Адресат уже изменён. Обновите меню и выберите его снова.')
-            if target.get('url') == normalized:
+            if profile_handle(target.get('url')) == profile_handle(normalized):
                 return dict(target)
             name = parsed.path.strip('/').lstrip('@')
-            if any(index != target_index and (str(item.get('url', '')).rstrip('/') == normalized
-                   or str(item.get('name', '')).casefold() == name.casefold()) for index, item in enumerate(targets)):
-                raise ValueError('Этот адресат уже есть в профиле.')
+            self._check_duplicate_recipient(targets, name, normalized, skip_index=target_index)
             updated = {**target, 'name': name, 'url': normalized}
             targets[target_index] = updated
             self._write_json(self.profiles_path, data)
@@ -647,12 +660,11 @@ class ProjectAdapter:
 
     def set_active_profile_key(self, profile_key: str) -> ProfileEntry:
         key = str(profile_key or "").strip()
-        profiles = self.get_profiles()
-        profile = next((item for item in profiles if item.key == key), None)
-        if profile is None:
-            raise ValueError(f"Unknown profile: {key}")
-        self.update_control_state({"active_profile": profile.key})
-        return next(item for item in self.get_profiles() if item.key == profile.key)
+        with file_lock(self.control_dir / 'worker_launch'):
+            if not any(item.key == key for item in self.get_profiles()):
+                raise ValueError(f"Unknown profile: {key}")
+            self.update_control_state({"active_profile": key})
+            return next(item for item in self.get_profiles() if item.key == key)
 
     def _google_chrome_user_data_dir(self) -> Path:
         local_app_data = os.environ.get("LOCALAPPDATA")
@@ -1595,28 +1607,28 @@ class ProjectAdapter:
         return browser_vault_status(browser_dir)
 
     def queue_snapshot(self, profile_key: str | None = None) -> dict[str, Any]:
+        # Здесь считаем готовых адресатов одного профиля и время до следующей отправки.
+        # Очерёдность запуска самих профилей показывает WorkerQueue.snapshot().
         profiles = self.get_profiles()
         selected_key = str(profile_key or self._active_profile_name() or "")
         profile = next((item for item in profiles if item.key == selected_key), None)
-        if profile is None:
-            profile = next((item for item in profiles if item.active), None)
-        if profile is None and profiles:
-            profile = profiles[0]
-        if profile is None:
+        if profile is None or profile.raw.get('duplicate_targets'):
             return {
                 "profile_key": selected_key or "default",
-                "target_count": 0,
+                "target_count": profile.raw['target_count'] if profile else 0,
+                "duplicate_targets": bool(profile),
                 "ready_count": 0,
                 "cooldown_count": 0,
+                "unconfirmed_count": 0,
                 "next_target": "",
                 "next_send_at": None,
                 "next_send_at_text": "",
                 "next_send_in_s": 0,
-                "next_send_in_text": "нет адресатов",
+                "next_send_in_text": "проверьте адресатов" if profile else "профиль не найден",
             }
 
         state = self.get_control_state()
-        cooldown_h = float(state.get("cooldown_hours") or self.DEFAULT_COOLDOWN_HOURS)
+        cooldown_h = parse_cooldown_hours(state.get("cooldown_hours"))
         targets = list(profile.raw.get("targets") or [])
         ready_count = 0
         cooldown_count = 0
@@ -1664,33 +1676,6 @@ class ProjectAdapter:
             profile_key = str(state.get("active_profile") or "default")
         return self._bot_profile_root(profile_key) / 'state'
 
-    @staticmethod
-    def _make_file_keys(target_name: str) -> list[str]:
-        """Return all known filename keys for a target.
-
-        The runtime persists files through :mod:`ttbot.names`, so UI tools must
-        derive keys from the same helpers. We still keep a fallback to the older
-        pre-refactor key builder in case a project already contains files that
-        were created by earlier UI-only builds.
-        """
-        import hashlib
-        import re
-        import unicodedata
-
-        raw = target_name or ''
-        keys: list[str] = [safe_name_key(raw), legacy_safe_filename(raw)]
-
-        # Backward-compatible fallback for older UI-only builds that used a
-        # simplified NFKC-only hash and slug computation.
-        normalized = unicodedata.normalize('NFKC', raw)
-        ascii_slug = unicodedata.normalize('NFKD', normalized).encode('ascii', 'ignore').decode('ascii')
-        ascii_slug = re.sub(r'[\W_]+', '_', ascii_slug).strip('_').lower()
-        digest = hashlib.sha1((normalized or 'target').encode('utf-8'), usedforsecurity=False).hexdigest()[:10]
-        prefix = ascii_slug[:40] if ascii_slug else 'target'
-        keys.append(f'{prefix}_{digest}')
-
-        return list(dict.fromkeys(k for k in keys if k))
-
     def _iter_target_state_paths(self, target_name: str, profile_key: str | None = None) -> dict[str, list[Path]]:
         """Return candidate state files for the target.
 
@@ -1698,7 +1683,7 @@ class ProjectAdapter:
         same files that ``StateStore`` reads and writes.
         """
         state_dir = self._get_profile_state_dir(profile_key)
-        keys = self._make_file_keys(target_name)
+        keys = target_state_keys(target_name)
         return {
             'last_send': [state_dir / f'last_send_{key}.txt' for key in keys],
             'stats': [state_dir / f'stats_{key}.txt' for key in keys],
@@ -1720,13 +1705,11 @@ class ProjectAdapter:
         streak_count: int = 0
         streak_date: str = ''
 
-        for path in paths['last_send']:
-            if path.exists():
-                try:
-                    last_send_at = float(read_text(path).strip())
-                    break
-                except Exception:
-                    continue
+        invalid_time = None
+        try:
+            last_send_at = read_last_send(paths['last_send'])
+        except InvalidSendTime as exc:
+            invalid_time = exc
 
         for path in paths['stats']:
             if path.exists():
@@ -1738,28 +1721,31 @@ class ProjectAdapter:
                 except Exception:
                     continue
 
-        cooldown_h = float(cooldown_hours or 0) if cooldown_hours is not None else 0.0
-        if cooldown_h <= 0:
-            state = self.get_control_state()
-            cooldown_h = float(state.get('cooldown_hours') or 12)
-        cooldown_total_s = max(1, int(cooldown_h * 3600))
+        if cooldown_hours is None:
+            cooldown_hours = self.get_control_state().get('cooldown_hours')
+        cooldown_total_s = cooldown_seconds(cooldown_hours)
         cooldown_left_h: float = 0.0
         cooldown_left_s: int = 0
         next_send_at: float | None = None
         if last_send_at is not None:
-            passed = max(0.0, time.time() - last_send_at)
-            left_s = max(0.0, cooldown_total_s - passed)
-            cooldown_left_h = left_s / 3600
-            cooldown_left_s = int(left_s)
+            cooldown_left_s = remaining_seconds(last_send_at, cooldown_total_s, time.time())
+            cooldown_left_h = cooldown_left_s / 3600
             next_send_at = last_send_at + cooldown_total_s
 
         existing_last_send = [str(path) for path in paths['last_send'] if path.exists()]
         existing_stats = [str(path) for path in paths['stats'] if path.exists()]
-        cooldown_progress = 100.0 if cooldown_left_s <= 0 else 100.0 - ((cooldown_left_s / cooldown_total_s) * 100.0)
-        delivery_guard = self._read_json(
-            self._get_profile_state_dir(profile_key) / 'target_send_guards' / f'{safe_name_key(target_name)}.json', {},
+        delivery_guard = read_send_guard(
+            self._get_profile_state_dir(profile_key) / 'target_send_guards' / f'{safe_name_key(target_name)}.json'
         )
-        delivery_unconfirmed = isinstance(delivery_guard, dict) and delivery_guard.get('status') == 'unconfirmed'
+        delivery_unconfirmed = invalid_time is not None or (delivery_guard or {}).get('status') == 'unconfirmed'
+        if delivery_guard and delivery_guard['status'] == 'sent':
+            until = delivery_guard['started_at'] + send_guard_seconds()
+            now = time.time()
+            if until > max(next_send_at or 0, now):
+                next_send_at = until
+                cooldown_left_s = math.ceil(until - now)
+                cooldown_left_h = cooldown_left_s / 3600
+        cooldown_progress = 100.0 - cooldown_left_s / cooldown_total_s * 100.0
 
         return {
             'last_send_at': last_send_at,
@@ -1774,6 +1760,7 @@ class ProjectAdapter:
             'next_send_at_text': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(next_send_at)) if next_send_at else '',
             'ready': cooldown_left_s <= 0 and not delivery_unconfirmed,
             'delivery_unconfirmed': delivery_unconfirmed,
+            'guard_revision': self._review_revision(delivery_guard, invalid_time),
             'state_files': {
                 'last_send': existing_last_send,
                 'stats': existing_stats,
@@ -1795,19 +1782,39 @@ class ProjectAdapter:
             return f'{minutes} мин'
         return 'меньше минуты'
 
-    def reset_target_cooldown(self, target_name: str, profile_key: str | None = None) -> tuple[int, str]:
-        """Delete the active last_send file for a target.
+    @staticmethod
+    def _review_revision(guard, invalid_time):
+        guard = guard or {}
+        if guard.get('status') == 'unconfirmed' and not guard.get('revision'):
+            return ''
+        if invalid_time is not None and not invalid_time.revision:
+            return ''
+        return guard.get('revision', '') + ('.' + invalid_time.revision if invalid_time is not None else '')
 
-        Finds the first existing last_send file (the one the runtime would read),
-        deletes only that file, and returns ``(1, path_str)`` on success or
-        ``(0, '')`` if no file was found.
-        """
+    def reset_target_cooldown(self, target_name: str, profile_key: str | None = None, *,
+                              reviewed_guard: str = '') -> tuple[int, str]:
+        with file_lock(self.control_dir / 'worker_launch'):
+            if self.get_worker_status().running:
+                raise ValueError('Дождитесь окончания отправки и обновите страницу.')
+            return self._reset_target_locked(target_name, profile_key, reviewed_guard)
+
+    def _reset_target_locked(self, target_name, profile_key, reviewed_guard):
         guard_path = self._get_profile_state_dir(profile_key) / 'target_send_guards' / f'{safe_name_key(target_name)}.json'
-        guard = self._read_json(guard_path, {})
-        cleared_guard = isinstance(guard, dict) and guard.get('status') == 'unconfirmed'
+        guard = read_send_guard(guard_path) or {}
+        cleared_guard = guard.get('status') == 'unconfirmed'
+        # Согласие относится к одной конкретной попытке, даже если окно давно открыто.
+        paths = self._iter_target_state_paths(target_name, profile_key)['last_send']
+        invalid_time = None
+        try:
+            read_last_send(paths)
+        except InvalidSendTime as exc:
+            invalid_time = exc
+        if (cleared_guard or invalid_time is not None or reviewed_guard) and (
+                not reviewed_guard or reviewed_guard != self._review_revision(guard, invalid_time)):
+            raise ValueError('Обновите страницу и проверьте чат TikTok перед новой попыткой.')
         if cleared_guard:
             guard_path.unlink(missing_ok=True)
-        for path in self._iter_target_state_paths(target_name, profile_key)['last_send']:
+        for path in paths:
             if path.exists():
                 try:
                     path.unlink()
@@ -1927,7 +1934,7 @@ class ProjectAdapter:
     def get_message_pool_stats(self) -> dict[str, Any]:
         if not self.message_pool_path.exists():
             return self._message_pool_stats_from_text("", exists=False)
-        raw = self.message_pool_path.read_text(encoding="utf-8", errors="replace")
+        raw = self.get_message_pool_text()
         return self._message_pool_stats_from_text(raw, exists=True)
 
     def normalize_message_pool_text(self, text: str) -> str:
@@ -1950,15 +1957,30 @@ class ProjectAdapter:
     def get_message_pool_text(self) -> str:
         if not self.message_pool_path.exists():
             return self.DEFAULT_MESSAGE_POOL
-        return self.message_pool_path.read_text(encoding="utf-8", errors="replace")
+        return read_text(self.message_pool_path)
 
-    def save_message_pool_text_raw(self, text: str) -> dict[str, Any]:
-        payload = str(text or "").replace("\r\n", "\n")
+    def get_message_pool_snapshot(self) -> dict[str, Any]:
+        # Сохраняем в версии также комментарии, пустые строки и дубликаты.
+        text = self.get_message_pool_text()
+        return {'text': text, 'stats': self._message_pool_stats_from_text(text),
+                'revision': messages_revision('pool', [text])}
+
+    def save_message_pool_text_raw(self, text: str, *, expected_revision: str | None = None,
+                                   backup: bool = False) -> dict[str, Any]:
+        payload = str(text or "").removeprefix('\ufeff').replace("\r\n", "\n")
         if payload and not payload.endswith("\n"):
             payload += "\n"
-        with file_lock(self.message_pool_path):
+        with file_lock(self.control_dir / 'worker_launch'), file_lock(self.message_pool_path):
+            if self.get_worker_status().running:
+                raise RuntimeError('Дождитесь окончания отправки, затем сохраните общий текст.')
+            if expected_revision is not None or backup:
+                previous = self.get_message_pool_text()
+                if expected_revision is not None and expected_revision != messages_revision('pool', [previous]):
+                    raise ValueError('Общий текст уже изменён. Сохраните копию черновика и заново откройте общий набор.')
+                if backup:
+                    self.create_message_pool_backup(previous)
             atomic_write_text(self.message_pool_path, payload)
-        return self.get_message_pool_stats()
+        return {**self._message_pool_stats_from_text(payload), 'revision': messages_revision('pool', [payload])}
 
     def create_message_pool_backup(self, text: str | None = None) -> Path:
         backup_dir = self.base_dir / "backups" / "message_pool"
@@ -1981,23 +2003,22 @@ class ProjectAdapter:
         return self.backups.create_auth_backup(profile_key)
     def save_message_pool_text(self, text: str) -> dict[str, Any]:
         normalized = self.normalize_message_pool_text(text)
-        self.message_pool_path.write_text(normalized, encoding="utf-8")
-        return self.get_message_pool_stats()
+        return self.save_message_pool_text_raw(normalized)
 
     def _active_profile_artifacts_dir(self) -> Path:
         return self._bot_profile_root() / 'artifacts'
 
     def get_profile_messages(self, profile_key: str) -> dict[str, Any]:
         record = profile_record(self._read_json(self.profiles_path, {}), profile_key)
-        shared = [line.strip() for line in self.get_message_pool_text().splitlines()
-                  if line.strip() and not line.lstrip().startswith('#')]
-        source, values = effective_messages(record, list(dict.fromkeys(shared)))
+        source, values = effective_messages(record, shared_message_lines(self.get_message_pool_text()))
         return {'profile_key': profile_key, 'source': source, 'text': '\n'.join(values),
                 'count': len(values), 'revision': messages_revision(source, values)}
 
     def save_profile_messages(self, profile_key: str, text: str = '', *, use_shared: bool = False,
                               expected_revision: str | None = None) -> dict[str, Any]:
         values = None if use_shared else message_lines(text)
+        # Блокируем запуск до сохранения и отмены старой заявки. revision защищает
+        # от перезаписи правок, внесённых через другое окно или Telegram.
         with file_lock(self.control_dir / 'worker_launch'), _PROFILE_EDIT_LOCK, file_lock(self.profiles_path):
             if self.get_profile_worker_status(profile_key).running:
                 raise RuntimeError('Дождитесь окончания отправки этого профиля, затем сохраните текст.')
@@ -2036,6 +2057,39 @@ class ProjectAdapter:
             removed = self.worker_queue().cancel(profile_key)
         return {'removed': True, 'cancelled_jobs': removed}
 
+    def _desktop_launch_revision(self, profile, state):
+        from yara_app.worker_queue import launch_revision
+        source = profile.raw.get('source')
+        settings = source.get('message_settings') if isinstance(source, dict) else None
+        # На главной не читаем весь общий список при каждом обновлении.
+        if isinstance(settings, dict) and settings.get('source') == 'personal':
+            version = settings
+        else:
+            try:
+                info = self.message_pool_path.stat()
+                version = [info.st_ino, info.st_size, info.st_mtime_ns]
+            except FileNotFoundError:
+                version = None
+        return launch_revision(profile, {'revision': version}, state.get('dry_run'))
+
+    def _profile_list_revision(self, profiles, state) -> str:
+        # Быстрая сводка сообщает окну, когда изменились список или кнопки запуска.
+        rows = [(p.key, p.label, p.enabled, p.active, p.raw.get('supports_enabled'),
+                 self._desktop_launch_revision(p, state)) for p in profiles]
+        return hashlib.sha256(json.dumps(rows, ensure_ascii=False).encode()).hexdigest()[:24]
+
+    def start_displayed_profile(self, profile_key, revision):
+        with file_lock(self.control_dir / 'worker_launch'):
+            profile = next((p for p in self.get_profiles() if p.key == profile_key), None)
+            state = self.get_control_state()
+            if state.get('stop_requested'):
+                raise ValueError('Остановка ещё не завершена. Обновите состояние перед запуском.')
+            if not profile or self._desktop_launch_revision(profile, state) != revision:
+                raise ValueError('Настройки изменились. Обновите страницу и проверьте профиль перед запуском.')
+            if not profile.raw.get('targets') or not self.get_profile_messages(profile_key)['count']:
+                raise ValueError('Добавьте адресата и текст сообщения перед запуском.')
+            return self.start_profile_worker(profile_key)
+
     def get_profile_overview(self, profile_key: str, *, compact: bool = False) -> dict[str, Any]:
         profile = next((p for p in self.get_profiles() if p.key == profile_key), None)
         if profile is None:
@@ -2045,6 +2099,8 @@ class ProjectAdapter:
         history = {} if compact else self.get_run_history_snapshot(profile_key)
         if not profile.enabled:
             readiness = {'label': 'Профиль выключен', 'kind': 'warn', 'action': 'profiles'}
+        elif profile.raw.get('duplicate_targets'):
+            readiness = {'label': 'Адресаты повторяются', 'kind': 'warn', 'action': 'profiles'}
         elif not profile.raw.get('targets'):
             readiness = {'label': 'Добавьте адресата', 'kind': 'warn', 'action': 'profiles'}
         elif browser.get('session_import_required') or not self.profile_login_confirmed(profile_key):
@@ -2053,7 +2109,9 @@ class ProjectAdapter:
             readiness = {'label': 'Проверьте предыдущую отправку', 'kind': 'warn', 'action': 'profiles'}
         else:
             readiness = {'label': 'Можно запустить', 'kind': 'ok', 'action': None}
+        state = self.get_control_state()
         return {'profile_key': profile.key, 'label': profile.label, 'enabled': profile.enabled,
+                'launch_revision': self._desktop_launch_revision(profile, state), 'dry_run': bool(state.get('dry_run')),
                 'worker_running': self.get_profile_worker_status(profile_key).running,
                 'targets': profile.raw.get('targets') or [], 'readiness': readiness,
                 'queue': queue, 'browser': browser, 'run': self.get_current_run_snapshot(profile_key),
@@ -2061,47 +2119,70 @@ class ProjectAdapter:
                 'messages': {} if compact else self.get_profile_messages(profile_key)}
 
     def get_current_run_snapshot(self, profile_key: str | None = None) -> dict[str, Any]:
-        artifacts_dir = self._bot_profile_root(profile_key) / 'artifacts'
+        profile = str(profile_key or self._active_profile_name() or 'default')
+        artifacts_dir = self._bot_profile_root(profile) / 'artifacts'
         run_state_path = artifacts_dir / "run_state.json"
         run_summary_path = artifacts_dir / "run_summary.json"
 
-        run_state = self._read_json(run_state_path, {})
-        run_summary = self._read_json(run_summary_path, {})
-        if not isinstance(run_state, dict):
-            run_state = {}
-        if not isinstance(run_summary, dict):
-            run_summary = {}
+        def record(value):
+            if not isinstance(value, dict) or value.get('profile_name', profile) != profile:
+                return {}
+            identity = value.get('run_id')
+            if identity is not None and not (isinstance(identity, str) and re.fullmatch(r'[a-f0-9]{32}', identity)):
+                return {}
+            return value
 
-        run_id = run_state.get('run_id')
-        if run_id and run_summary.get('run_id') != run_id:
-            run_summary = {}
+        def number(value, convert=float):
+            try:
+                parsed = convert(value)
+                return parsed if math.isfinite(parsed) and parsed >= 0 else 0
+            except (TypeError, ValueError, OverflowError):
+                return 0
 
-        inline_summary = run_state.get("summary") if isinstance(run_state.get("summary"), dict) else {}
-        summary = dict(inline_summary)
-        summary.update(run_summary)
-        results = list(summary.get("results") or [])
-        success_count = int(summary.get("success_count") or 0)
-        skipped_count = int(summary.get("skipped_count") or 0)
-        failed_count = int(summary.get("failed_count") or 0)
-        status = str(run_state.get("status") or ("idle" if summary else "unknown"))
+        run_state = record(self._read_json(run_state_path, {}))
+        run_summary = record(self._read_json(run_summary_path, {}))
+        # Старые файлы без номера запуска совместимы между собой. С данными
+        # другой попытки их нельзя объединять, даже если профиль тот же.
+        run_id = (run_state or run_summary).get('run_id')
+        summary = {}
+        for source in (record(run_state.get('summary')), run_summary):
+            if source.get('run_id') == run_id:
+                summary.update(source)
+        results = summary.get('results')
+        results = [item for item in results if isinstance(item, dict)] if isinstance(results, list) else []
+        if 'results' in summary:
+            summary['results'] = results
+        for key in ('success_count', 'skipped_count', 'failed_count', 'total_targets'):
+            if key in summary:
+                summary[key] = number(summary[key], int)
+        if 'duration_seconds' in summary:
+            summary['duration_seconds'] = number(summary['duration_seconds'])
+        success_count = summary.get("success_count", 0)
+        skipped_count = summary.get("skipped_count", 0)
+        failed_count = summary.get("failed_count", 0)
+        status = str(run_state.get("status") or summary.get("status") or ("idle" if summary else "unknown"))
         if status == "idle" and summary:
-            if failed_count:
+            if any(item.get('reason') in ('stop_requested', 'paused') for item in results):
+                status = 'stopped'
+            elif failed_count or (success_count and skipped_count):
                 status = "partial" if success_count else "failed"
             elif success_count:
                 status = "success"
             elif skipped_count:
                 status = "skipped"
-        updated_at = float(run_state.get("completed_at") or run_state.get("timestamp") or 0)
+        completed_at = number(run_state.get('completed_at')) or number(summary.get('completed_at'))
+        updated_at = completed_at or number(run_state.get("timestamp")) or number(summary.get('timestamp'))
+        reason = str(run_state.get('reason') or summary.get('reason') or '')
         notification = run_state.get('notification') or summary.get('notification')
-        if isinstance(run_id, str) and re.fullmatch(r'[a-f0-9]{32}', run_id):
-            report = self._read_json(artifacts_dir / f'notification_{run_id}.json', {})
-            if isinstance(report, dict) and report.get('run_id') == run_id:
-                notification = report.get('notification')
+        if run_id:
+            report = record(self._read_json(artifacts_dir / f'notification_{run_id}.json', {}))
+            if report.get('run_id') == run_id and isinstance(report.get('notification'), dict):
+                notification = report['notification']
 
         return {
-            "profile_name": profile_key or self._active_profile_name(),
-            "run_id": run_id or summary.get('run_id'),
-            "outcome": outcome({**summary, 'status': status, 'reason': run_state.get('reason')}),
+            "profile_name": profile,
+            "run_id": run_id,
+            "outcome": outcome({**summary, 'status': status, 'reason': reason}),
             "notification": notification,
             "artifacts_dir": str(artifacts_dir),
             "run_state_path": str(run_state_path),
@@ -2109,20 +2190,20 @@ class ProjectAdapter:
             "state_exists": run_state_path.exists(),
             "summary_exists": run_summary_path.exists(),
             "status": status,
-            "reason": str(run_state.get("reason") or ""),
+            "reason": reason,
             "updated_at": updated_at or None,
-            "completed_at": float(run_state.get("completed_at") or 0) or None,
+            "completed_at": completed_at or None,
             "is_active": status in {"starting", "running"},
             "current_target": run_state.get("current_target"),
-            "total_targets": int(run_state.get("total_targets") or summary.get("total_targets") or 0),
+            "total_targets": number(run_state.get("total_targets"), int) or summary.get("total_targets", 0),
             "success_count": success_count,
             "delivery_verified": (bool(run_id) or status not in {'starting', 'running'}) and success_count > 0 and sum(
-                1 for result in results if isinstance(result, dict) and result.get('success')
+                1 for result in results if result.get('success') is True
                 and result.get('confirmation') == 'server_ack'
             ) == success_count,
             "skipped_count": skipped_count,
             "failed_count": failed_count,
-            "duration_seconds": float(summary.get("duration_seconds") or 0),
+            "duration_seconds": summary.get("duration_seconds", 0),
             "results_count": len(results),
             "summary": summary,
         }
@@ -2149,18 +2230,21 @@ class ProjectAdapter:
             separator = raw.find(b"\n")
             raw = raw[separator + 1:] if separator >= 0 else b""
         damaged = 0
-        for line in raw.decode("utf-8", errors="replace").splitlines()[-limit:]:
+        for line in reversed(raw.decode("utf-8-sig", errors="replace").splitlines()):
             try:
                 payload = json.loads(line)
             except Exception:
                 damaged += 1
                 continue
-            if isinstance(payload, dict):
+            if isinstance(payload, dict) and payload.get('profile_name', profile) == profile:
                 payload.setdefault("profile_name", profile)
                 payload['outcome'] = outcome(payload)
                 items.append(payload)
+                if len(items) == limit:
+                    break
             else:
                 damaged += 1
+        items.reverse()
         return {'items': items, 'status': 'partial' if damaged else 'ok' if items else 'empty',
                 'message': 'Часть истории не удалось прочитать.' if damaged else '',
                 'damaged_records': damaged, 'older_records_omitted': bool(start)}
@@ -2187,13 +2271,18 @@ class ProjectAdapter:
         }
 
     def set_paused(self, value: bool) -> dict[str, Any]:
-        result = self.update_control_state({"paused": bool(value)})
-        if not value:
-            self.resume_worker_queue()
-        return result
+        # Диспетчер, который уже увидел паузу, должен успеть освободить очередь.
+        with file_lock(self.control_dir / 'worker_launch'):
+            result = self.update_control_state({"paused": bool(value)})
+            if not value:
+                self.resume_worker_queue()
+            return result
 
     def set_dry_run(self, value: bool) -> dict[str, Any]:
-        return self.update_control_state({"dry_run": bool(value)})
+        with file_lock(self.control_dir / 'worker_launch'):
+            if self.get_worker_status().running:
+                raise ValueError('Дождитесь окончания отправки или проверки перед сменой режима.')
+            return self.update_control_state({"dry_run": bool(value)})
 
     def _decode_process_output(self, data: bytes) -> str:
         for enc in ("utf-8", "cp866", "cp1251", sys.getdefaultencoding()):
@@ -2265,6 +2354,11 @@ class ProjectAdapter:
             raise RuntimeError(output or f"PowerShell exited with code {result.returncode}")
         return result
 
+    def _cancel_schedule_wait(self) -> None:
+        # Отмена нужна до вызова PowerShell. Уже запущенный таймер живёт отдельно от задачи Windows.
+        with file_lock(self.control_dir / 'worker_launch'):
+            self.update_control_state({'schedule_cancelled_at': time.time_ns()})
+
     def register_worker_schedule(
         self,
         *,
@@ -2274,6 +2368,8 @@ class ProjectAdapter:
         interval_hours: int = 12,
         first_run_at: str | None = None,
     ) -> dict[str, Any]:
+        if not every_12_hours and (at_startup or at_logon):
+            self._cancel_schedule_wait()
         return self.scheduler.register(
             at_startup=at_startup,
             at_logon=at_logon,
@@ -2283,6 +2379,7 @@ class ProjectAdapter:
         )
 
     def unregister_worker_schedule(self) -> dict[str, Any]:
+        self._cancel_schedule_wait()
         return self.scheduler.unregister()
 
     def get_worker_schedule_status_cached(self, *, max_age_seconds: float = 60.0) -> dict[str, Any]:
@@ -2401,55 +2498,35 @@ class ProjectAdapter:
                     matches.append(pid)
         return sorted(set(matches))
 
-    def _first_live_pid(self, *candidates: int | None) -> int | None:
-        for pid in candidates:
-            if isinstance(pid, int) and self._pid_exists(pid):
-                return pid
-        return None
-
     def _discover_running_script_pid(self, script_path: Path, fallback_path: Path | None = None) -> int | None:
         fallback_path = fallback_path or script_path
         lock_pid = self._read_pid_file(fallback_path)
-        if isinstance(lock_pid, int) and self._pid_exists(lock_pid):
+        if isinstance(lock_pid, int) and self._pid_matches_script(lock_pid, script_path):
             return lock_pid
-        process_pids = self._iter_python_script_pids(script_path)
-        if process_pids:
-            return process_pids[0]
-        if lock_pid is not None:
-            self._clear_pid_file(fallback_path)
-        return None
+        return next((pid for pid in self._iter_python_script_pids(script_path)
+                     if self._pid_matches_script(pid, script_path)), None)
 
     def _discover_running_script_pids(self, script_path: Path, fallback_path: Path | None = None) -> list[int]:
         fallback_path = fallback_path or script_path
         pids: list[int] = []
         lock_pid = self._read_pid_file(fallback_path)
-        if isinstance(lock_pid, int) and self._pid_exists(lock_pid):
+        if isinstance(lock_pid, int):
             pids.append(lock_pid)
         pids.extend(self._iter_python_script_pids(script_path))
-        live = sorted({pid for pid in pids if self._pid_exists(pid)})
-        if not live and lock_pid is not None:
-            self._clear_pid_file(fallback_path)
-        return live
+        return sorted(pid for pid in set(pids) if self._pid_matches_script(pid, script_path))
 
     def _terminate_pid(self, pid: int, *, label: str, timeout: float = 8.0) -> None:
-        if not self._pid_exists(pid):
+        # A worker or dispatcher launched from Telegram must survive stopping the bot.
+        try:
+            process = psutil.Process(pid)
+            if not self._pid_matches_script(pid, self.telegram_script_path):
+                return
+            process.terminate()
+            process.wait(timeout=timeout)
+        except psutil.NoSuchProcess:
             return
-        if os.name == "nt":
-            result = run_bounded(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, check=False, **self._windows_subprocess_kwargs())
-            output = (self._decode_process_output(result.stdout or b"") + "\n" + self._decode_process_output(result.stderr or b"")).strip()
-            time.sleep(0.6)
-            low = output.lower()
-            if (not self._pid_exists(pid)) or ("не удается найти процесс" in low) or ("не найден" in low) or ("not found" in low):
-                return
-            raise RuntimeError(f"Не удалось остановить {label} PID {pid}. Детали: {output or 'taskkill failed'}")
-
-        os.kill(pid, signal.SIGTERM)
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if not self._pid_exists(pid):
-                return
-            time.sleep(0.2)
-        raise RuntimeError(f"Не удалось остановить {label} PID {pid} за {timeout:.1f} сек.")
+        except psutil.Error as exc:
+            raise RuntimeError(f"Не удалось остановить {label}.") from exc
 
     def _pid_exists(self, pid: int) -> bool:
         if not isinstance(pid, int) or pid <= 0:
@@ -2501,18 +2578,23 @@ class ProjectAdapter:
             if started_at is not None and proc.create_time() > float(started_at) + 1:
                 return False
             cmdline = proc.cmdline()
+            if not cmdline or not re.fullmatch(r"pythonw?(?:\d+(?:\.\d+)*)?(?:\.exe)?", Path(cmdline[0]).name, re.I):
+                return False
             script_resolved = script_path.resolve()
             proc_cwd = Path(proc.cwd()).resolve()
             for index, argument in enumerate(cmdline[1:], start=1):
+                if argument == "-c":
+                    return False
                 if argument == "-m" and index + 1 < len(cmdline):
                     relative = script_resolved.relative_to(self.base_dir.resolve())
                     module_name = ".".join(relative.with_suffix("").parts)
                     return proc_cwd == self.base_dir.resolve() and cmdline[index + 1] == module_name
+                if argument.startswith("-"):
+                    continue
                 candidate = Path(argument)
                 if not candidate.is_absolute():
                     candidate = proc_cwd / candidate
-                if candidate.resolve() == script_resolved:
-                    return True
+                return candidate.resolve() == script_resolved
         except (OSError, ValueError, psutil.Error):
             return False
         return False
@@ -2549,6 +2631,7 @@ class ProjectAdapter:
         with stdout_path.open("a", encoding="utf-8") as stdout_handle:
             kwargs: dict[str, Any] = {
                 "cwd": str(self.base_dir),
+                "stdin": subprocess.DEVNULL,
                 "stdout": stdout_handle,
                 "stderr": subprocess.STDOUT,
                 "env": env,
@@ -2612,6 +2695,19 @@ class ProjectAdapter:
     def get_worker_status(self) -> WorkerStatus:
         return self._get_process_status(pid_key="last_run_pid", started_key="last_run_started_at", script_path=self.main_script_path)
 
+    def wait_for_worker_exit(self, pid: int, started_at: float | None) -> bool:
+        """Wait for the displayed worker only. Never hold a launch lock while waiting."""
+        from yara_app.worker_queue import WorkerQueue
+
+        status = self.get_worker_status()
+        if not status.running or (status.pid, status.started_at) != (pid, started_at):
+            return True
+        try:
+            WorkerQueue.wait_for_process(pid)
+        except (psutil.Error, OSError):
+            return False
+        return True
+
     def get_telegram_bot_status(self) -> WorkerStatus:
         state = self.get_control_state()
         tracked_pid = state.get("telegram_bot_pid")
@@ -2619,16 +2715,17 @@ class ProjectAdapter:
         lock_exists = self.telegram_lock_path.exists()
         if not isinstance(tracked_pid, int) and not lock_exists:
             return WorkerStatus(running=False, pid=None, started_at=started_at)
-        live_pid = self._first_live_pid(
-            tracked_pid if isinstance(tracked_pid, int) else None,
-            self._discover_running_script_pid(self.telegram_script_path, self.telegram_lock_path),
-        )
+        if isinstance(tracked_pid, int) and self._pid_matches_script(
+                tracked_pid, self.telegram_script_path, started_at=started_at):
+            return WorkerStatus(running=True, pid=tracked_pid, started_at=started_at,
+                                command=[sys.executable, str(self.telegram_script_path)])
+        live_pid = self._discover_running_script_pid(self.telegram_script_path, self.telegram_lock_path)
         if live_pid is None:
             if tracked_pid is not None:
                 self._clear_process_state(pid_key="telegram_bot_pid", started_key="telegram_bot_started_at")
             return WorkerStatus(running=False, pid=None, started_at=started_at)
-        if live_pid != tracked_pid:
-            self.update_control_state({"telegram_bot_pid": live_pid, "telegram_bot_started_at": started_at or time.time()})
+        started_at = time.time()
+        self.update_control_state({"telegram_bot_pid": live_pid, "telegram_bot_started_at": started_at})
         return WorkerStatus(running=True, pid=live_pid, started_at=started_at, command=[sys.executable, str(self.telegram_script_path)])
 
     def _active_profile_name(self) -> str:
@@ -2639,6 +2736,8 @@ class ProjectAdapter:
             active_name = next(iter(profiles.keys()))
         return active_name
 
+    # start_worker() берёт профиль расписания. Для разовой отправки из окна или Telegram
+    # вызывается start_profile_worker(profile_key), без переключения расписания.
     def start_worker(self) -> WorkerStatus:
         with file_lock(self.control_dir / 'worker_launch'):
             return self._start_worker_locked()
@@ -2652,6 +2751,23 @@ class ProjectAdapter:
 
     def resume_worker_queue(self):
         return self.worker_queue().kick()
+
+    def resume_displayed_queue(self, expected_token: str) -> bool:
+        """Продолжить только те ожидающие заявки, которые были показаны пользователю."""
+        from yara_app.worker_queue import cancellation_token
+
+        with file_lock(self.control_dir / 'worker_launch'):
+            state = self.get_control_state()
+            if state.get('stop_requested'):
+                raise ValueError('Остановка ещё не завершена. Обновите состояние очереди.')
+            if state.get('paused'):
+                raise ValueError('Сначала снимите общую паузу.')
+            waiting = self.worker_queue().read()['waiting']
+            if not waiting or cancellation_token(waiting) != expected_token or self.get_worker_status().running:
+                raise ValueError('Очередь уже изменилась. Откройте её заново.')
+            if not self.resume_worker_queue():
+                raise ValueError('Не удалось запустить очередь. Обновите приложение.')
+            return True
 
     def _running_worker_profile(self, status: WorkerStatus) -> str | None:
         if not status.running or not status.pid or psutil is None:
@@ -2680,6 +2796,8 @@ class ProjectAdapter:
             raise ValueError('Профиль не найден.')
         if not profile.enabled:
             raise ValueError('Администратор отключил этот профиль.')
+        if profile.raw.get('duplicate_targets'):
+            raise ValueError(DUPLICATE_RECIPIENTS)
         if self.get_control_state().get('paused'):
             raise ValueError('Администратор включил общую паузу. Запуск сейчас недоступен.')
         queue = self.worker_queue()
@@ -2702,6 +2820,13 @@ class ProjectAdapter:
         with file_lock(self.control_dir / 'worker_launch'):
             return self._stop_profile_worker_locked(profile_key)
 
+    def stop_displayed_worker(self, profile_key: str, pid: int, started_at: float | None) -> WorkerStatus:
+        with file_lock(self.control_dir / 'worker_launch'):
+            status = self.get_profile_worker_status(profile_key)
+            if not status.running or (status.pid, status.started_at) != (pid, started_at):
+                raise ValueError('Этот запуск уже завершился. Обновите список профилей.')
+            return self.stop_worker()
+
     def _stop_profile_worker_locked(self, profile_key: str) -> WorkerStatus:
         removed = self.worker_queue().cancel(profile_key)
         status = self.get_worker_status()
@@ -2722,7 +2847,10 @@ class ProjectAdapter:
         profile = next((item for item in self.get_profiles() if item.key == active_profile), None)
         if profile is None or not profile.enabled:
             raise ValueError('Профиль не найден или отключён администратором.')
-        self._refresh_runtime_paths(active_profile)
+        if profile.raw.get('duplicate_targets'):
+            raise ValueError(DUPLICATE_RECIPIENTS)
+        # Разовый запуск должен писать в свой журнал независимо от профиля расписания.
+        worker_stdout = self._profile_logs_dir(active_profile) / WORKER_STDOUT_NAME
         self.update_control_state({"stop_requested": False, 'last_run_profile': active_profile})
         extra_args = [active_profile] if active_profile else []
         if ignore_cooldown:
@@ -2731,7 +2859,7 @@ class ProjectAdapter:
             extra_args.append('--startup-cooldown')
         started = self._launch_python_process(
             script_path=self.main_script_path,
-            stdout_path=self.worker_stdout_path,
+            stdout_path=worker_stdout,
             state_pid_key="last_run_pid",
             state_started_key="last_run_started_at",
             extra_args=extra_args or None,
@@ -2740,6 +2868,10 @@ class ProjectAdapter:
         return started
 
     def start_telegram_bot(self) -> WorkerStatus:
+        with file_lock(self.control_dir / 'telegram_launch'):
+            return self._start_telegram_bot_locked()
+
+    def _start_telegram_bot_locked(self) -> WorkerStatus:
         status = self.get_telegram_bot_status()
         if status.running:
             return status
@@ -2777,10 +2909,17 @@ class ProjectAdapter:
         )
 
     def stop_telegram_bot(self, timeout: float = 8.0) -> WorkerStatus:
+        with file_lock(self.control_dir / 'telegram_launch'):
+            return self._stop_telegram_bot_locked(timeout)
+
+    def _stop_telegram_bot_locked(self, timeout: float) -> WorkerStatus:
+        if psutil is None:
+            raise RuntimeError("Не удалось проверить процесс Telegram. Проверьте компоненты в диагностике.")
         state = self.get_control_state()
         tracked_pid = state.get("telegram_bot_pid") if isinstance(state.get("telegram_bot_pid"), int) else None
         pids = self._discover_running_script_pids(self.telegram_script_path, self.telegram_lock_path)
-        if tracked_pid and tracked_pid not in pids and self._pid_exists(tracked_pid):
+        if tracked_pid and tracked_pid not in pids and self._pid_matches_script(
+                tracked_pid, self.telegram_script_path, started_at=state.get("telegram_bot_started_at")):
             pids.insert(0, tracked_pid)
         errors: list[str] = []
         for pid in sorted(set(pid for pid in pids if isinstance(pid, int) and pid > 0)):
@@ -2788,10 +2927,10 @@ class ProjectAdapter:
                 self._terminate_pid(pid, label="Telegram bot", timeout=timeout)
             except Exception as exc:  # noqa: BLE001
                 errors.append(str(exc))
-        self._clear_pid_file(self.telegram_lock_path)
-        self._clear_process_state(pid_key="telegram_bot_pid", started_key="telegram_bot_started_at")
         if errors:
             raise RuntimeError("; ".join(errors))
+        self._clear_pid_file(self.telegram_lock_path)
+        self._clear_process_state(pid_key="telegram_bot_pid", started_key="telegram_bot_started_at")
         return WorkerStatus(running=False, pid=None)
 
     def restart_worker(self) -> WorkerStatus:
@@ -2808,11 +2947,35 @@ class ProjectAdapter:
         return {"worker": worker, "telegram": telegram}
 
     def stop_all(self) -> dict[str, WorkerStatus]:
+        stopped = {}
+        failures = []
+
+        def attempt(key, label, action):
+            try:
+                status = action()
+                if key != 'queue':
+                    if status.running:
+                        raise RuntimeError('Процесс ещё работает.')
+                    stopped[key] = status
+            except Exception as exc:
+                failures.append(label)
+                with suppress(OSError), self.launcher_log_path.open('a', encoding='utf-8') as log:
+                    log.write(f"{time.strftime('%d.%m.%Y %H:%M:%S')} [ERROR] stop_all {key} {type(exc).__name__}\n")
+
+        # «Остановить всё» завершает текущую работу. Задачи Windows остаются включёнными,
+        # если пользователь отдельно не изменил расписание.
         with file_lock(self.control_dir / 'worker_launch'):
-            self.worker_queue().cancel()
-            telegram = self.stop_telegram_bot()
-            worker = self.stop_worker()
-        return {"worker": worker, "telegram": telegram}
+            # Отменяет также уже запущенное ожидание планировщика до окончания паузы.
+            try:
+                self._cancel_schedule_wait()
+            except (OSError, ValueError, TimeoutError):
+                failures.append('ожидание расписания')
+            attempt('queue', 'очередь', lambda: self.worker_queue().cancel())
+            attempt('worker', 'отправку', self.stop_worker)
+            attempt('telegram', 'управление Telegram', self.stop_telegram_bot)
+        if failures:
+            raise RuntimeError(f"Не удалось остановить {', '.join(failures)}. Проверьте состояние и повторите остановку.")
+        return stopped
 
     def restart_all(self) -> dict[str, WorkerStatus | None]:
         self.stop_all()
@@ -2958,9 +3121,10 @@ class ProjectAdapter:
         self._clear_pid_file(self.telegram_lock_path)
 
     def reset_runtime_flags(self) -> dict[str, Any]:
-        result = self.update_control_state({"stop_requested": False, "paused": False})
-        self.resume_worker_queue()
-        return result
+        with file_lock(self.control_dir / 'worker_launch'):
+            result = self.update_control_state({"stop_requested": False, "paused": False})
+            self.resume_worker_queue()
+            return result
 
     def app_metadata(self) -> dict[str, Any]:
         build_info = self._read_json(self.base_dir / "BUILD_INFO.json", {})
@@ -3007,6 +3171,7 @@ class ProjectAdapter:
             },
             "state": state,
             "profiles": {
+                "revision": self._profile_list_revision(profiles, state),
                 "total": len(profiles),
                 "enabled": sum(1 for profile in profiles if profile.enabled),
                 "active": sum(1 for profile in profiles if profile.active),
@@ -3239,6 +3404,7 @@ class ProjectAdapter:
             })
 
         worker_schedule = worker_schedule or {}
+        automatic = schedule_enabled(worker_schedule)
         browser_profile = browser_profile or {}
 
         # Scores are normalized per category. Optional services should not make
@@ -3253,7 +3419,9 @@ class ProjectAdapter:
             add_signal("worker", "Worker", "Нужен вход", "warning", "Запуски остановлены до подтверждения новой сессии.")
         elif worker_running:
             add_signal("worker", "Worker", "Запущен", "ok", "Worker сейчас выполняется.")
-        elif worker_schedule.get("installed"):
+        elif automatic is None or (automatic and worker_schedule.get("next_run_stale")):
+            add_signal("worker", "Отправка", "Не запущена", "info", "Проверьте состояние расписания.")
+        elif automatic:
             add_signal("worker", "Worker", "Ожидает", "ok", "Worker остановлен сейчас, но запустится по расписанию.")
         else:
             runtime_score -= 10
@@ -3401,19 +3569,16 @@ class ProjectAdapter:
                       "Флаг остановки активен. Сбрось его кнопкой «Сброс флагов».",
                       "Сбрось runtime-флаги.")
 
-        if worker_schedule and worker_schedule.get("available", True) and not worker_schedule.get("installed"):
+        if worker_schedule and automatic is False:
             control_score -= 15
-            add_signal("schedule", "Автозапуск", "Выключен", "info",
-                       "Worker не стартует сам через Windows-автозапуск или по расписанию.")
-            add_issue("info", "Автозапуск worker выключен",
-                      "Worker не стартует сам через Windows-автозапуск или по расписанию.",
-                      "Включи автозапуск worker с нужными триггерами.")
-        elif worker_schedule and worker_schedule.get("error"):
+            details = "Задачи Windows отключены." if worker_schedule.get("installed") else "Расписание не установлено."
+            add_signal("schedule", "Автозапуск", "Выключен", "info", details)
+            add_issue("info", "Автозапуск выключен", details, "Настроить расписание можно в разделе «Управление».")
+        elif worker_schedule and automatic is None:
             control_score -= 15
-            add_signal("schedule", "Автозапуск", "Ошибка", "warning",
-                       str(worker_schedule.get("error")))
-            add_issue("warning", "Не удалось проверить автозапуск worker",
-                      str(worker_schedule.get("error")))
+            details = str(worker_schedule.get("error") or "Нет данных от планировщика Windows.")
+            add_signal("schedule", "Автозапуск", "Нет данных", "warning", details)
+            add_issue("warning", "Не удалось проверить автозапуск", details)
         elif worker_schedule and worker_schedule.get("installed") and worker_schedule.get("next_run_stale"):
             control_score -= 20
             next_run = worker_schedule.get("next_run_time") or "unknown"
@@ -3428,7 +3593,7 @@ class ProjectAdapter:
                 "warning",
                 "Расписание worker просрочено",
                 f"Windows Task Scheduler вернул NextRunTime в прошлом: {next_run}. Нужно пересохранить автозапуск.",
-                "Открой «Сервисы» и нажми «Сохранить» в блоке автозапуска.",
+                "Откройте «Управление» и нажмите «Сохранить расписание».",
             )
         elif worker_schedule and worker_schedule.get("installed"):
             next_run = worker_schedule.get("next_run_time") or "по расписанию"
@@ -3637,6 +3802,7 @@ class ProjectAdapter:
             "worker_schedule": worker_schedule,
             "worker_queue": self.worker_queue().snapshot(),
             "profiles": {
+                "revision": self._profile_list_revision(profiles, state),
                 "total": len(profiles),
                 "enabled": sum(1 for profile in profiles if profile.enabled),
                 "active": sum(1 for profile in profiles if profile.active),
@@ -3647,12 +3813,14 @@ class ProjectAdapter:
                         "label": profile.label,
                         "enabled": profile.enabled,
                         "active": profile.active,
+                        "launch_revision": self._desktop_launch_revision(profile, state),
+                        "duplicate_targets": profile.raw.get('duplicate_targets', False),
                         "supports_enabled": bool(profile.raw.get("supports_enabled")),
                         "target_count": profile.raw.get("target_count", 0),
                         "targets": [
                             {
                                 "name": str(target.get("name") or target.get("url") or ""),
-                                "url": str(target.get("url") or target.get("name") or ""),
+                                "url": target.get("url"),
                                 "state": self.get_target_state(
                                     str(target.get("name") or target.get("url") or ""),
                                     profile.key,

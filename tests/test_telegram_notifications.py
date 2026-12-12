@@ -61,6 +61,8 @@ def test_certificate_failure_is_reported_without_retrying_insecurely(tmp_path, m
 @pytest.mark.parametrize(('summary', 'status', 'reason', 'expected'), [
     ({'success_count': 1, 'results': [{'target': 'alice', 'success': True, 'confirmation': 'server_ack'}]},
      'success', '', '✅ TikTok подтвердил отправку'),
+    ({'success_count': 1, 'skipped_count': 1, 'results': [{'success': True, 'confirmation': 'server_ack'}]},
+     'partial', '', '⚠️ Отправлено не всё'),
     ({'success_count': 1, 'results': []}, 'success', '', '⚠️ Результат отправки требует проверки'),
     ({'results': []}, 'failed', 'session_import_required', 'Нужно снова войти'),
     ({'results': []}, 'failed', 'offline', 'Нет соединения'),
@@ -75,6 +77,34 @@ def test_certificate_failure_is_reported_without_retrying_insecurely(tmp_path, m
 ])
 def test_report_distinguishes_ack_failure_and_unknown(summary, status, reason, expected):
     assert expected in report_text(summary, status=status, reason=reason)
+
+
+@pytest.mark.parametrize(('summary', 'status', 'reason', 'title', 'confirmed'), [
+    ({'results': [{'success': True}]}, 'success', '', '⚠️ Результат отправки требует проверки', 0),
+    ({'results': []}, 'failed', 'send_failed', '⚠️ Результат отправки требует проверки', 0),
+    ({'success_count': 1, 'confirmed_count': 1}, 'success', '', '✅ TikTok подтвердил отправку', 1),
+    ({'results': []}, 'stopped', 'stop_requested', '⏹ Отправка остановлена', 0),
+])
+def test_report_uses_same_receipt_rules_as_run_history(summary, status, reason, title, confirmed):
+    text = report_text(summary, status=status, reason=reason)
+    assert text.splitlines()[0] == title
+    assert f'Подтверждено TikTok: {confirmed}' in text
+
+
+def test_run_level_error_does_not_inflate_failed_recipient_count():
+    summary = {'failed_count': 2, 'results': [
+        {'target': 'alice', 'success': False, 'reason': 'chat_not_ready'},
+        {'target': '__run__', 'success': False, 'reason': 'session_import_required'}]}
+    text = report_text(summary, status='failed', reason='session_import_required')
+    assert 'Ошибок адресатов: 1' in text
+    assert 'Нужно снова войти' in text
+
+
+def test_report_uses_saved_dry_run_without_requiring_separate_flag():
+    text = report_text({'dry_run': True, 'results': []}, status='skipped')
+    assert 'Проверочный запуск' in text and 'отправка отключена' in text
+    failed = report_text({'results': []}, status='failed', reason='offline', dry_run=True)
+    assert 'Проверка не выполнена' in failed and 'отправка отключена' in failed
 
 
 @pytest.mark.parametrize('manual_bot_running', [False, True])
@@ -162,12 +192,12 @@ def test_worker_report_follows_browser_close_and_lock_release(monkeypatch, tmp_p
     def report(adapter, summary, **kwargs):
         if fails:
             assert summary['results'][0]['error'] == 'Unexpected popup'
-            assert summary['results'][0]['screenshot_path']
+            assert summary['results'][0]['screenshot_path'] is None
         events.append('report')
     monkeypatch.setattr(checker, 'notify_worker_result', report)
     monkeypatch.setattr(checker, 'auth_coord_adapter', SimpleNamespace(scheduler=SimpleNamespace(reanchor_from_queue=lambda: {})))
     checker.check_tiktok_streak()
-    assert events == (['screenshot'] if fails else []) + ['browser_closed', 'release', 'report']
+    assert events == ['browser_closed', 'release', 'report']
 
 
 def test_report_contains_actual_error_for_target_and_run_and_redacts_secrets():
@@ -187,7 +217,7 @@ def test_error_report_delivers_text_first_then_photo_to_owner_and_admin(tmp_path
     adapter.ensure_runtime_files()
     adapter.telegram_config_path.write_text(json.dumps({'token': TOKEN, 'admin_chat_ids': [100],
         'allowed_chat_ids': [100, 200, 300], 'profile_owners': {'alpha': [200]}}))
-    photo = adapter._bot_profile_root('alpha') / 'artifacts' / 'error_test.png'
+    photo = adapter._bot_profile_root('alpha') / 'artifacts' / ('error_notice_' + 'a' * 32 + '.png')
     photo.parent.mkdir(parents=True, exist_ok=True)
     photo.write_bytes(b'\x89PNG\r\n\x1a\nimage')
     calls = []
@@ -230,9 +260,9 @@ def test_error_photos_are_deduplicated_and_limited(tmp_path):
     folder.mkdir(parents=True, exist_ok=True)
     entries = []
     for index in range(5):
-        path = folder / f'error_{index}.png'
+        path = folder / f'error_notice_{index:032x}.png'
         path.write_bytes(b'\x89PNG\r\n\x1a\nimage')
-        entries.extend([{'screenshot_path': str(path)}] * 2)
+        entries.extend([{'target': 'test', 'reason': 'chat_blocked', 'screenshot_path': str(path)}] * 2)
     assert len(error_photos(adapter, {'profile_name': 'alpha', 'results': entries})) == 3
 
 
@@ -258,3 +288,33 @@ def test_photo_upload_uses_verified_https_and_multipart_without_requests(tmp_pat
     monkeypatch.setattr('urllib.request.urlopen', request)
     setup = TelegramSetup(SimpleNamespace(telegram_config_path=tmp_path / 'config.json'))
     assert setup._call('sendPhoto', {'chat_id': 123, 'caption': 'Причина ошибки'}, TOKEN, photo_path=photo)['message_id'] == 42
+
+
+def test_revoked_owner_gets_no_reports_even_with_stale_string_mapping(tmp_path, monkeypatch):
+    monkeypatch.delenv('TG_DISABLE_NOTIFICATIONS', raising=False)
+    adapter = SimpleNamespace(telegram_config_path=tmp_path / 'bot.json')
+    config = {'token': TOKEN, 'admin_chat_ids': [100], 'allowed_chat_ids': [100, 200],
+              'profile_owners': {'alpha': ['200']}}
+    adapter.telegram_config_path.write_text(json.dumps(config))
+    TelegramSetup(adapter).change_access(100, 200, 'revoke')
+    saved = TelegramSetup(adapter)._read()
+    assert not saved['profile_owners']['alpha']
+    saved['profile_owners'] = config['profile_owners']
+    adapter.telegram_config_path.write_text(json.dumps(saved))
+    sent = []
+    monkeypatch.setattr(TelegramSetup, '_call', lambda self, method, data: sent.append(data['chat_id']) or {'message_id': 1})
+    notify_worker_result(adapter, {'profile_name': 'alpha'}, status='failed')
+    assert sent == [100]
+
+
+def test_unknown_and_login_images_are_never_uploaded(tmp_path):
+    from yara_app.notifications import error_photos
+    adapter = SimpleNamespace(_bot_profile_root=lambda _key: tmp_path)
+    folder = tmp_path / 'artifacts'
+    folder.mkdir()
+    entries = []
+    for name, reason in [('error_1.png', 'chat_blocked'), ('error_notice_' + 'a' * 32 + '.png', 'auth_failed')]:
+        path = folder / name
+        path.write_bytes(b'private')
+        entries.append({'target': 'alice', 'reason': reason, 'screenshot_path': str(path)})
+    assert not error_photos(adapter, {'profile_name': 'test', 'results': entries})

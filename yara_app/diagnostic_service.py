@@ -7,8 +7,11 @@ import sys
 import time
 
 from yara_app.fileio import atomic_write_text, file_lock, read_json, read_text
-from yara_app.profile_settings import effective_messages, profile_record
+from yara_app.log_events import classify_log_line
+from yara_app.profile_settings import effective_messages, profile_record, shared_message_lines
 from yara_app.redaction import redact_value
+from yara_app.scheduler import schedule_enabled
+from yara_app.worker_queue import LONG_RUN_SECONDS
 
 
 class DiagnosticService:
@@ -20,6 +23,8 @@ class DiagnosticService:
         adapter = self.adapter
         checks = []
 
+        # blocking показывает препятствие для выбранного профиля. essential определяет,
+        # какие проверки влияют на код завершения отдельного самотеста запуска.
         def check(key, title, action, function, *, essential=False):
             tick = time.perf_counter()
             try:
@@ -51,6 +56,7 @@ class DiagnosticService:
             else:
                 return result('error', 'Не читается список профилей', 'Восстановите настройки из своей резервной копии.', True)
             context['profiles'] = profiles
+            context['raw_profiles'] = raw
             selected = str(profile_key or active)
             context['profile'] = next((p for p in profiles if p.key == selected), None)
             if context['profile'] is None:
@@ -80,6 +86,10 @@ class DiagnosticService:
             if running:
                 key = str(state.get('last_run_profile') or state.get('active_profile') or '')
                 label = next((p.label for p in context['profiles'] if p.key == key), key)
+                since = state.get('last_run_started_at')
+                if isinstance(since, (float, int)) and since > 0 and time.time() - since >= LONG_RUN_SECONDS:
+                    return result('warning', 'Отправка длится больше двух часов',
+                                  f'Профиль {label} задерживает очередь. Проверьте чат и журнал перед остановкой.')
                 return result('ok', 'Отправка выполняется', f'Сейчас работает профиль: {label}. Проверка не останавливает его.')
             return result('info', 'Отправка сейчас не выполняется', 'Ожидание расписания или ручного запуска — обычное состояние.')
 
@@ -103,6 +113,9 @@ class DiagnosticService:
             def recipients():
                 if not profile.enabled:
                     return result('warning', 'Профиль выключен', 'Включите профиль, если хотите отправлять с него.', True)
+                if profile.raw.get('duplicate_targets'):
+                    return result('error', 'Адресаты повторяются',
+                                  'Проверьте имена и ссылки. Уберите повтор перед запуском.', True)
                 count = len(profile.raw.get('targets') or [])
                 return result('ok', f'Адресатов: {count}', 'Будут использованы адресаты этого профиля.') if count else result(
                     'error', 'Нет адресата', 'Добавьте адресата в разделе «Профили и очередь».', True)
@@ -111,9 +124,8 @@ class DiagnosticService:
 
             def messages():
                 shared = read_text(adapter.message_pool_path) if adapter.message_pool_path.is_file() else ''
-                source, values = effective_messages(profile_record(read_json(adapter.profiles_path), key),
-                                                     list(dict.fromkeys(v.strip() for v in shared.splitlines()
-                                                                        if v.strip() and not v.lstrip().startswith('#'))))
+                source, values = effective_messages(profile_record(context['raw_profiles'], key),
+                                                     shared_message_lines(shared))
                 if not values:
                     return result('error', 'Нет текста', 'Добавьте хотя бы одно сообщение для этого профиля.', True)
                 return result('ok', f'Сообщений: {len(values)}',
@@ -124,7 +136,9 @@ class DiagnosticService:
             def login():
                 browser = adapter.browser_profile_live_status(key)
                 if browser.get('protection_error'):
-                    return result('error', 'Не читается защита профиля', 'Откройте «Защита». Сохраните прежний ключ и файлы восстановления.', True)
+                    return {**result('error', 'Не читается защита профиля',
+                                     'Сохраните прежний ключ и файлы восстановления. Проверьте раздел «Защита».', True),
+                            'action': 'protection'}
                 if browser.get('manual_login_pending'):
                     return result('warning', 'Вход ещё не завершён', 'Завершите вход в разделе «Браузер». Другие профили могут работать.', True)
                 if browser.get('needs_recovery'):
@@ -144,13 +158,27 @@ class DiagnosticService:
 
             check('login', 'Вход в TikTok', 'browser', login, essential=True)
 
-            def delivery():
-                pending = sum(bool(adapter.get_target_state(str(t.get('name') or t.get('url') or ''), key,
-                                  cooldown_hours=float(context['state'].get('cooldown_hours') or 12)).get('delivery_unconfirmed'))
-                              for t in profile.raw.get('targets') or [])
-                if pending:
+            def timing():
+                targets = [adapter.get_target_state(str(t.get('name') or t.get('url') or ''), key,
+                           cooldown_hours=float(context['state'].get('cooldown_hours') or 12))
+                           for t in profile.raw.get('targets') or []]
+                if any(t.get('delivery_unconfirmed') for t in targets):
                     return result('warning', 'Есть неподтверждённая отправка',
-                                  'Проверьте чат TikTok перед новой попыткой. Программа не должна повторять её сама.', True)
+                                  'Проверьте чат TikTok и данные адресата перед повторным запуском.', True)
+                ready = sum(bool(t.get('ready')) for t in targets)
+                if not ready:
+                    first = min(targets, key=lambda t: t.get('cooldown_left_s', 0))
+                    return result('warning', 'Действует пауза между отправками',
+                                  'При обычном запуске все адресаты будут пропущены. Ближайшее время отправки: '
+                                  + str(first.get('next_send_at_text') or 'неизвестно') + '.')
+                return result('ok', f'Готовы по времени: {ready} из {len(targets)}',
+                              'Для остальных адресатов действует пауза между отправками.' if ready < len(targets)
+                              else 'Ограничений по времени у адресатов нет.')
+
+            if profile.raw.get('targets') and not profile.raw.get('duplicate_targets'):
+                check('timing', 'Интервал отправки', 'profiles', timing, essential=True)
+
+            def delivery():
                 run = adapter.get_current_run_snapshot(key)
                 view = run.get('outcome') or {}
                 if not run.get('state_exists') and not run.get('summary_exists'):
@@ -158,7 +186,7 @@ class DiagnosticService:
                 if run.get('is_active'):
                     return result('info', 'Итог попытки ещё не записан',
                                   'Состояние настоящего процесса указано в карточке «Рабочий процесс». Незавершённая запись не подтверждает отправку.')
-                return {**result('info' if view.get('code') in {'failed', 'unknown', 'rejected'} else 'ok',
+                return {**result('ok' if view.get('code') == 'accepted' else 'info',
                                  view.get('label') or 'Результат не записан',
                                  'Результат последней попытки показан отдельно от текущих препятствий. Подробности — в журнале.'),
                         'attempt_at': run.get('completed_at') or run.get('updated_at')}
@@ -167,12 +195,17 @@ class DiagnosticService:
 
         def controls():
             state = context['state']
+            if state.get('stop_requested'):
+                return {**result('warning', 'Остановка не завершена',
+                                 'Пока остановка не завершена, запуск по расписанию будет пропущен. Если это сообщение остаётся, повторите «Остановить всё» на главной.', True),
+                        'action': 'overview'}
             if state.get('paused'):
-                return result('warning', 'Включена общая пауза', 'Снимите паузу в управлении, когда захотите продолжить.', True)
+                return {**result('warning', 'Включена общая пауза', 'Продолжите отправку в разделе «Профили и очередь», когда будете готовы.', True),
+                        'action': 'profiles'}
             if state.get('dry_run'):
-                return result('info', 'Режим проверки', 'Сообщения не отправляются. Для реальной отправки переключите режим в управлении.', True)
-            return result('info', 'Работа остановлена пользователем', 'Будущие запуски по расписанию этим не отключаются.') if state.get('stop_requested') else result(
-                'ok', 'Обычный режим', 'Общая пауза выключена.')
+                return {**result('info', 'Режим проверки', 'Сообщения не отправляются. Режим можно изменить в верхней панели расширенного режима.', True),
+                        'action': 'mode'}
+            return result('ok', 'Обычный режим', 'Общая пауза выключена.')
 
         check('controls', 'Режим работы', 'services', controls, essential=True)
 
@@ -180,27 +213,52 @@ class DiagnosticService:
             data = adapter.worker_queue().read()
             waiting = len(data['waiting'])
             held = len(data['awaiting_login'])
-            return result('ok', f'Ожидают: {waiting}; ждут входа: {held}',
-                          'Очередь читается. Ожидание входа одного профиля не мешает остальным. Запуск очереди этой проверкой не выполняется.')
+            if profile:
+                if any(item['profile'] == profile.key for item in data['awaiting_login']):
+                    if adapter.profile_login_confirmed(profile.key):
+                        return result('warning', 'Заявку можно продолжить',
+                                      'После входа заявка осталась в очереди. Нажмите «Продолжить» у выбранного профиля.')
+                    return {**result('warning', 'Заявка ждёт входа',
+                                     'Завершите вход для этого профиля, затем продолжите его заявку в очереди.'),
+                            'action': 'browser'}
+                for position, item in enumerate(data['waiting'], 1):
+                    if item['profile'] == profile.key:
+                        return result('info', f'Очередь · место {position}',
+                                      'Заявка этого профиля уже в очереди. Повторный запуск не требуется.')
+            return result('ok', 'Нет ожидающих заявок' if not waiting and not held else f'Ожидают запуска: {waiting} · ждут входа: {held}',
+                          'Ожидание входа одного профиля не мешает остальным. Диагностика не запускает очередь.')
 
         check('queue', 'Очередь', 'profiles', queue, essential=True)
 
         def schedule():
             data = adapter.get_worker_schedule_status_cached(max_age_seconds=0) if fresh_schedule else adapter.get_worker_schedule_status_cached()
-            if data.get('error') or data.get('available') is False or data.get('state') == 'unknown':
+            automatic = schedule_enabled(data)
+            if automatic is None:
                 return result('unknown', 'Не удалось проверить', 'Windows не подтвердил состояние задач. Откройте управление расписанием.')
             if not data.get('installed'):
                 return result('info', 'Автоматика не включена', 'Можно запускать вручную или включить расписание в управлении.')
-            if not data.get('enabled', True):
+            if not automatic:
                 return result('warning', 'Задачи выключены', 'Windows не запустит отправку автоматически. Проверьте управление расписанием.')
             if data.get('next_run_stale'):
                 return result('warning', 'Время запуска уже прошло', 'Проверьте расписание в управлении. Автоматическое исправление не выполняется.')
-            parts = ['При входе в Windows: ' + ('включено' if data.get('at_logon') or data.get('at_startup') else 'не включено'),
+            startup_label = 'При входе в Windows' if data.get('at_logon') or not data.get('at_startup') else 'При запуске Windows'
+            parts = [startup_label + ': ' + ('включено' if data.get('at_logon') or data.get('at_startup') else 'не включено'),
                      'Повтор по времени: ' + ('включён' if data.get('every_12_hours') else 'не включён')]
             if data.get('next_run_time'):
                 parts.append('Следующий запуск: ' + str(data['next_run_time']))
-            scheduled = next((p.label for p in context['profiles'] if p.active), 'не выбран')
-            return result('ok', 'Задачи Windows найдены', '. '.join(parts) + f'. Профиль расписания: {scheduled}. Успешный запуск этим ещё не доказан.')
+            scheduled = next((p for p in context['profiles'] if p.active), None)
+            details = '. '.join(parts) + f'. Профиль расписания: {scheduled.label if scheduled else "не выбран"}.'
+            tasks = data.get('tasks') or {}
+            disabled = [label for key, label in (('startup', 'Запуск при входе или старте Windows'),
+                                                  ('repeat', 'Повтор по времени'))
+                        if tasks.get(key, {}).get('installed') and tasks[key].get('enabled') is False]
+            if disabled:
+                details += ' Отключены в планировщике: ' + ', '.join(disabled) + '.'
+            if not scheduled or not scheduled.enabled or disabled:
+                if not scheduled or not scheduled.enabled:
+                    details += ' Выберите включённый профиль для расписания.'
+                return result('warning', 'Проверьте автоматику', details)
+            return result('ok', 'Задачи Windows найдены', details + ' Успешный запуск этим ещё не доказан.')
 
         if include_schedule:
             check('schedule', 'Автозапуск и расписание', 'services', schedule)
@@ -210,7 +268,8 @@ class DiagnosticService:
             if not isinstance(config, dict):
                 return result('warning', 'Настройки не читаются', 'Откройте настройки Telegram. Отправка TikTok от этого не зависит.')
             from yara_app.telegram_setup import parse_chat_ids
-            configured = bool(config.get('token') and config.get('token') != 'PUT_YOUR_TELEGRAM_BOT_TOKEN_HERE'
+            token = str(config.get('token') or '').strip()
+            configured = bool(token and token != 'PUT_YOUR_TELEGRAM_BOT_TOKEN_HERE'
                               and parse_chat_ids(config.get('allowed_chat_ids', [])))
             if not configured:
                 return result('info', 'Не настроен', 'Telegram необязателен. Настроить его можно в управлении.')
@@ -224,31 +283,42 @@ class DiagnosticService:
         check('telegram', 'Telegram', 'services', telegram)
 
         def logs():
-            errors = 0
-            warnings = 0
-            for path in (adapter.worker_stdout_path, adapter.telegram_log_path, adapter.launcher_log_path):
+            if profile is None:
+                return result('info', 'Профиль не выбран', 'Выберите профиль для проверки его журнала.')
+            from yara_app.project_adapter import LOG_NAME, WORKER_STDOUT_NAME
+            directory = adapter._bot_profile_root(profile.key) / 'logs'
+            # Both files can contain the same send. Count just one and link to it.
+            for name, source in ((WORKER_STDOUT_NAME, 'worker_stdout'), (LOG_NAME, 'log')):
+                path = directory / name
                 if not path.is_file():
                     continue
                 with path.open('rb') as stream:
                     size = stream.seek(0, 2)
+                    if not size:
+                        continue
                     stream.seek(max(0, size - 65536))
                     lines = stream.read(65536).decode('utf-8', errors='replace').splitlines()[-100:]
-                errors += sum('[ERROR]' in line or 'Traceback (' in line for line in lines)
-                warnings += sum('[WARNING]' in line for line in lines)
-            return result('info', f'Записей об ошибках: {errors}; предупреждений: {warnings}',
-                          'Просмотрены последние строки общих журналов. Старые ошибки сами по себе не означают текущий сбой. Тексты с данными входа в отчёт не копируются.')
+                kinds = [classify_log_line(line) for line in lines]
+                errors, warnings = kinds.count('error'), kinds.count('warning')
+                return {**result('info', f'Ошибок: {errors} · предупреждений: {warnings}',
+                                 f'Последних строк в журнале профиля: {len(lines)}. Прошлые ошибки не означают текущий сбой.'),
+                        'source': source, 'errors': errors, 'warnings': warnings}
+            return result('info', 'Записей пока нет', 'В журналах отправки этого профиля пока нет данных.')
 
         check('logs', 'Записи о сбоях', 'logs', logs)
         blockers = sum(bool(c.get('blocking')) for c in checks)
         unknown = sum(c['status'] == 'unknown' for c in checks)
-        attention = sum(c['status'] in {'error', 'warning'} for c in checks)
+        attention = sum(c['status'] in {'error', 'warning'} and not c.get('blocking') for c in checks)
         return redact_value({'kind': 'preview', 'checked_at': time.time(), 'duration_ms': round((time.perf_counter() - started) * 1000),
             'profile_key': profile.key if profile else str(profile_key or ''), 'profile_label': profile.label if profile else '',
             'profiles': [{'key': p.key, 'label': p.label, 'active': p.active} for p in context['profiles']],
-            'checks': checks, 'blockers': blockers, 'unknown': unknown,
+            'checks': checks, 'blockers': blockers, 'unknown': unknown, 'warnings': attention,
             'status': 'warning' if blockers or unknown or attention else 'ok',
-            'summary': f'Требуют действия: {blockers}. Не удалось подтвердить: {unknown}.' if blockers or unknown else
-                       'Есть замечания. Посмотрите результаты ниже.' if attention else
+            'summary': ' '.join(text for text in (
+                f'Мешают отправке: {blockers}.' if blockers else '',
+                f'Не удалось проверить: {unknown}.' if unknown else '',
+                f'Замечаний: {attention}.' if attention else '',
+            ) if text) if blockers or unknown or attention else
                        'Текущих препятствий в проверенных данных не найдено.',
             'scope': 'Локальная проверка. Без входа в TikTok, отправок и изменения настроек.'})
 
@@ -270,23 +340,35 @@ class DiagnosticService:
                 report['self_test'] = {'ok': False, 'checked_at': time.time(), 'error_type': type(exc).__name__,
                                        'details': 'Не удалось выполнить проверку отдельного процесса.'}
             if not report['self_test']['ok']:
-                report.update(status='warning', summary='Самотест запуска требует внимания. Посмотрите результаты ниже.')
+                report['status'] = 'warning'
+                report['summary'] = 'Самотест запуска не пройден.' + (
+                    ' ' + report['summary'] if report['blockers'] or report['unknown'] or report['warnings'] else '')
         report['duration_ms'] = round((time.perf_counter() - started) * 1000)
         report = redact_value(report)
         try:
             path = self.adapter.common_logs_dir / 'diagnostics_history.json'
             with file_lock(path):
-                history = read_json(path, [])
-                if not isinstance(history, list) or any(not isinstance(item, dict) or not isinstance(item.get('checks'), list) for item in history):
-                    raise ValueError('Invalid diagnostic history')
+                history = self._read_history(path)
                 report['log_saved'] = True
                 atomic_write_text(path, json.dumps((history + [report])[-20:], ensure_ascii=False, indent=2))
         except Exception as exc:
             report.update(log_saved=False, log_error=type(exc).__name__)
         return report
 
-    def history(self):
-        data = read_json(self.adapter.common_logs_dir / 'diagnostics_history.json', [])
-        if not isinstance(data, list) or any(not isinstance(item, dict) or not isinstance(item.get('checks'), list) for item in data):
+    @staticmethod
+    def _read_history(path):
+        data = read_json(path, [])
+        if not isinstance(data, list) or any(
+            not isinstance(item, dict) or not isinstance(item.get('checks'), list)
+            or not all(isinstance(check, dict) for check in item['checks'])
+            or not isinstance(item.get('self_test', {}), dict)
+            or not isinstance(item.get('self_test', {}).get('checks', []), list)
+            or not all(isinstance(check, dict) for check in item.get('self_test', {}).get('checks', []))
+            for item in data
+        ):
             raise ValueError('Не удалось прочитать журнал проверок. Файл сохранён.')
+        return data
+
+    def history(self):
+        data = self._read_history(self.adapter.common_logs_dir / 'diagnostics_history.json')
         return redact_value(data[-20:][::-1])

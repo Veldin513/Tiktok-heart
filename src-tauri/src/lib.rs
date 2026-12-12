@@ -5,7 +5,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{mpsc, Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
@@ -39,8 +39,7 @@ impl BackendProcess {
             return;
         };
         if let Some(mut child) = guard.take() {
-            kill_backend_process_tree(&mut child);
-            let _ = child.wait();
+            stop_backend(&mut child);
         }
     }
 }
@@ -61,30 +60,26 @@ fn hide_console(command: &mut Command) {
 #[cfg(not(windows))]
 fn hide_console(_command: &mut Command) {}
 
-#[cfg(windows)]
-fn kill_backend_process_tree(child: &mut Child) {
-    let pid = child.id().to_string();
-    let mut command = Command::new("taskkill");
-    command
-        .args(["/PID", pid.as_str(), "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    hide_console(&mut command);
-    match command.status() {
-        Ok(status) if status.success() => {}
-        _ => {
-            let _ = child.kill();
+fn stop_backend(child: &mut Child) {
+    // EOF reaches the actual interpreter even behind a Windows venv launcher.
+    // The bot, queue and worker belong to the user, not to this window.
+    drop(child.stdin.take());
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(40)),
+            _ => break,
         }
+    }
+    if child.kill().is_ok() {
+        let _ = child.wait();
     }
 }
 
-#[cfg(not(windows))]
-fn kill_backend_process_tree(child: &mut Child) {
-    let _ = child.kill();
-}
-
 fn project_root() -> PathBuf {
+    // start_app.vbs передаёт папку с Python-сервером. Путь ниже зафиксирован при сборке,
+    // поэтому после переноса проекта важно передать новый YARA_PROJECT_ROOT.
     if let Ok(value) = std::env::var("YARA_PROJECT_ROOT") {
         let path = PathBuf::from(value);
         if path.join("app_shell").join("server.py").exists() {
@@ -176,9 +171,10 @@ fn start_backend() -> Result<(String, BackendProcess), String> {
         .arg(&script)
         .arg("--port")
         .arg(BACKEND_PORT)
+        .arg("--desktop")
         .current_dir(&root)
         .env("PYTHONUNBUFFERED", "1")
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     hide_console(&mut command);
@@ -216,8 +212,7 @@ fn start_backend() -> Result<(String, BackendProcess), String> {
     let url = match receiver.recv_timeout(Duration::from_secs(15)) {
         Ok(url) => url,
         Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_backend(&mut child);
             return Err(format!("Backend did not report its URL in time: {error}"));
         }
     };
@@ -256,7 +251,7 @@ pub fn run() {
             if window.label() != "main" {
                 return;
             }
-            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
                 let state = window.state::<BackendProcess>();
                 state.stop();
             }

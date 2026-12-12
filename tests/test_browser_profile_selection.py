@@ -1,0 +1,103 @@
+"""Profile selection in the browser pane uses synthetic Chromium responses only."""
+from types import SimpleNamespace
+
+import pytest
+from test_desktop_profile_flow import WEB, desktop_page
+
+from app_shell.server import AppShellHandler
+
+
+@pytest.fixture
+def browser_page(monkeypatch):
+    if not (WEB.parents[1] / '.playwright-browsers').exists():
+        pytest.skip('local Chromium not installed')
+    monkeypatch.setenv('PLAYWRIGHT_BROWSERS_PATH', str(WEB.parents[1] / '.playwright-browsers'))
+    with desktop_page() as (page, calls, diag):
+        page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
+        page.click('[data-view="browser"]')
+        yield page, calls, diag
+
+
+def test_last_browser_request_wins_and_failed_reload_cannot_display_active_profile(browser_page):
+    page, _calls, _diag = browser_page
+    page.evaluate("""() => {
+        const request = api;
+        window.pending = [];
+        api = (path, options) => path.startsWith('/api/browser-profile?')
+            ? new Promise((resolve, reject) => pending.push({resolve, reject}))
+            : request(path, options);
+    }""")
+    page.select_option('#bot-profile', 'beta')
+    assert not page.locator('#browser-kv').text_content()
+    page.select_option('#bot-profile', 'alpha')
+    page.evaluate("pending[1].resolve({profile_key: 'alpha'})")
+    page.wait_for_function("state.selectedBrowserProfile?.profile_key === 'alpha'")
+    page.evaluate("pending[0].resolve({profile_key: 'beta'})")
+    assert page.evaluate('state.selectedBrowserProfile.profile_key') == 'alpha'
+    page.select_option('#bot-profile', 'beta')
+    page.evaluate("pending[2].resolve({profile_key: 'beta', backup_count: 3})")
+    page.wait_for_function("state.selectedBrowserProfile?.profile_key === 'beta'")
+    page.evaluate('refresh({full:true})')
+    assert page.locator('#prune-backups-button').is_disabled()
+    assert not page.locator('#browser-kv').text_content()
+    page.evaluate("pending[3].reject(new Error('Ошибка чтения'))")
+    page.wait_for_function("document.querySelector('#toast').textContent === 'Ошибка чтения'")
+    assert page.evaluate('state.selectedBrowserProfile') is None
+    assert not page.locator('#browser-kv').text_content()
+
+
+def test_deleted_browser_profile_cannot_change_target_of_pending_action(browser_page):
+    page, calls, diag = browser_page
+    page.select_option('#bot-profile', 'beta')
+    page.wait_for_function("state.selectedBrowserProfile?.profile_key === 'beta'")
+    with page.expect_request('**/api/open-path'):
+        page.locator('#view-browser [data-open-kind="browser_profile"]').evaluate('button => button.click()')
+    assert ('POST', '/api/open-path', {'kind': 'browser_profile', 'bot_profile_key': 'beta'}) in calls
+    page.locator('#compact-browser-button').evaluate('button => button.click()')
+    page.locator('#confirm-dialog').wait_for()
+    diag['profiles']['items'].pop()
+    diag['profiles']['total'] = 1
+    page.evaluate('refresh({full:true})')
+    page.click('#confirm-accept')
+    page.wait_for_function("!document.querySelector('#confirm-dialog').dataset.confirming")
+    page.evaluate('refresh({full:true})')
+    assert page.locator('#bot-profile').input_value() == ''
+    assert page.locator('#auth-backup-button').is_disabled()
+    assert page.locator('#dedicated-login-open').is_disabled()
+    assert not any(path == '/api/compact-browser' for _, path, _ in calls)
+    page.select_option('#bot-profile', 'alpha')
+    assert page.locator('#auth-backup-button').is_enabled()
+
+
+def test_last_backup_of_each_kind_is_preserved_and_delayed_login_stays_with_its_profile(browser_page):
+    page, _calls, diag = browser_page
+    diag['browser_profile'].update(backup_count=1, auth_backup_count=1)
+    page.evaluate('refresh({full:true})')
+    assert page.locator('#prune-backups-button').is_disabled()
+    diag['browser_profile']['auth_backup_count'] = 2
+    page.evaluate('refresh({full:true})')
+    assert page.locator('#prune-backups-button').is_enabled()
+    page.evaluate("""() => {
+        const request = api;
+        api = (path, options) => path === '/api/dedicated-login/open'
+            ? new Promise(resolve => { window.completeLogin = resolve; })
+            : request(path, options);
+    }""")
+    page.locator('#dedicated-login-open').evaluate('button => button.click()')
+    page.select_option('#bot-profile', 'beta')
+    page.evaluate('completeLogin({})')
+    assert not page.locator('#dedicated-login-result').text_content()
+    assert page.locator('#bot-profile').input_value() == 'beta'
+
+
+def test_browser_actions_require_existing_explicit_profile(tmp_path):
+    handler = object.__new__(AppShellHandler)
+    handler.adapter = SimpleNamespace(
+        get_profiles=lambda: [SimpleNamespace(key='alpha'), SimpleNamespace(key='beta')],
+        browser_profile_summary=lambda key: {'user_data_dir': str(tmp_path / key)},
+        delete_selected_backups=lambda **kw: pytest.fail('must not delete backups of the scheduled profile'),
+    )
+    assert handler._resolve_project_path({'kind': 'browser_profile', 'bot_profile_key': 'beta'}) == tmp_path / 'beta'
+    for key in ('', None, 'deleted', '  '):
+        with pytest.raises(ValueError, match='профиль'):
+            handler._handle_delete_backups({'bot_profile_key': key, 'items': []})

@@ -38,6 +38,8 @@ def read_json(path: Path, default=None):
 
 
 def atomic_write_text(path: Path, text: str, *, encoding: str = 'utf-8') -> None:
+    # Для control/profiles.json шифрование при включённой защите предшествует записи на диск.
+    # Для правок по схеме «прочитать, изменить, записать» держите file_lock на всех трёх шагах.
     if path.name == 'profiles.json' and path.parent.name == 'control':
         from yara_app.profile_keys import encode_profile_config
         text = encode_profile_config(path, text)

@@ -16,6 +16,13 @@ _VIEWS = {
     'finished': ('Запуск завершён', 'info'),
 }
 
+_CHECK_LABELS = {
+    'running': 'Выполняется проверка',
+    'skipped': 'Проверка без отправки',
+    'stopped': 'Проверка остановлена',
+    'failed': 'Проверка не выполнена',
+}
+
 
 def _count(value: Any) -> int:
     try:
@@ -24,27 +31,41 @@ def _count(value: Any) -> int:
         return 0
 
 
+def receipt_counts(results: list[dict[str, Any]]) -> dict[str, int]:
+    confirmed = sum(r.get('success') is True and r.get('confirmation') == 'server_ack' for r in results)
+    unconfirmed = sum(r.get('reason') in ('delivery_unconfirmed', 'send_failed')
+                      or r.get('success') is True and r.get('confirmation') != 'server_ack' for r in results)
+    return {'confirmed_count': confirmed, 'unconfirmed_count': unconfirmed}
+
+
 def outcome(record: dict[str, Any]) -> dict[str, Any]:
     raw = record.get('results')
     results = [r for r in raw if isinstance(r, dict)] if isinstance(raw, list) else []
-    confirmed = sum(r.get('success') is True and r.get('confirmation') == 'server_ack' for r in results)
+    counts = receipt_counts(results)
+    confirmed = counts['confirmed_count']
+    unconfirmed = counts['unconfirmed_count']
     if record.get('confirmation') == 'server_ack' and record.get('success') is True:
         confirmed = max(confirmed, 1)
     # New aggregate history records explicitly carry the count of receipts.
-    confirmed = max(confirmed, _count(record.get('confirmed_count')))
+    if not results:
+        confirmed = max(confirmed, _count(record.get('confirmed_count')))
+        unconfirmed = _count(record.get('unconfirmed_count'))
     reason = str(record.get('reason') or '')
     status = str(record.get('status') or '')
     event = str(record.get('event') or '')
     claimed = max(_count(record.get('success_count')), int(record.get('success') is True))
-    unknown = reason in {'delivery_unconfirmed', 'send_failed'} or claimed > confirmed or any(
-        r.get('reason') in {'delivery_unconfirmed', 'send_failed'}
-        or r.get('success') is True and r.get('confirmation') != 'server_ack' for r in results)
+    unknown = (reason in {'delivery_unconfirmed', 'send_failed'} or claimed > confirmed or unconfirmed > 0
+               or status in {'success', 'partial'} and not confirmed)
     if status in {'starting', 'running'} or event == 'run_started':
         code = 'running'
     elif unknown:
         code = 'unknown'
     elif confirmed:
-        code = 'partial' if record.get('failed_count') or status == 'partial' else 'accepted'
+        incomplete = (status in {'partial', 'failed', 'stopped', 'paused'} or event == 'run_failed'
+                      or _count(record.get('failed_count')) or _count(record.get('skipped_count'))
+                      or _count(record.get('total_targets')) > confirmed
+                      or any(r.get('success') is False for r in results))
+        code = 'partial' if incomplete else 'accepted'
     elif reason == 'send_rejected':
         code = 'rejected'
     elif status in {'stopped', 'paused'} or event == 'run_stopped' or reason in {'stop_requested', 'paused'}:
@@ -58,4 +79,6 @@ def outcome(record: dict[str, Any]) -> dict[str, Any]:
     else:
         code = 'idle'
     label, kind = _VIEWS[code]
+    if record.get('dry_run') is True or reason == 'dry_run':
+        label = _CHECK_LABELS.get(code, label)
     return {'code': code, 'label': label, 'kind': kind, 'confirmed_count': confirmed}

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -28,7 +29,7 @@ def runtime(tmp_path, monkeypatch):
     starts = []
     updates = []
     monkeypatch.setattr(adapter, 'get_worker_status', lambda: WorkerStatus(running=False, pid=None))
-    monkeypatch.setattr(adapter, 'start_worker', lambda: starts.append(True) or WorkerStatus(running=True, pid=123))
+    monkeypatch.setattr(adapter, 'start_profile_worker', lambda key: starts.append(key == 'alpha') or WorkerStatus(running=True, pid=123))
     monkeypatch.setattr(adapter.scheduler, 'status_cached', lambda **_kwargs: {
         'repeat_task_installed': True, 'enabled': True, 'every_12_hours': True,
         'next_run_time': '2026-10-24 12:54:16',
@@ -106,7 +107,19 @@ def test_schedule_submits_active_profile_when_another_is_busy(runtime, monkeypat
     monkeypatch.setattr(adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=123))
     monkeypatch.setattr(adapter, '_running_worker_profile', lambda _s: 'different_profile')
     assert starter.main() == 0
-    assert starts == [True]  # start_worker handles persistence and FIFO.
+    assert starts == [True]  # start_profile_worker handles persistence and FIFO.
+
+
+def test_schedule_does_not_launch_duplicate_recipients(runtime, monkeypatch):
+    adapter, starts, updates = runtime
+    adapter.profiles_path.write_text(json.dumps({'alpha': [
+        {'name': 'demo', 'url': '@first'}, {'name': 'other', 'url': 'https://www.tiktok.com/@First'},
+    ]}))
+    notices = []
+    monkeypatch.setattr(starter, 'notify_worker_result', lambda *args, **kw: notices.append(kw['reason']))
+    assert starter.main() == 0
+    assert not starts and not updates
+    assert notices == ['duplicate_targets']
 
 
 def test_failed_time_adjustment_returns_failure_instead_of_success(runtime, monkeypatch):
@@ -217,3 +230,138 @@ finally {
     )
     assert result.returncode == 0, result.stderr.decode(errors='replace')
     assert (windows / 'ran.txt').read_text().strip() == 'no_browser_no_messages'
+
+
+@pytest.mark.parametrize('change', [
+    'profile', 'profile_back', 'pause', 'stop_all', 'dry_run', 'disable_schedule', 'disable_repeat',
+])
+def test_scheduled_wait_is_cancelled_by_user_changes(runtime, monkeypatch, change):
+    adapter, starts, updates = runtime
+    def during_wait(_, queue):
+        if change == 'stop_all':
+            monkeypatch.setattr(adapter, 'stop_worker', lambda: WorkerStatus(False, None))
+            monkeypatch.setattr(adapter, 'stop_telegram_bot', lambda: WorkerStatus(False, None))
+            adapter.stop_all()
+        elif change in ('profile', 'profile_back'):
+            adapter.create_profile('beta')
+            adapter.set_active_profile_key('beta')
+            if change == 'profile_back':
+                adapter.set_active_profile_key('alpha')
+        elif change in ('disable_schedule', 'disable_repeat'):
+            monkeypatch.setattr(adapter, '_run_powershell_script', lambda *_args: None)
+            monkeypatch.setattr(adapter.scheduler, 'status', lambda: {})
+            if change == 'disable_schedule':
+                adapter.unregister_worker_schedule()
+            else:
+                adapter.register_worker_schedule(every_12_hours=False)
+        else:
+            field = 'paused' if change == 'pause' else 'dry_run'
+            adapter.update_control_state({field: not adapter.get_control_state().get(field)})
+        return queue, True
+    monkeypatch.setattr(starter, 'wait_for_near_cooldown', during_wait)
+    assert starter.main() == 0
+    assert starts == [] and updates == []
+    if change in ('stop_all', 'profile_back'):
+        monkeypatch.setattr(starter, 'wait_for_near_cooldown', lambda _a, q: (q, False))
+        assert starter.main() == 0
+        assert starts == [True]
+
+
+def test_reselecting_same_profile_keeps_scheduled_wait(runtime, monkeypatch):
+    adapter, starts, _updates = runtime
+
+    def during_wait(_, queue):
+        adapter.set_active_profile_key('alpha')
+        return queue, True
+
+    monkeypatch.setattr(starter, 'wait_for_near_cooldown', during_wait)
+    assert starter.main() == 0
+    assert starts == [True]
+
+
+@pytest.mark.parametrize('bad_marker', ['{', '[]', '{}', 'unwritable'])
+def test_boot_requires_reliable_marker(runtime, monkeypatch, bad_marker):
+    adapter, _starts, _updates = runtime
+    monkeypatch.setattr(starter, 'system_uptime_seconds', lambda: 60)
+    monkeypatch.delenv('WORKER_FORCE_SEND_ON_BOOT', raising=False)
+    marker = starter.boot_force_marker_path(adapter)
+    if bad_marker == 'unwritable':
+        marker.parent.touch()  # A file blocks creation of the state directory.
+    else:
+        marker.parent.mkdir(parents=True)
+        marker.write_text(bad_marker)
+    assert not starter.configure_boot_force_environment(adapter, force=True)
+    assert 'WORKER_FORCE_SEND_ON_BOOT' not in os.environ
+    if bad_marker != 'unwritable':
+        assert marker.read_text() == bad_marker
+
+
+def test_boot_exception_is_not_reused_by_later_ticks(runtime, monkeypatch):
+    adapter, starts, _updates = runtime
+    monkeypatch.setattr(starter, 'system_uptime_seconds', lambda: 120)
+    monkeypatch.setenv('WORKER_FORCE_SEND_ON_BOOT', '1')
+    monkeypatch.setattr(adapter, 'start_profile_worker', lambda key: starts.append(
+        os.environ.get('WORKER_FORCE_SEND_ON_BOOT')) or WorkerStatus(running=True, pid=123))
+    for args in ([], ['--boot-force'], ['--boot-force'], []):
+        monkeypatch.setattr(sys, 'argv', ['start_worker_once.py', *args])
+        assert starter.main() == 0
+    assert starts == [None, '1', None, None]
+
+
+def test_boot_id_does_not_change_with_rounding_at_minute_boundary(runtime, monkeypatch):
+    adapter, _starts, _updates = runtime
+    monkeypatch.delenv('WORKER_FORCE_SEND_ON_BOOT', raising=False)
+    monkeypatch.setattr(starter, 'system_uptime_seconds', lambda: 120)
+    monkeypatch.setattr(starter.time, 'time', lambda: 179.9)
+    assert starter.configure_boot_force_environment(adapter, force=True)
+    monkeypatch.setattr(starter.time, 'time', lambda: 180.1)
+    assert not starter.configure_boot_force_environment(adapter, force=True)
+
+
+def test_concurrent_boot_requests_share_one_exception(tmp_path):
+    marker = tmp_path / 'state' / starter.BOOT_FORCE_MARKER_NAME
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: starter.claim_boot_force(marker, '123', 120), range(4)))
+    assert results.count(True) == 1
+    assert json.loads(marker.read_text())['boot_session_id'] == '123'
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows uptime')
+def test_windows_uptime_handles_more_than_49_days(monkeypatch):
+    import ctypes
+
+    def ticks():
+        return ticks.restype(60 * 86400 * 1000).value
+
+    ticks.restype = ctypes.c_int
+    monkeypatch.setattr(ctypes.windll.kernel32, 'GetTickCount64', ticks)
+    assert starter.system_uptime_seconds() == 60 * 86400
+
+
+@pytest.mark.parametrize('boot', [True, False])
+def test_unconfirmed_only_skips_wait_and_boot_exception(runtime, monkeypatch, boot):
+    adapter, starts, updates = runtime
+    notices = []
+    resumes = []
+    monkeypatch.setattr(adapter, 'queue_snapshot', lambda key: {
+        'target_count': 1, 'ready_count': 0, 'cooldown_count': 0, 'unconfirmed_count': 1,
+    })
+    monkeypatch.setattr(starter, 'notify_worker_result', lambda *args, **kw: notices.append(kw['reason']))
+    monkeypatch.setattr(adapter, 'resume_worker_queue', lambda: resumes.append(True))
+    monkeypatch.setattr(starter, 'wait_for_near_cooldown', lambda *_: pytest.fail('nothing to wait for'))
+    monkeypatch.setattr(starter, 'configure_boot_force_environment', lambda *_a, **_kw: pytest.fail('no eligible target'))
+    assert starter.start_scheduled(adapter, adapter.get_control_state(), boot_request=boot) == 0
+    assert notices == ['delivery_unconfirmed'] and resumes == [True]
+    assert not starts and not updates
+
+
+def test_mixed_unconfirmed_and_cooldown_resumes_queue_once(runtime, monkeypatch):
+    adapter, starts, _updates = runtime
+    resumes = []
+    monkeypatch.setattr(adapter, 'queue_snapshot', lambda key: {
+        'target_count': 2, 'ready_count': 0, 'cooldown_count': 1, 'unconfirmed_count': 1, 'next_send_in_s': 300,
+    })
+    monkeypatch.setattr(adapter, 'resume_worker_queue', lambda: resumes.append(True))
+    monkeypatch.setattr(adapter.scheduler, 'reanchor_from_queue', lambda: {})
+    assert starter.main() == 0
+    assert not starts and resumes == [True]

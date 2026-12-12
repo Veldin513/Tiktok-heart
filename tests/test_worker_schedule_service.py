@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +19,74 @@ class FakeAdapter:
 
     def _run_powershell_script(self, script_path: Path, args: list[str]):
         self.calls.append((script_path, args))
+
+    @staticmethod
+    def _windows_subprocess_kwargs(**kwargs):
+        return {}
+
+    @staticmethod
+    def _decode_process_output(output):
+        return output.decode()
+
+
+@pytest.fixture
+def schtasks(tmp_path, monkeypatch):
+    service = WorkerScheduleService(FakeAdapter(tmp_path))
+    monkeypatch.setattr("yara_app.scheduler.os.name", "nt")
+    outputs = {}
+
+    def query(command, **kwargs):
+        name = command[command.index("/TN") + 1].lstrip("\\")
+        return SimpleNamespace(returncode=0, stdout=outputs[name].encode(), stderr=b"")
+
+    monkeypatch.setattr("yara_app.scheduler.run_bounded", query)
+    return service, outputs
+
+
+@pytest.mark.parametrize(("repeat", "hours"), [
+    ("12 Hour(s), 0 Minute(s)", 12), ("12 ч., 0 мин.", 12), ("6 Hour(s), 0 Minute(s)", 6),
+    ("0 Hour(s), 12 Minute(s)", None), ("12 Hour(s), 15 Minute(s)", None), ("1 ч. 12 мин.", None),
+])
+def test_schtasks_interval_uses_hours_and_minutes(schtasks, repeat, hours):
+    service, outputs = schtasks
+    outputs[service.task_name] = (
+        "TaskName: Worker\nScheduled Task State: Enabled\nSchedule Type: One Time Only, Hourly\n"
+        f"Repeat: Every: {repeat}\nNext Run Time: 17.12.2026 10:30:00"
+    )
+    status = service._query_schtasks_task(service.task_name)
+    assert status["every_12_hours"] is (hours == 12)
+    assert status["interval_hours"] == hours
+    assert status["next_run_time"] == "2026-12-17 10:30:00"
+
+
+def test_ambiguous_local_date_uses_invariant_fallback(schtasks, monkeypatch):
+    service, outputs = schtasks
+    outputs[service.task_name] = (
+        "TaskName: Worker\nScheduled Task State: Enabled\nSchedule Type: One Time Only, Hourly\n"
+        "Repeat: Every: 12 Hour(s), 0 Minute(s)\nNext Run Time: 3/4/2027 1:15:00 PM"
+    )
+    outputs[service.startup_task_name] = (
+        "TaskName: Startup\nScheduled Task State: Enabled\nSchedule Type: At logon\nNext Run Time: N/A"
+    )
+    data = {"repeat": {"installed": True, "enabled": True, "every_12_hours": True,
+                       "next_run_time": "2027-04-03 13:15:00"},
+            "startup": {"installed": True, "enabled": True, "at_logon": True}}
+    monkeypatch.setattr(service.adapter, "_run_powershell_command",
+                        lambda cmd: SimpleNamespace(stdout=json.dumps(data)), raising=False)
+    status = service.status()
+    assert status["next_run_time"] == "2027-04-03 13:15:00"
+    assert status["at_logon"] and status["every_12_hours"]
+
+
+def test_active_startup_supplies_state_and_action_if_repeat_disabled(tmp_path):
+    service = WorkerScheduleService(FakeAdapter(tmp_path))
+    repeat = {"installed": True, "enabled": False, "state": "Disabled", "action_arguments": "repeat"}
+    startup = {"installed": True, "enabled": True, "state": "Ready", "at_logon": True,
+               "action_arguments": "startup --boot-force"}
+    status = service._merge_task_statuses(repeat, startup)
+    assert status["enabled"] and status["state"] == "Ready"
+    assert status["action_arguments"] == startup["action_arguments"]
+    assert status["tasks"]["repeat"] == repeat
 
 
 def test_schedule_service_registers_expected_trigger_arguments(tmp_path: Path, monkeypatch) -> None:
@@ -118,9 +188,43 @@ def test_schedule_service_merges_repeat_and_startup_tasks(tmp_path: Path) -> Non
     assert status["installed"] is True
     assert status["repeat_task_installed"] is True
     assert status["startup_task_installed"] is True
-    assert status["at_startup"] is True
+    assert status["at_startup"] is False
     assert status["at_logon"] is True
     assert status["every_12_hours"] is True
     assert status["next_run_time"] == "2026-07-23 04:03:59"
     assert status["last_run_time"] == "2026-07-22 16:03:57"
     assert len(status["triggers"]) == 2
+
+
+@pytest.mark.parametrize("disabled_role", ["startup", "repeat"])
+def test_disabled_task_does_not_report_active_trigger_or_next_run(tmp_path, disabled_role):
+    service = WorkerScheduleService(FakeAdapter(tmp_path))
+    repeat = {"installed": True, "enabled": disabled_role != "repeat",
+              "every_12_hours": True, "next_run_time": "2026-12-13 12:00:00"}
+    startup = {"installed": True, "enabled": disabled_role != "startup", "at_logon": True}
+
+    status = service._merge_task_statuses(repeat, startup)
+
+    assert status["enabled"] is True
+    assert status["tasks"][disabled_role]["enabled"] is False
+    assert status["at_logon"] == (disabled_role != "startup")
+    assert status["every_12_hours"] == (disabled_role != "repeat")
+    assert status["next_run_time"] == (repeat["next_run_time"] if repeat["enabled"] else None)
+
+
+def test_incomplete_fast_query_checks_both_tasks_with_fallback(tmp_path, monkeypatch):
+    service = WorkerScheduleService(FakeAdapter(tmp_path))
+    repeat = {"installed": True, "enabled": True, "every_12_hours": True}
+    startup = {"installed": True, "enabled": True, "at_logon": True}
+    monkeypatch.setattr("yara_app.scheduler.os.name", "nt")
+    monkeypatch.setattr(service, "_query_schtasks_task", lambda name: repeat if name == service.task_name else None)
+
+    def powershell(command):
+        assert service.startup_task_name in command
+        return SimpleNamespace(stdout=json.dumps({"repeat": repeat, "startup": startup}))
+
+    monkeypatch.setattr(service.adapter, "_run_powershell_command", powershell, raising=False)
+    status = service.status()
+
+    assert status["at_logon"] is True
+    assert status["every_12_hours"] is True

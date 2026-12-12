@@ -250,6 +250,25 @@ def test_target_send_guard_blocks_recent_duplicate(tmp_path, monkeypatch) -> Non
     assert second["reason"] == "delivery_unconfirmed"
 
 
+def test_stop_during_worker_start_is_not_cleared_before_work(monkeypatch):
+    events = []
+    state = SimpleNamespace(paused=False, last_run_pid=None, stop_requested=False)
+    def update(**changes):
+        if 'last_run_started_at' in changes:
+            state.stop_requested = True
+        vars(state).update(changes)
+    monkeypatch.setattr(checker, 'run_lock', SimpleNamespace(acquire=lambda: True, release=lambda: events.append('released')))
+    monkeypatch.setattr(checker.atexit, 'register', lambda *_a: None)
+    monkeypatch.setattr(checker, 'control_store', SimpleNamespace(
+        load_state=lambda: state, update_state=update, load_profiles=lambda: pytest.fail('must not begin work')))
+    monkeypatch.setattr(checker, 'log_lifecycle', lambda *_a, **_kw: None)
+    monkeypatch.setattr(checker, '_append_run_history', lambda event, **_kw: events.append(event))
+    monkeypatch.setattr(checker, '_write_run_state', lambda **data: events.append(data['status']))
+    checker.check_tiktok_streak()
+    assert events == ['stopped', 'run_stopped', 'released']
+    assert state.last_run_pid is None and not state.stop_requested
+
+
 @pytest.mark.parametrize('saved_pid', [None, -1, os.getpid()])
 def test_worker_exit_clears_only_its_own_pid(monkeypatch, saved_pid) -> None:
     changes = []

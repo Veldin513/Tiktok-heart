@@ -7,19 +7,20 @@ import pytest
 from yara_app.delivery import ChatNotReady, SendNotAttempted
 from yara_app.tiktok_messenger import dismiss_chat_notice, open_chat_by_list, open_messages, send_message
 
-pytestmark = pytest.mark.skipif(
-    not (Path(__file__).resolve().parents[1] / '.playwright-browsers').exists(), reason='local Chromium not installed',
-)
+BROWSERS = Path(__file__).resolve().parents[1] / '.playwright-browsers'
+pytestmark = pytest.mark.skipif(not BROWSERS.exists(), reason='local Chromium not installed')
 
 
 @pytest.fixture(scope='module')
 def browser():
     from playwright.sync_api import sync_playwright
 
-    with sync_playwright() as playwright:
-        instance = playwright.chromium.launch(headless=True)
-        yield instance
-        instance.close()
+    with pytest.MonkeyPatch.context() as environment:
+        environment.setenv('PLAYWRIGHT_BROWSERS_PATH', str(BROWSERS))
+        with sync_playwright() as playwright:
+            instance = playwright.chromium.launch(headless=True)
+            yield instance
+            instance.close()
 
 
 @pytest.fixture

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
@@ -10,6 +11,14 @@ from yara_app.processes import run_bounded
 
 if TYPE_CHECKING:
     from yara_app.project_adapter import ProjectAdapter
+
+
+def schedule_enabled(status: dict[str, Any]) -> bool | None:
+    """A registered task may be disabled, or Windows may not have answered."""
+    if (status.get("error") or status.get("available") is False
+            or status.get("state") == "unknown" or status.get("installed") is None):
+        return None
+    return bool(status["installed"]) and status.get("enabled") is not False
 
 
 DEFAULT_WORKER_SCHEDULE_TASK_NAME = "Yara TikTok Worker"
@@ -89,7 +98,8 @@ class WorkerScheduleService:
         if os.name != 'nt':
             return {'updated': False, 'reason': 'unsupported'}
         status = self.status_cached(max_age_seconds=0)
-        if not status.get('repeat_task_installed') or not status.get('enabled') or not status.get('every_12_hours'):
+        repeat = (status.get('tasks') or {}).get('repeat') or status
+        if not status.get('repeat_task_installed') or not repeat.get('enabled') or not repeat.get('every_12_hours'):
             return {'updated': False, 'reason': 'repeat_disabled'}
         queue = self.adapter.queue_snapshot()
         due = queue.get('next_send_at')
@@ -98,7 +108,7 @@ class WorkerScheduleService:
         due = float(due)
         if due <= time.time() + 1:
             return {'updated': False, 'reason': 'already_due'}
-        next_run = self.parse_timestamp(status.get('next_run_time'))
+        next_run = self.parse_timestamp(repeat.get('next_run_time'))
         if next_run is not None and abs(next_run - due) < 2:
             return {'updated': False, 'reason': 'already_aligned'}
         first_run_at = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(due))
@@ -142,7 +152,9 @@ if ($changed) {
 
     def normalize_status(self, status: dict[str, Any]) -> dict[str, Any]:
         normalized = dict(status)
+        repeat = (normalized.get("tasks") or {}).get("repeat") or normalized
         next_ts = self.parse_timestamp(normalized.get("next_run_time"))
+        repeat_next_ts = self.parse_timestamp(repeat.get("next_run_time"))
         last_ts = self.parse_timestamp(normalized.get("last_run_time"))
         now = time.time()
         if next_ts is not None:
@@ -154,8 +166,8 @@ if ($changed) {
             normalized.get("installed")
             and normalized.get("enabled", True)
             and normalized.get("every_12_hours")
-            and next_ts is not None
-            and next_ts < now - 60
+            and repeat_next_ts is not None
+            and repeat_next_ts < now - 60
         )
         if normalized["next_run_stale"]:
             normalized["schedule_warning"] = "next_run_time_is_in_the_past"
@@ -174,7 +186,7 @@ if ($changed) {
             "at_startup": False,
             "at_logon": False,
             "every_12_hours": False,
-            "interval_hours": 12,
+            "interval_hours": None,
             "triggers": [],
             "next_run_time": None,
             "last_run_time": None,
@@ -239,7 +251,7 @@ if ($changed) {
         def pick(row: dict[str, str], *keys: str) -> str:
             for key in keys:
                 value = row.get(key)
-                if value and value != "N/A":
+                if value and value.upper() not in {"N/A", "Н/Д", "Н/П"}:
                     return value
             return ""
 
@@ -264,10 +276,24 @@ if ($changed) {
             for value in schedule_types
         )
         at_logon = any(("logon" in value.lower()) or ("вход" in value.lower()) for value in schedule_types)
-        every_12_hours = any(
-            "12" in value and (("hour" in value.lower()) or ("час" in value.lower()) or ("ч" in value.lower()))
-            for value in repeat_values
-        )
+        # A substring match also accepts "0 Hour(s), 12 Minute(s)".
+        interval_hours = None
+        for value in filter(None, repeat_values):
+            match = re.fullmatch(
+                r"(\d+)\s*(?:hour(?:\(s\)|s)?|час(?:а|ов)?|ч\.?)"
+                r"(?:\s*,?\s*(\d+)\s*(?:minute(?:\(s\)|s)?|минут(?:а|ы)?|мин\.?))?",
+                value, re.IGNORECASE,
+            )
+            if not match:
+                return None  # Unknown locale: query structured trigger data instead.
+            hours, minutes = int(match[1]), int(match[2] or 0)
+            if hours and not minutes and (interval_hours is None or hours == 12):
+                interval_hours = hours
+        next_run = normalize_date(pick(first, "Next Run Time", "Время следующего запуска"))
+        last_run = normalize_date(pick(first, "Last Run Time", "Время прошлого запуска"))
+        # A date such as 3/4/2027 is ambiguous. PowerShell supplies an invariant date.
+        if any(value and self.parse_timestamp(value) is None for value in (next_run, last_run)):
+            return None
         task_state = pick(first, "Scheduled Task State", "Состояние назначенной задачи")
         enabled = task_state.lower() not in {"отключено", "disabled"}
         task_to_run = pick(first, "Task To Run", "Задача для выполнения")
@@ -284,8 +310,8 @@ if ($changed) {
             "enabled": enabled,
             "at_startup": at_startup,
             "at_logon": at_logon,
-            "every_12_hours": every_12_hours,
-            "interval_hours": 12,
+            "every_12_hours": interval_hours == 12,
+            "interval_hours": interval_hours,
             "triggers": [
                 {
                     "class": "schtasks",
@@ -295,8 +321,8 @@ if ($changed) {
                 }
                 for index, _row in enumerate(rows)
             ],
-            "next_run_time": normalize_date(pick(first, "Next Run Time", "Время следующего запуска")),
-            "last_run_time": normalize_date(pick(first, "Last Run Time", "Время прошлого запуска")),
+            "next_run_time": next_run,
+            "last_run_time": last_run,
             "last_task_result": pick(first, "Last Result", "Прошлый результат") or None,
             "action_execute": action_execute or None,
             "action_arguments": action_arguments or None,
@@ -309,14 +335,16 @@ if ($changed) {
     ) -> dict[str, Any]:
         statuses = [status for status in (repeat_status, startup_status) if isinstance(status, dict)]
         installed_statuses = [status for status in statuses if status.get("installed")]
-        if not statuses:
-            return self._missing_status(state="unknown")
+        tasks = {"repeat": repeat_status, "startup": startup_status}
+        if len(statuses) != len(tasks):
+            return {**self._missing_status(state="unknown"), "tasks": tasks}
         if not installed_statuses:
-            return self._missing_status()
+            return {**self._missing_status(), "tasks": tasks}
 
         repeat_installed = bool(repeat_status and repeat_status.get("installed"))
         startup_installed = bool(startup_status and startup_status.get("installed"))
-        base = dict(repeat_status if repeat_installed else installed_statuses[0])
+        enabled_statuses = [status for status in installed_statuses if status.get("enabled", True)]
+        base = dict((enabled_statuses or installed_statuses)[0])
         triggers: list[dict[str, Any]] = []
         for role, status in (("repeat", repeat_status), ("startup", startup_status)):
             if not status or not status.get("installed"):
@@ -324,6 +352,7 @@ if ($changed) {
             for trigger in list(status.get("triggers") or []):
                 item = dict(trigger)
                 item["task"] = role
+                item["task_enabled"] = bool(status.get("enabled", True))
                 item["task_name"] = status.get("task_name")
                 triggers.append(item)
 
@@ -335,8 +364,12 @@ if ($changed) {
                 latest_run_ts = timestamp
                 latest_run_status = status
 
-        repeat_next = repeat_status.get("next_run_time") if repeat_status and repeat_status.get("installed") else None
-        fallback_next = next((status.get("next_run_time") for status in installed_statuses if status.get("next_run_time")), None)
+        dated_runs = [
+            (stamp, status["next_run_time"]) for status in enabled_statuses
+            if (stamp := self.parse_timestamp(status.get("next_run_time"))) is not None
+        ]
+        every_12_hours = any(status.get("every_12_hours") for status in enabled_statuses)
+        interval_hours = next((status["interval_hours"] for status in enabled_statuses if status.get("interval_hours")), None)
 
         base.update({
             "available": True,
@@ -345,13 +378,14 @@ if ($changed) {
             "startup_task_name": self.startup_task_name,
             "repeat_task_installed": repeat_installed,
             "startup_task_installed": startup_installed,
-            "enabled": any(bool(status.get("enabled", True)) for status in installed_statuses),
-            "at_startup": startup_installed or any(bool(status.get("at_startup")) for status in installed_statuses),
-            "at_logon": any(bool(status.get("at_logon")) for status in installed_statuses),
-            "every_12_hours": bool(repeat_status and repeat_status.get("every_12_hours")),
-            "interval_hours": 12,
+            "enabled": bool(enabled_statuses),
+            "at_startup": any(bool(status.get("at_startup")) for status in enabled_statuses),
+            "at_logon": any(bool(status.get("at_logon")) for status in enabled_statuses),
+            "every_12_hours": every_12_hours,
+            "interval_hours": 12 if every_12_hours else interval_hours,
             "triggers": triggers,
-            "next_run_time": repeat_next or fallback_next,
+            "next_run_time": min(dated_runs)[1] if dated_runs else None,
+            "tasks": tasks,
             "last_run_time": (latest_run_status or base).get("last_run_time"),
             "last_task_result": (latest_run_status or base).get("last_task_result"),
             "action_execute": base.get("action_execute"),
@@ -362,7 +396,7 @@ if ($changed) {
     def _status_from_schtasks(self) -> dict[str, Any] | None:
         repeat_status = self._query_schtasks_task(self.task_name)
         startup_status = self._query_schtasks_task(self.startup_task_name)
-        if repeat_status is None and startup_status is None:
+        if repeat_status is None or startup_status is None:
             return None
         return self._merge_task_statuses(repeat_status, startup_status)
 
@@ -398,7 +432,6 @@ if ($changed) {
 
         command = r"""
 $ErrorActionPreference = 'Stop'
-$taskName = '__TASK_NAME__'
 
 function Format-TaskDate($Value) {
     if ($null -eq $Value) { return $null }
@@ -412,80 +445,93 @@ function Format-TaskDate($Value) {
     }
 }
 
-$task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-if ($null -eq $task) {
+function Read-WorkerTask($taskName) {
+    $task = $allTasks | Where-Object { $_.TaskName -eq $taskName -and $_.TaskPath -eq '\' } | Select-Object -First 1
+    if ($null -eq $task) {
+        [pscustomobject]@{
+            available = $true
+            installed = $false
+            task_name = $taskName
+            state = 'missing'
+            enabled = $false
+            at_startup = $false
+            at_logon = $false
+            every_12_hours = $false
+            interval_hours = $null
+            triggers = @()
+            next_run_time = $null
+            last_run_time = $null
+            last_task_result = $null
+            action_execute = $null
+            action_arguments = $null
+        }
+        return
+    }
+
+    $info = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
+    $triggers = @()
+    $atStartup = $false
+    $atLogon = $false
+    $every12 = $false
+    $hours = $null
+
+    foreach ($trigger in @($task.Triggers)) {
+        $class = ''
+        $text = ''
+        $enabled = $true
+        $interval = ''
+        try { $class = [string]$trigger.CimClass.CimClassName } catch {}
+        try { $text = [string]$trigger } catch {}
+        try { $enabled = [bool]$trigger.Enabled } catch {}
+        try { $interval = [string]$trigger.Repetition.Interval } catch {}
+        if ($enabled -and $class -like '*BootTrigger*') { $atStartup = $true }
+        if ($enabled -and $class -like '*LogonTrigger*') { $atLogon = $true }
+        if ($enabled -and $interval -match '^PT(\d+)H$') {
+            if ($null -eq $hours -or $interval -eq 'PT12H') { $hours = [int]$Matches[1] }
+            if ($interval -eq 'PT12H') { $every12 = $true }
+        }
+        $triggers += [pscustomobject]@{
+            class = $class
+            enabled = $enabled
+            interval = $interval
+            text = $text
+        }
+    }
+
+    $action = @($task.Actions)[0]
     [pscustomobject]@{
         available = $true
-        installed = $false
+        installed = $true
         task_name = $taskName
-        state = 'missing'
-        enabled = $false
-        at_startup = $false
-        at_logon = $false
-        every_12_hours = $false
-        interval_hours = 12
-        triggers = @()
-        next_run_time = $null
-        last_run_time = $null
-        last_task_result = $null
-        action_execute = $null
-        action_arguments = $null
-    } | ConvertTo-Json -Depth 6 -Compress
-    exit 0
-}
-
-$info = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
-$triggers = @()
-$atStartup = $false
-$atLogon = $false
-$every12 = $false
-
-foreach ($trigger in @($task.Triggers)) {
-    $class = ''
-    $text = ''
-    $enabled = $true
-    $interval = ''
-    try { $class = [string]$trigger.CimClass.CimClassName } catch {}
-    try { $text = [string]$trigger } catch {}
-    try { $enabled = [bool]$trigger.Enabled } catch {}
-    try { $interval = [string]$trigger.Repetition.Interval } catch {}
-    if ($class -like '*BootTrigger*') { $atStartup = $true }
-    if ($class -like '*LogonTrigger*') { $atLogon = $true }
-    if ($interval -eq 'PT12H') { $every12 = $true }
-    $triggers += [pscustomobject]@{
-        class = $class
-        enabled = $enabled
-        interval = $interval
-        text = $text
+        state = [string]$task.State
+        enabled = ([string]$task.State -ne 'Disabled')
+        at_startup = $atStartup
+        at_logon = $atLogon
+        every_12_hours = $every12
+        interval_hours = $hours
+        triggers = $triggers
+        next_run_time = Format-TaskDate $info.NextRunTime
+        last_run_time = Format-TaskDate $info.LastRunTime
+        last_task_result = $info.LastTaskResult
+        action_execute = [string]$action.Execute
+        action_arguments = [string]$action.Arguments
     }
 }
 
-$action = @($task.Actions)[0]
+$allTasks = Get-ScheduledTask -TaskPath '\' -ErrorAction Stop
 [pscustomobject]@{
-    available = $true
-    installed = $true
-    task_name = $taskName
-    state = [string]$task.State
-    enabled = ([string]$task.State -ne 'Disabled')
-    at_startup = $atStartup
-    at_logon = $atLogon
-    every_12_hours = $every12
-    interval_hours = 12
-    triggers = $triggers
-    next_run_time = Format-TaskDate $info.NextRunTime
-    last_run_time = Format-TaskDate $info.LastRunTime
-    last_task_result = $info.LastTaskResult
-    action_execute = [string]$action.Execute
-    action_arguments = [string]$action.Arguments
-} | ConvertTo-Json -Depth 6 -Compress
+    repeat = Read-WorkerTask '__TASK_NAME__'
+    startup = Read-WorkerTask '__STARTUP_TASK_NAME__'
+} | ConvertTo-Json -Depth 8 -Compress
 """
         try:
             command = command.replace("__TASK_NAME__", self.task_name.replace("'", "''"))
+            command = command.replace("__STARTUP_TASK_NAME__", self.startup_task_name.replace("'", "''"))
             result = self.adapter._run_powershell_command(command)
             payload = (result.stdout or "").strip()
             data = json.loads(payload) if payload else {}
             if isinstance(data, dict):
-                return self.normalize_status(data)
+                return self.normalize_status(self._merge_task_statuses(data.get("repeat"), data.get("startup")))
         except Exception as exc:
             status = self._missing_status(state="error")
             status["error"] = str(exc)

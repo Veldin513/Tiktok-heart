@@ -17,6 +17,7 @@ from yara_app.notifications import notify_worker_result
 from yara_app.telegram_setup import parse_chat_ids
 
 logger = logging.getLogger(__name__)
+LONG_RUN_SECONDS = 2 * 60 * 60
 
 
 class LoginRequired(ValueError):
@@ -28,10 +29,22 @@ def targets_fingerprint(profile) -> str:
                                     sort_keys=True).encode()).hexdigest()
 
 
+def launch_revision(profile, messages, dry_run):
+    # Вместе с адресатами фиксируем текст и режим, видимые при создании кнопки.
+    data = [profile.key, targets_fingerprint(profile), messages['revision'], bool(dry_run)]
+    return hashlib.sha256(json.dumps(data).encode()).hexdigest()[:24]
+
+
+def cancellation_token(jobs):
+    return hashlib.sha256(json.dumps(sorted(j['id'] for j in jobs)).encode()).hexdigest()[:20]
+
+
 class WorkerQueue:
     def __init__(self, adapter):
         self.adapter = adapter
         self.path = adapter.control_dir / 'worker_queue.json'
+        # launch_lock защищает выбор следующей заявки и запуск процесса.
+        # dispatch_lock удерживает один диспетчер, в том числе пока он ждёт завершения процесса.
         self.launch_lock = adapter.control_dir / 'worker_launch'
         self.dispatch_lock = adapter.control_dir / 'worker_queue_dispatch'
 
@@ -78,11 +91,13 @@ class WorkerQueue:
             if profile:
                 current = {'profile': profile, 'label': labels.get(profile, profile),
                            'pid': worker.pid, 'started_at': worker.started_at}
-        return {'waiting': [{'profile': item['profile'], 'label': labels.get(item['profile'], item['profile']),
-                             'position': index + 1, 'created_at': item.get('created_at')}
+        return {'cancel_token': cancellation_token(data['waiting'] + data['awaiting_login']),
+                'resume_token': cancellation_token(data['waiting']) if data['waiting'] else '',
+                'waiting': [{'cancel_token': cancellation_token([item]), 'profile': item['profile'], 'label': labels.get(item['profile'], item['profile']),
+                             'id': item['id'], 'position': index + 1, 'created_at': item.get('created_at')}
                             for index, item in enumerate(data['waiting'])],
-                'awaiting_login': [{'profile': item['profile'], 'label': labels.get(item['profile'], item['profile']),
-                                    'created_at': item.get('created_at'),
+                'awaiting_login': [{'cancel_token': cancellation_token([item]), 'profile': item['profile'], 'label': labels.get(item['profile'], item['profile']),
+                                    'id': item['id'], 'created_at': item.get('created_at'),
                                     'can_resume': self.adapter.profile_login_confirmed(item['profile'])}
                                    for item in data['awaiting_login']],
                 'current': current, 'paused': bool(state.get('paused') or state.get('stop_requested'))}
@@ -91,6 +106,8 @@ class WorkerQueue:
         return next((item['position'] for item in self.snapshot()['waiting'] if item['profile'] == profile), None)
 
     def authorize(self, profile, actor):
+        # actor хранит ID инициатора из Telegram. Для локального запуска и расписания он равен None.
+        # К моменту выхода из очереди администратор мог отозвать доступ.
         if actor is not None:
             config = read_json(self.adapter.telegram_config_path, {})
             allowed = parse_chat_ids(config.get('allowed_chat_ids', []))
@@ -134,14 +151,20 @@ class WorkerQueue:
             'ignore_cooldown': ignore_cooldown,
             'dry_run': bool(self.adapter.get_control_state().get('dry_run')),
             'boot_force': str(os.getenv('WORKER_FORCE_SEND_ON_BOOT', '')).lower() in {'1', 'true', 'yes', 'on'},
+            'message_revision': self.adapter.get_profile_messages(profile.key)['revision'],
             'created_at': time.time(), 'fingerprint': targets_fingerprint(profile)})
         self.save(data)
         logger.info('Профиль %s добавлен в очередь: место %s', profile.key, len(data['waiting']))
         return len(data['waiting'])
 
-    def cancel(self, profile=None):
+    def cancel(self, profile=None, *, expected_token=None):
         with file_lock(self.launch_lock):
             data = self.read()
+            if expected_token is not None:
+                jobs = [job for job in data['waiting'] + data['awaiting_login']
+                        if profile is None or job['profile'] == profile]
+                if not jobs or cancellation_token(jobs) != expected_token:
+                    raise ValueError('Очередь уже изменилась. Откройте её заново.')
             removed = []
             for name in ('waiting', 'awaiting_login'):
                 removed.extend(item for item in data[name] if profile is None or item['profile'] == profile)
@@ -188,6 +211,8 @@ class WorkerQueue:
         self.authorize(profile.key, job.get('requester'))
         if targets_fingerprint(profile) != job['fingerprint']:
             raise ValueError('Получатели изменились. Нажмите запуск ещё раз, чтобы подтвердить новый список.')
+        if job.get('message_revision') != self.adapter.get_profile_messages(profile.key)['revision']:
+            raise ValueError('Текст изменился или заявка создана в старой версии. Проверьте текст и запустите заново.')
         if self.needs_login(profile.key):
             raise LoginRequired('Нужно войти в TikTok. Заявка сохранена; после входа нажмите «Запустить».')
         return profile
@@ -218,7 +243,7 @@ class WorkerQueue:
         with suppress(psutil.NoSuchProcess):
             # On Windows this blocks on a process handle, without periodic
             # queue checks. PID reuse cannot redirect an already opened handle.
-            psutil.Process(pid).wait()
+            psutil.Process(pid).wait(timeout=LONG_RUN_SECONDS)
 
     def run(self):
         with ExitStack() as lease:
@@ -229,6 +254,7 @@ class WorkerQueue:
             self._run_owned(lease)
 
     def _run_owned(self, lease):
+        warned_pid = None
         while True:
             failure = None
             awaiting_login = None
@@ -262,13 +288,13 @@ class WorkerQueue:
                             # Only pre-launch validation can put a job on hold.
                             # Once launch begins, an exception has an uncertain
                             # result and must never become a retryable login job.
-                            awaiting_login = str(exc)
+                            awaiting_login = str(exc) or 'Нужно войти в TikTok для этого профиля.'
                             data['current'] = None
                             data['awaiting_login'].append({**job, 'blocked_at': time.time()})
                             self.save(data)
                             pid = None
                         except Exception as exc:
-                            failure = str(exc)
+                            failure = str(exc) or 'Не удалось проверить заявку из очереди.'
                             pid = None
                         else:
                             try:
@@ -281,20 +307,29 @@ class WorkerQueue:
                                 self.save(data)
                                 logger.info('Начат запуск профиля %s из очереди', job['profile'])
                             except Exception as exc:
-                                failure = str(exc)
+                                failure = str(exc) or 'Не удалось запустить отправку из очереди.'
                                 pid = None
             if interrupted:
                 self._report_failed(interrupted, 'Результат прерванного запуска нужно проверить. Автоматического повтора нет.')
-            if awaiting_login:
+            if awaiting_login is not None:
                 self._report_failed(job, awaiting_login)
                 continue
-            if failure:
+            if failure is not None:
                 self._finish(job, 'failed', failure)
                 self._report_failed(job, failure)
                 continue
             if pid is None:
                 return
-            self.wait_for_process(pid)
+            # Ждём вне launch_lock, чтобы кнопки остановки и добавления в очередь оставались доступны.
+            try:
+                self.wait_for_process(pid)
+            except psutil.TimeoutExpired:
+                # Не завершаем процесс по одному PID и не повторяем неподтверждённую отправку.
+                if warned_pid != pid and self.adapter.get_worker_status().pid == pid:
+                    logger.warning('Отправка длится более двух часов. Проверьте процесс %s и очередь.', pid)
+                    warned_pid = pid
+                continue
+            warned_pid = None
             # A Windows Python launcher may have a runtime child with another
             # PID. Continue waiting until that worker, too, has really exited.
             if self.adapter.get_worker_status().running:

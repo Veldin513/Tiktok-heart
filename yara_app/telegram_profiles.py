@@ -6,9 +6,12 @@ import re
 import secrets
 import time
 
-from yara_app.fileio import read_json
+from yara_app.fileio import file_lock, read_json
 from yara_app.native_login import LOGIN_PENDING
 from yara_app.telegram_setup import TelegramSetup
+from yara_app.worker_queue import cancellation_token, launch_revision
+
+STOPPING_NOTICE = 'Дождитесь завершения остановки. Если ожидание затянулось, проверьте диагностику на компьютере.'
 
 
 def keyboard(rows):
@@ -16,7 +19,17 @@ def keyboard(rows):
 
 
 def profile_token(key: str) -> str:
+    # Короткий идентификатор для кнопок. Права проверяет _profile_by_token при нажатии.
     return hashlib.sha256(key.encode()).hexdigest()[:16]
+
+
+def target_token(target: dict) -> str:
+    return hashlib.sha256(repr((target['name'], target.get('url'))).encode()).hexdigest()[:10]
+
+
+def run_token(pid, started_at) -> str:
+    # Windows может повторно использовать тот же PID для следующего запуска.
+    return hashlib.sha256(repr((pid, started_at)).encode()).hexdigest()[:16]
 
 
 class PersonalProfileControls:
@@ -42,33 +55,45 @@ class PersonalProfileControls:
                                                       str(user.get('first_name') or ''))
         self.settings = self._load_settings()
 
-    def _send_id(self, chat_id: int) -> None:
+    def _send_id(self, chat_id: int, message_id=None) -> None:
         role = 'администратор' if self._is_admin(chat_id) else ('пользователь' if self._authorized(chat_id) else 'доступ не выдан')
         text = f'🆔 Ваш Telegram ID: {chat_id}\nПрава: {role}.'
         if not self._authorized(chat_id):
             text += '\nПередайте этот ID администратору приложения, чтобы получить доступ.'
-        self.api.send_message(chat_id, text, keyboard([[('🏠 Главное меню', 'nav:main')]]))
+        rows = [[('🏠 Главное меню', 'nav:main')]] if self._authorized(chat_id) else []
+        self._safe_edit_or_send(chat_id, text, keyboard(rows), message_id)
+
+    @staticmethod
+    def _admin_status(state, running, profiles) -> str:
+        active = next((p.label for p in profiles if p.key == state.get('active_profile')), 'не выбран')
+        activity = 'Проверка' if state.get('dry_run') else 'Отправка'
+        notice = STOPPING_NOTICE if state.get('stop_requested') else 'Остановка завершает текущий запуск. Общая пауза запрещает новые запуски.'
+        return ('Общее состояние\n'
+                f'{activity}: {"выполняется" if running else "не запущена"}\n'
+                f'Профиль общего расписания: {active}\n'
+                f'Режим: {"проверка" if state.get("dry_run") else "отправка"}\n'
+                f'Общая пауза: {"включена" if state.get("paused") else "выключена"}\n'
+                f'Профилей: {len(profiles)}\n\n'
+                f'{notice}')
 
     def _view_status(self, chat_id: int) -> str:
         if self._is_admin(chat_id):
-            state = self.adapter.get_control_state()
-            running = self.adapter.get_worker_status().running
-            profiles = self.adapter.get_profiles()
-            active = next((p.label for p in profiles if p.key == state.get('active_profile')), 'не выбран')
-            return ('Общее состояние\n'
-                    f'Отправка: {"выполняется" if running else "не запущена"}\n'
-                    f'Профиль общего расписания: {active}\n'
-                    f'Общая пауза: {"включена" if state.get("paused") else "выключена"}\n'
-                    f'Профилей: {len(profiles)}\n\n'
-                    'Для адресата, серии и входа откройте нужный профиль.')
+            return self._admin_status(self.adapter.get_control_state(), self.adapter.get_worker_status().running,
+                                      self.adapter.get_profiles())
         profiles = self._user_profiles(chat_id)
         if not profiles:
             return 'Ваш личный профиль ещё не создан. Отправьте /start.'
         lines = []
+        state = self.adapter.get_control_state()
+        if state.get('stop_requested'):
+            lines.append(STOPPING_NOTICE)
+        elif state.get('paused'):
+            lines.append('Запуски на общей паузе.')
+        activity = 'Проверка' if state.get('dry_run') else 'Отправка'
         for profile in profiles:
             status = self.adapter.get_profile_worker_status(profile.key)
             queue = self.adapter.queue_snapshot(profile.key)
-            lines.append(f'{profile.label}\nОтправка: {"выполняется" if status.running else "не запущена"}\n'
+            lines.append(f'{profile.label}\n{activity}: {"выполняется" if status.running else "не запущена"}\n'
                          f'Адресатов: {queue.get("target_count", 0)}; готовы: {queue.get("ready_count", 0)}')
         return '\n\n'.join(lines)
 
@@ -82,7 +107,7 @@ class PersonalProfileControls:
         self._clear_pending(chat_id)
         profiles = self._user_profiles(chat_id)
         if len(profiles) == 1 and not self._is_admin(chat_id):
-            self._send_profile_panel(chat_id, profiles[0], message_id)
+            self._send_profile_panel(chat_id, profiles[0], message_id, personal_home=True)
             return
         pages = max(1, (len(profiles) + 5) // 6)
         page = min(max(0, page), pages - 1)
@@ -95,73 +120,123 @@ class PersonalProfileControls:
         if pager:
             rows.append(pager)
         rows.append([('🆔 Мой ID', 'nav:myid'), ('⬅ Главное меню', 'nav:main')])
-        text = f'Выберите профиль · {page + 1}/{pages}:\nЗдесь настраиваются адресат, вход и отправка.' if profiles else 'Личный профиль ещё не создан. Отправьте /start.'
+        text = 'Выберите профиль' if profiles else 'Личный профиль ещё не создан. Отправьте /start.'
+        if pages > 1:
+            text += f' · {page + 1}/{pages}'
         self._safe_edit_or_send(chat_id, text, keyboard(rows), message_id)
 
-    def _send_profile_panel(self, chat_id: int, profile, message_id=None, notice: str = '', page: int = 0) -> None:
-        token = profile_token(profile.key)
-        targets = profile.raw.get('targets') if isinstance(profile.raw, dict) else None
-        targets = targets or []
+    def _send_profile_panel(self, chat_id: int, profile, message_id=None, notice: str = '', page: int = 0,
+                            *, personal_home=None) -> bool:
+        admin = self._is_admin(chat_id)
+        if personal_home is None:
+            personal_home = not admin and len(self._user_profiles(chat_id)) == 1
+        prefix = f'p:{profile_token(profile.key)}:'
+        targets = profile.raw.get('targets') or []
         lines = [notice, profile.label] if notice else [profile.label]
-        status = self.adapter.get_profile_worker_status(profile.key)
-        position = self.adapter.worker_queue().position(profile.key)
-        lines.append('▶ Отправка выполняется' if status.running else '⏹ Отправка не запущена')
-        if position:
-            lines.append(f'📋 Место в очереди: {position}')
-        held = next((item for item in self.adapter.worker_queue().snapshot().get('awaiting_login', [])
-                     if item['profile'] == profile.key), None)
-        if held:
-            lines.append('📋 Заявка сохранена. После входа нажмите «Запустить отправку»; остальные профили работают дальше.')
+        snapshot = self.adapter.worker_queue().snapshot()
+        current = snapshot.get('current') or {}
+        running = current.get('profile') == profile.key
+        waiting = next((i for i in snapshot['waiting'] if i['profile'] == profile.key), None)
+        held = next((i for i in snapshot['awaiting_login'] if i['profile'] == profile.key), None)
         pending_file = self.adapter._bot_profile_root(profile.key) / 'browser' / LOGIN_PENDING
-        pending_login = pending_file.exists()
-        pending_flow = (read_json(pending_file, {}) or {}).get('flow')
-        remote_login = pending_flow in {'telegram', 'desktop'}
-        confirmed = self.adapter.profile_login_confirmed(profile.key)
-        lines.append(('🔐 Завершите вход в приложении.' if pending_flow == 'desktop' else
-                      '🔐 Завершите вход в чате.' if remote_login else '🔐 Завершите вход на компьютере.') if pending_login else
-                     ('✅ Вход выполнен.' if confirmed else '🔐 Нужно войти в TikTok.'))
+        pending = pending_file.exists()
+        flow = (read_json(pending_file, {}) or {}).get('flow') if pending else None
+        confirmed = not pending and self.adapter.profile_login_confirmed(profile.key)
+        rows = []
+        if snapshot.get('error'):
+            lines.append(snapshot['error'])
+            worker = self.adapter.get_profile_worker_status(profile.key)
+            running = worker.running
+            current = {'pid': worker.pid, 'started_at': worker.started_at}
         if not profile.enabled:
             lines.append('⏸ Профиль отключён администратором.')
-        rows = []
-        rows.append([('✏ Мой текст', f'p:{token}:messages'), ('🕘 Последние отправки', f'p:{token}:history')])
+        state = self.adapter.get_control_state()
+        paused = bool(state.get('paused'))
+        stopping = bool(state.get('stop_requested'))
+        if running:
+            lines.append('▶ Идёт проверка' if state.get('dry_run') else '▶ Идёт отправка')
+            stop_label = '⏹ Остановить проверку' if state.get('dry_run') else '⏹ Остановить отправку'
+            rows.append([(stop_label, prefix + 'stop:' + run_token(current['pid'], current['started_at']))])
+        elif waiting:
+            lines.append(f'📋 Место в очереди: {waiting["position"]}')
+        elif held:
+            lines.append('Заявка сохранена. Вход подтверждён.' if confirmed else 'Заявка сохранена. Нужен вход.')
+        if stopping:
+            lines.append(STOPPING_NOTICE)
+        elif paused:
+            lines.append('Запуски на общей паузе.')
+        elif snapshot['paused'] and waiting and not snapshot.get('error'):
+            lines.append('Очередь остановлена.')
+        if pending:
+            location = {'desktop': 'в приложении', 'telegram': 'в чате'}.get(flow, 'на компьютере')
+            lines.append(f'Завершите вход {location}.')
+            if flow not in {'telegram', 'desktop'}:
+                rows.append([('Я вошёл — проверить', prefix + 'verify')])
+            rows.append([('Отменить вход', prefix + 'cancel_login')])
+        elif not confirmed and not running:
+            rows.append([('🔐 Войти в TikTok', prefix + 'login_info')])
+        elif confirmed and not (running or waiting or held):
+            lines.append('✓ Вход выполнен')
+        try:
+            messages = self.adapter.get_profile_messages(profile.key)
+        except (ValueError, OSError):
+            messages = None
+        if not running and not snapshot.get('error'):
+            if profile.raw.get('duplicate_targets'):
+                lines.append('Повторяется имя или ссылка адресата. Проверьте список перед запуском.')
+            elif not waiting and confirmed and targets and profile.enabled and not (paused or stopping) and messages and messages['count']:
+                revision = launch_revision(profile, messages, state.get('dry_run'))
+                label = '▶ Запустить проверку' if state.get('dry_run') else ('▶ Продолжить отправку' if held else '▶ Запустить отправку')
+                rows.append([(label, prefix + 'start:' + revision)])
+            if waiting or held:
+                rows.append([('Убрать из очереди', f'q:{profile_token(profile.key)}:cancel:{cancellation_token([waiting or held])}')])
+        if messages is None:
+            lines.append('Не удалось прочитать текст. Проверьте сообщения в приложении.')
+        elif messages['source'] == 'personal':
+            content = messages['text'].splitlines()[0] if messages['text'] else ''
+            preview = content[:70] + ('…' if len(content) > 70 else '')
+            lines.append(f'Текст: {preview}' if messages['count'] == 1 else f'Своих вариантов: {messages["count"]}')
+        else:
+            lines.append('Текст из общего набора' if messages['count'] else 'Добавьте текст сообщения.')
         pages = max(1, (len(targets) + 7) // 8)
         page = min(max(0, page), pages - 1)
+        if not targets:
+            rows.append([('＋ Добавить адресата', prefix + 'target:0')])
+        rows.append([('✏ Мой текст', prefix + 'messages'), ('🕘 История', prefix + 'history')])
         for index, target in enumerate(targets[page * 8:page * 8 + 8], start=page * 8):
             state = self.adapter.get_target_state(target['name'], profile.key)
-            lines.append(f'Адресат: {target.get("url") or target["name"]}; серия: {state["streak_count"]}')
-            rows.append([(f'👤 Изменить адресата {index + 1}', f'p:{token}:target:{index}'),
-                         (f'🔥 Серия {index + 1}', f'p:{token}:streak:{index}')])
-            fingerprint = hashlib.sha256(repr((target['name'], target.get('url'))).encode()).hexdigest()[:10]
-            rows.append([(f'Удалить адресата {index + 1}', f'p:{token}:remove:{index}:{fingerprint}')])
+            label = (target.get('url') or target['name']).rstrip('/').split('/')[-1]
+            number = f'{index + 1}. ' if len(targets) > 1 else ''
+            lines.append(f'{number}{label} · 🔥 {state["streak_count"]}')
+            suffix = f':{index}:{target_token(target)}'
+            rows.append([(f'Изменить {index + 1}' if number else 'Изменить', prefix + 'target' + suffix),
+                         (f'🔥 Серия {index + 1}' if number else '🔥 Серия', prefix + 'streak' + suffix),
+                         (f'Удалить {index + 1}' if number else 'Удалить', prefix + 'remove' + suffix)])
         pager = []
         if page:
-            pager.append(('⬅ Адресаты', f'p:{token}:open:{page - 1}'))
+            pager.append(('⬅ Адресаты', prefix + f'open:{page - 1}'))
         if page + 1 < pages:
-            pager.append(('Адресаты ➡', f'p:{token}:open:{page + 1}'))
+            pager.append(('Адресаты ➡', prefix + f'open:{page + 1}'))
         if pager:
             rows.append(pager)
-        if not targets:
-            lines.append('Адресат пока не настроен.')
-            rows.append([('👤 Настроить адресата', f'p:{token}:target:0')])
-        if remote_login:
-            rows.append([('Отменить вход', f'p:{token}:cancel_login')])
-        elif pending_login:
-            rows += [[('✅ Я вошёл — проверить', f'p:{token}:verify')],
-                     [('↩ Отменить вход', f'p:{token}:cancel_login')]]
-        elif not confirmed:
-            rows.append([('🔐 Войти', f'p:{token}:login_info')])
+        if targets:
+            rows.append([('＋ Добавить адресата', prefix + 'add')])
+        if admin:
+            toggle = ('Отключить профиль', prefix + 'disable') if profile.enabled else ('Включить профиль', prefix + 'enable')
+            if profile.active:
+                lines.append('📅 Выбран для расписания')
+                rows.append([toggle])
+            else:
+                rows.append([toggle, ('📅 Для расписания', prefix + 'activate')])
+        tools = [('📋 Очередь', 'nav:queue'), ('Обновить', prefix + f'open:{page}')]
+        if confirmed:
+            tools.insert(0, ('Вход', prefix + 'login_info'))
+        rows.append(tools)
+        if personal_home:
+            rows.append([('📊 Статус', 'nav:status'), ('🆔 Мой ID', 'nav:myid'), ('Помощь', 'nav:help')])
         else:
-            rows.append([('🔐 Настройки входа', f'p:{token}:login_info')])
-        rows += [
-            [('Убрать из очереди', f'p:{token}:stop')] if (position or held and not held['can_resume']) and not status.running else
-            [('⏹ Остановить отправку', f'p:{token}:stop')] if status.running else
-            [('▶ Запустить отправку', f'p:{token}:start')],
-            [('♻ Обновить профиль', f'p:{token}:open'), ('⬅ Профили', 'nav:recipients')],
-        ]
-        if self._is_admin(chat_id):
-            rows.insert(-1, [('⏸ Отключить профиль' if profile.enabled else '▶ Включить профиль', f'p:{token}:enabled'),
-                             ('📅 Для расписания', f'p:{token}:activate')])
-        self._safe_edit_or_send(chat_id, '\n'.join(lines), keyboard(rows), message_id)
+            rows.append([('⬅ Профили', 'nav:recipients'), ('Главное меню', 'nav:main')])
+        return self._safe_edit_or_send(chat_id, '\n'.join(lines), keyboard(rows), message_id, home=personal_home) and running
 
     def _handle_profile_callback(self, chat_id: int, message_id: int, data: str) -> None:
         parts = data.split(':')
@@ -178,14 +253,21 @@ class PersonalProfileControls:
             self.pending_profile_inputs[chat_id] = {'profile': profile.key, 'action': 'messages',
                 'revision': messages['revision'], 'created_at': time.time()}
             source = 'свой текст' if messages['source'] == 'personal' else 'общий набор'
-            self._safe_edit_or_send(chat_id, f'{profile.label}\nСейчас: {source}.\n'
-                'Пришлите свой текст. Для нескольких вариантов — каждое сообщение с новой строки.\n'
-                'Изменится только этот профиль.', keyboard([
-                    [('Использовать общий набор', f'p:{parts[1]}:shared_messages')],
-                    [('↩ Отмена', 'input:cancel')]]), message_id)
+            preview = messages['text'][:600] + ('…' if len(messages['text']) > 600 else '')
+            if messages['source'] != 'personal' and not self._is_admin(chat_id):
+                preview = f'Вариантов: {messages["count"]}'
+            rows = []
+            if messages['source'] == 'personal':
+                rows.append([('Вернуть общий набор', f'p:{parts[1]}:shared_messages:{messages["revision"][:12]}')])
+            rows.append([('↩ Отмена', 'input:cancel')])
+            self._safe_edit_or_send(chat_id, f'{profile.label} · {source}\n{preview or "Текста пока нет."}\n\n'
+                'Пришлите новый текст для этого профиля. Каждый вариант пишите с новой строки.',
+                keyboard(rows), message_id)
             return
         if action == 'shared_messages':
             current = self.adapter.get_profile_messages(profile.key)
+            if len(parts) != 4 or parts[3] != current['revision'][:12]:
+                raise ValueError('Текст изменился. Откройте «Мой текст» заново.')
             self.adapter.save_profile_messages(profile.key, use_shared=True, expected_revision=current['revision'])
             self._send_profile_panel(chat_id, profile, message_id, notice='✅ Используется общий набор сообщений.')
             return
@@ -213,7 +295,7 @@ class PersonalProfileControls:
             if index >= len(targets):
                 raise ValueError('Адресат уже удалён. Обновите профиль.')
             target = targets[index]
-            fingerprint = hashlib.sha256(repr((target['name'], target.get('url'))).encode()).hexdigest()[:10]
+            fingerprint = target_token(target)
             if fingerprint != parts[4]:
                 raise ValueError('Адресат изменён. Откройте профиль заново.')
             if action == 'remove':
@@ -225,24 +307,31 @@ class PersonalProfileControls:
             profile = next(p for p in self.adapter.get_profiles() if p.key == profile.key)
             self._send_profile_panel(chat_id, profile, message_id, notice='✅ Адресат удалён.')
             return
-        if action in {'target', 'streak'}:
-            if len(parts) != 4 or not parts[3].isdigit():
-                raise ValueError('Кнопка устарела. Откройте профиль заново.')
-            index = int(parts[3])
+        if action in {'add', 'target', 'streak'}:
             targets = profile.raw.get('targets') or []
-            if index < 0 or index >= max(1, len(targets)) or (action == 'streak' and not targets):
-                raise ValueError('Адресат не найден. Обновите профиль.')
-            target = targets[index] if targets else None
+            index = len(targets)
+            target = None
+            if action != 'add':
+                if len(parts) not in {4, 5} or not parts[3].isdigit():
+                    raise ValueError('Откройте профиль заново.')
+                index = int(parts[3])
+                if index >= len(targets) and (targets or index or action == 'streak' or len(parts) == 5):
+                    raise ValueError('Адресат не найден. Обновите профиль.')
+                target = targets[index] if targets else None
+                if target and (len(parts) != 5 or parts[4] != target_token(target)):
+                    raise ValueError('Список изменился. Откройте профиль заново.')
             self.pending_profile_inputs[chat_id] = {'profile': profile.key, 'action': action, 'index': index,
                 'name': target['name'] if target else None, 'url': target.get('url') if target else None, 'created_at': time.time()}
-            prompt = ('Напишите ник адресата, например @username, или ссылку https://www.tiktok.com/@username.\n'
-                      'При смене человека его серия начнётся с нуля; прежняя история сохранится отдельно.'
-                      if action == 'target' else 'Сколько дней в серии? Напишите число, например 317. Допустимо от 0 до 1000000.')
+            prompt = 'Пришлите @ник или ссылку на профиль TikTok.'
+            if target:
+                who = target.get('url') or target['name']
+                prompt = (f'{who}\nСколько дней в серии? Напишите число.' if action == 'streak' else
+                          f'Кто заменит {who}?\n{prompt}\nУ нового адресата серия начнётся с нуля.')
             self._safe_edit_or_send(chat_id, profile.label + '\n\n' + prompt,
                                     keyboard([[('↩ Отмена', 'input:cancel')]]), message_id)
             return
         if action == 'login_info':
-            self._safe_edit_or_send(chat_id, 'Как войти в TikTok?', keyboard([
+            self._safe_edit_or_send(chat_id, 'Как войти в TikTok?\nДля QR-кода понадобится второй экран.', keyboard([
                     [('📱 По QR-коду', f'p:{parts[1]}:login_qr')],
                     [('🔑 По логину и паролю', f'p:{parts[1]}:login_password')],
                     [('На компьютере', f'p:{parts[1]}:login')],
@@ -253,13 +342,37 @@ class PersonalProfileControls:
             self.api.send_message(chat_id, 'Открываем вход…')
             return
         if action == 'start':
-            result = self.adapter.start_profile_worker(profile.key, ignore_cooldown=True, requester_id=chat_id)
+            # Проверка и запуск под одной блокировкой исключают смену адресата между ними.
+            with file_lock(self.adapter.control_dir / 'worker_launch'):
+                profile = self._profile_by_token(chat_id, parts[1])
+                state = self.adapter.get_control_state()
+                if state.get('stop_requested'):
+                    raise ValueError(STOPPING_NOTICE)
+                if state.get('paused'):
+                    raise ValueError('Запуски на общей паузе.')
+                messages = self.adapter.get_profile_messages(profile.key)
+                revision = launch_revision(profile, messages, state.get('dry_run'))
+                if (len(parts) != 4 or parts[3] != revision or not messages['count'] or not profile.raw.get('targets')
+                        or not profile.enabled or profile.raw.get('duplicate_targets')):
+                    raise ValueError('Кнопка устарела. Откройте /start и проверьте адресата и текст.')
+                if not self.adapter.profile_login_confirmed(profile.key):
+                    raise ValueError('Сначала подтвердите вход в TikTok для этого профиля.')
+                result = self.adapter.start_profile_worker(profile.key, ignore_cooldown=True, requester_id=chat_id)
+            activity = 'Проверка' if state.get('dry_run') else 'Отправка'
             text = (f'📋 Добавлено в очередь. Ваше место: {result.queue_position}. Запуск начнётся автоматически.'
-                    if getattr(result, 'queued', False) else '▶ Отправка запущена. Итог придёт сюда после завершения.'
-                    if result.running else '⚠ Отправка не запущена. Проверьте журнал в приложении.')
+                    if getattr(result, 'queued', False) else f'▶ {activity} запущена. Итог придёт сюда после завершения.'
+                    if result.running else f'⚠ {activity} не запущена. Проверьте журнал в приложении.')
         elif action == 'stop':
-            self.adapter.stop_profile_worker(profile.key)
-            text = '⏹ Отправка этого профиля остановлена или убрана из очереди.'
+            with file_lock(self.adapter.control_dir / 'worker_launch'):
+                worker = self.adapter.get_profile_worker_status(profile.key)
+                if not worker.running or parts[3:] != [run_token(worker.pid, worker.started_at)]:
+                    raise ValueError('Кнопка устарела. Откройте профиль заново.')
+                result = self.adapter.stop_profile_worker(profile.key)
+            checking = self.adapter.get_control_state().get('dry_run')
+            if result.running:
+                text = 'Останавливаем проверку…' if checking else 'Останавливаем отправку…'
+            else:
+                text = '⏹ Проверка остановлена. Расписание сохранено.' if checking else '⏹ Отправка остановлена. Расписание сохранено.'
         elif action == 'login':
             self.login.cancel(chat_id)
             if self.login.for_profile(profile.key):
@@ -277,11 +390,14 @@ class PersonalProfileControls:
             else:
                 self.adapter.cancel_dedicated_login(profile.key)
             text = 'Незавершённый вход отменён.'
-        elif action in {'enabled', 'activate'}:
+        elif action in {'enabled', 'enable', 'disable', 'activate'}:
             if not self._is_admin(chat_id):
                 raise PermissionError('Эта настройка доступна только администратору.')
             if action == 'enabled':
-                profile = self.adapter.toggle_profile_key(profile.key)
+                text = 'Меню обновилось. Проверьте состояние профиля и выберите действие.'
+            elif action != 'activate':
+                if profile.enabled != (action == 'enable'):
+                    profile = self.adapter.toggle_profile_key(profile.key)
                 text = 'Профиль включён.' if profile.enabled else 'Профиль отключён.'
             else:
                 self.adapter.set_active_profile_key(profile.key)
@@ -289,47 +405,62 @@ class PersonalProfileControls:
         else:
             raise ValueError('Неизвестная кнопка. Обновите профиль.')
         profile = next(item for item in self.adapter.get_profiles() if item.key == profile.key)
-        self._send_profile_panel(chat_id, profile, message_id, notice=text)
+        if self._send_profile_panel(chat_id, profile, message_id, notice=text) and action == 'start':
+            self._watch_launch_panel(chat_id, message_id, result, profile.key)
 
     def _send_worker_queue(self, chat_id: int, message_id=None, notice=''):
         snapshot = self.adapter.worker_queue().snapshot()
+        state = self.adapter.get_control_state()
         lines = [notice, '📋 Очередь отправки'] if notice else ['📋 Очередь отправки']
         rows = []
         if snapshot.get('error'):
             lines.append(snapshot['error'])
-        if snapshot.get('paused'):
+        current = snapshot.get('current')
+        if current and self._can_access_profile(chat_id, current['profile']):
+            activity = 'Сейчас проверяется' if state.get('dry_run') else 'Сейчас отправляет'
+            lines.append(f"{activity}: {current['label']}")
+            label = 'Текущая проверка' if state.get('dry_run') else 'Текущая отправка'
+            rows.append([(label, f'p:{profile_token(current["profile"])}:open')])
+        if state.get('stop_requested'):
+            lines.append(STOPPING_NOTICE)
+        elif state.get('paused'):
             lines.append('Очередь на общей паузе.')
         visible = [item for item in snapshot['waiting'] if self._can_access_profile(chat_id, item['profile'])]
         for item in visible[:30]:
             lines.append(f'{item["position"]}. {item["label"]}')
-            rows.append([(f'Отменить: {item["label"][:35]}', f'q:{profile_token(item["profile"])}:cancel')])
+            rows.append([(f'Отменить: {item["label"][:35]}', f'q:{profile_token(item["profile"])}:cancel:{cancellation_token([item])}')])
         held = [item for item in snapshot.get('awaiting_login', []) if self._can_access_profile(chat_id, item['profile'])]
         for item in held[:30]:
-            lines.append(f'{item["label"]}: {"можно продолжить" if item["can_resume"] else "нужен вход"}. Заявка сохранена.')
+            lines.append(f'{item["label"]}: {"вход подтверждён" if item["can_resume"] else "нужен вход"}. Заявка сохранена.')
             rows.append([(f'Открыть: {item["label"][:35]}', f'p:{profile_token(item["profile"])}:open'),
-                         ('Отменить', f'q:{profile_token(item["profile"])}:cancel')])
-        if not visible and not held:
+                         ('Отменить', f'q:{profile_token(item["profile"])}:cancel:{cancellation_token([item])}')])
+        if not visible and not held and not snapshot.get('error'):
             lines.append('Ваших ожидающих запусков нет.' if not self._is_admin(chat_id) else 'Ожидающих запусков нет.')
-        lines.append('Профили запускаются по очереди. Повторные нажатия не добавляют копий.')
-        if self._is_admin(chat_id):
-            rows += [[('Отменить все ожидающие', 'q:all:cancel')], [('Продолжить очередь', 'q:resume:run')]]
+        if visible:
+            lines.append('Профили запускаются по очереди. Повторное нажатие не создаёт копию.')
+        if self._is_admin(chat_id) and (visible or held):
+            if not state.get('stop_requested') and not snapshot.get('error'):
+                if state.get('paused'):
+                    rows.append([('Управление паузой', 'nav:control')])
+                elif visible and not current and not snapshot.get('paused') and snapshot.get('resume_token'):
+                    rows.append([('Продолжить очередь', f'q:resume:run:{snapshot["resume_token"]}')])
+            rows.append([('Отменить все ожидающие', f'q:all:cancel:{cancellation_token(visible + held)}')])
         rows.append([('Обновить', 'nav:queue'), ('Главное меню', 'nav:main')])
         self._safe_edit_or_send(chat_id, '\n'.join(lines), keyboard(rows), message_id)
 
     def _handle_worker_queue_callback(self, chat_id, message_id, data):
         parts = data.split(':')
-        if len(parts) != 3:
+        if len(parts) not in (3, 4):
             raise ValueError('Кнопка устарела. Откройте очередь заново.')
+        token = parts[3] if len(parts) == 4 else ''
         if parts[1] in {'all', 'resume'}:
             if not self._is_admin(chat_id):
                 raise PermissionError('Это действие доступно только администратору.')
             if parts[1] == 'all' and parts[2] == 'cancel':
-                self.adapter.worker_queue().cancel()
-                text = 'Ожидающие запуски отменены. Текущая отправка продолжается.'
+                self.adapter.worker_queue().cancel(expected_token=token)
+                text = 'Ожидающие запуски отменены.'
             elif parts[1] == 'resume' and parts[2] == 'run':
-                if self.adapter.get_control_state().get('paused'):
-                    raise ValueError('Сначала снимите общую паузу в управлении.')
-                if not self.adapter.resume_worker_queue():
+                if not self.adapter.resume_displayed_queue(token):
                     raise ValueError('Не удалось запустить очередь. Обновите приложение на компьютере.')
                 text = 'Очередь продолжена.'
             else:
@@ -338,8 +469,8 @@ class PersonalProfileControls:
             profile = self._profile_by_token(chat_id, parts[1])
             if parts[2] != 'cancel':
                 raise ValueError('Кнопка устарела.')
-            self.adapter.worker_queue().cancel(profile.key)
-            text = 'Ожидающий запуск отменён.'
+            removed = self.adapter.worker_queue().cancel(profile.key, expected_token=token)
+            text = 'Ожидающий запуск отменён.' if removed else 'Заявка уже вышла из очереди.'
         self._send_worker_queue(chat_id, message_id, text)
 
     def _handle_profile_input(self, chat_id: int, text: str) -> bool:
@@ -355,7 +486,7 @@ class PersonalProfileControls:
             self.pending_profile_inputs.pop(chat_id, None)
             raise PermissionError('Доступ к этому профилю отозван.')
         if self.adapter.get_profile_worker_status(profile.key).running:
-            raise ValueError('Сначала остановите worker этого профиля.')
+            raise ValueError('Дождитесь окончания отправки и повторите ввод.')
         if pending['action'] == 'messages':
             self.adapter.save_profile_messages(profile.key, text, expected_revision=pending['revision'])
             message = 'Свой текст сохранён.'
@@ -370,6 +501,9 @@ class PersonalProfileControls:
             message = 'Серия сохранена.'
         else:
             if pending['name'] is None:
+                if pending['action'] == 'target' and profile.raw.get('targets'):
+                    self.pending_profile_inputs.pop(chat_id, None)
+                    raise ValueError('Адресат уже добавлен. Откройте профиль заново.')
                 normalized = text.strip().rstrip('/').split('@')[-1]
                 self.adapter.add_target(profile.key, normalized, text)
             else:
