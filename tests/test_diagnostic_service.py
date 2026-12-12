@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 import threading
+import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from yara_app.auth_flow import record_session_validation
 from yara_app.diagnostic_service import DiagnosticService
 from yara_app.fileio import atomic_write_text, read_json
 from yara_app.project_adapter import ProjectAdapter
+from yara_app.worker_queue import targets_fingerprint
 
 
 @pytest.fixture
@@ -89,19 +91,85 @@ def test_queue_and_cooldown_explain_skip_without_starting(diagnostic_app, monkey
     service = DiagnosticService(adapter)
     monkeypatch.setattr(adapter, 'get_target_state', lambda *_a, **_kw: {
         'ready': False, 'cooldown_left_s': 90, 'next_send_at_text': '2026-12-12 21:00:00'})
-    entry = {'id': 'job', 'profile': 'beta', 'fingerprint': 'f', 'ignore_cooldown': False,
+    profile = next(p for p in adapter.get_profiles() if p.key == 'beta')
+    entry = {'id': 'job', 'profile': 'beta', 'fingerprint': targets_fingerprint(profile), 'ignore_cooldown': False,
+             'message_revision': adapter.get_profile_messages('beta')['revision'],
              'boot_force': False, 'dry_run': False}
     path = adapter.worker_queue().path
     atomic_write_text(path, json.dumps({'waiting': [], 'history': [], 'awaiting_login': [entry]}))
     before = path.read_bytes()
     beta = checks(service.collect('beta'))
     assert beta['queue']['status'] == 'warning' and 'продолжить' in beta['queue']['state']
-    assert beta['timing']['status'] == 'warning' and '21:00:00' in beta['timing']['details']
+    assert beta['timing']['status'] == 'info' and '21:00:00' in beta['timing']['details']
+    assert beta['timing']['reason'] == 'cooldown'
     assert not beta['timing']['blocking']
     assert checks(service.collect('alpha'))['queue']['status'] == 'ok'
     monkeypatch.setattr(adapter, 'profile_login_confirmed', lambda _key: False)
     assert checks(service.collect('beta'))['queue']['action'] == 'browser'
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(('field', 'value', 'description'), [
+    ('dry_run', True, 'режим запуска'),
+    ('fingerprint', 'obsolete', 'адресаты'),
+    ('message_revision', 'obsolete', 'набор сообщений'),
+    ('requester', 471011, 'права доступа'),
+])
+def test_stale_queue_job_matches_worker_validation_without_changing_anything(
+        diagnostic_app, monkeypatch, field, value, description):
+    adapter = diagnostic_app
+    profile = next(p for p in adapter.get_profiles() if p.key == 'beta')
+    queue = adapter.worker_queue()
+    item = {'id': 'job', 'profile': 'beta', 'fingerprint': targets_fingerprint(profile),
+            'message_revision': adapter.get_profile_messages('beta')['revision'],
+            'ignore_cooldown': False, 'boot_force': False, 'dry_run': False}
+    item[field] = value
+    queue.save({'waiting': [], 'history': [], 'awaiting_login': [item]})
+    with pytest.raises((ValueError, PermissionError)):
+        queue._validate(item)
+    before = queue.path.read_bytes()
+    monkeypatch.setattr(adapter, 'ensure_runtime_files', lambda: pytest.fail('must not create defaults'))
+    report = DiagnosticService(adapter).collect('beta')
+    entry = checks(report)['queue']
+    assert entry['state'] == 'Заявка устарела' and entry['blocking']
+    assert description in entry['details'] and entry['action'] == 'profiles'
+    assert '471011' not in json.dumps(report)
+    assert queue.path.read_bytes() == before
+
+
+def test_attempt_separates_tiktok_confirmations_from_telegram_and_current_blockers(diagnostic_app):
+    path = diagnostic_app._bot_profile_root('beta') / 'artifacts' / 'run_summary.json'
+    path.parent.mkdir(exist_ok=True)
+    atomic_write_text(path, json.dumps({
+        'status': 'partial', 'total_targets': 3, 'success_count': 1, 'failed_count': 1, 'skipped_count': 1,
+        'notification': {'ok': False, 'sent_count': 2, 'failed_count': 1,
+                         'photos': {'sent_count': 1, 'failed_count': 2}, 'extra': 'private report'},
+        'results': [{'success': True, 'confirmation': 'server_ack', 'message': 'private text'},
+                    {'success': False, 'skipped': True, 'reason': 'cooldown'},
+                    {'success': False, 'reason': 'chat_not_ready'}],
+    }))
+    report = DiagnosticService(diagnostic_app).collect('beta')
+    delivery = checks(report)['delivery']
+    assert delivery['outcome'] == 'partial'
+    assert '1 из 3' in delivery['details'] and 'Ошибок: 1' in delivery['details']
+    assert '2 из 3' in delivery['notification'] and 'Фото · доставлено 1 из 3' in delivery['notification']
+    assert not delivery['blocking'] and report['status'] == 'ok'
+    assert 'private' not in json.dumps(report)
+
+
+@pytest.mark.parametrize(('stored', 'expected'), [
+    ('{broken', 'Итог не удалось прочитать'),
+    ('{"status": "running"}', 'незавершённая запись'),
+    ('{"status": "success", "success_count": 1}', 'Не удалось подтвердить отправку'),
+])
+def test_missing_proof_of_delivery_does_not_appear_as_idle_or_success(diagnostic_app, stored, expected):
+    path = diagnostic_app._bot_profile_root('beta') / 'artifacts' / 'run_state.json'
+    path.parent.mkdir(exist_ok=True)
+    atomic_write_text(path, stored)
+    entry = checks(DiagnosticService(diagnostic_app).collect('beta'))['delivery']
+    assert entry['outcome'] == 'unknown'
+    assert expected in entry['state'] and 'чат' in entry['details']
+    assert path.read_text() == stored
 
 
 def test_unconfirmed_delivery_and_broken_history_remain_separate(diagnostic_app, monkeypatch):
@@ -216,6 +284,70 @@ def test_real_readonly_self_test_uses_existing_launcher_without_changing_profile
     assert config == adapter.control_state_path.read_bytes()
     assert before == {p: p.read_bytes() for p in (adapter.base_dir / 'profiles').rglob('*') if p.is_file()}
     assert not (adapter.base_dir / 'yara_app/__pycache__').exists()
+
+
+def test_real_self_test_during_normal_cooldown_does_not_report_a_problem(diagnostic_app, monkeypatch):
+    adapter = diagnostic_app
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.setenv('PYTHONPATH', str(root))
+    starter = adapter.base_dir / 'scripts/start_worker_once.py'
+    starter.parent.mkdir()
+    shutil.copy2(root / 'scripts/start_worker_once.py', starter)
+    last = adapter._iter_target_state_paths('beta_friend', 'beta')['last_send'][0]
+    atomic_write_text(last, str(time.time() - 10))
+    before = last.read_bytes()
+    service = DiagnosticService(adapter)
+    report = service.run('beta', self_test=True)
+    for data in (report, service.history()[0]):
+        assert data['warnings'] == data['unknown'] == data['blockers'] == 0
+        assert data['status'] == 'ok' and 'Замечаний' not in data['summary']
+        assert data['self_test']['ok'] and data['self_test']['reason'] == 'passed'
+        timing = checks(data)['timing']
+        assert timing['status'] == 'info' and timing['reason'] == 'cooldown'
+        assert timing['next_send_at'] > time.time() and timing['next_send_at_text'] in timing['details']
+        assert checks(data['self_test'])['timing']['next_send_at'] == timing['next_send_at']
+    assert last.read_bytes() == before
+
+
+@pytest.mark.parametrize(('probe', 'reason', 'word'), [
+    ({'error': 'Starter not found: /private/path'}, 'missing_starter', 'start_worker_once.py'),
+    ({'error': 'Self-test timed out after 90 seconds'}, 'timeout', 'ожидания'),
+    ({'exit_code': 0, 'stdout': 'private/path'}, 'invalid_output', 'без читаемого отчёта'),
+    ({'exit_code': 12, 'stderr': 'private/path'}, 'process_exit', 'кодом 12'),
+    ({'exit_code': 2, 'report': {'checks': [{'essential': True, 'blocking': True, 'title': 'Вход в TikTok'}]}},
+     'required_checks', 'Вход в TikTok'),
+    ({'ok': True, 'exit_code': 0, 'report': {'profile_key': 'alpha', 'checks': [{'title': 'private/path'}]}},
+     'profile_mismatch', 'другой профиль'),
+])
+def test_failed_self_test_explains_the_process_not_unrelated_warnings(diagnostic_app, monkeypatch, probe, reason, word):
+    # A disabled schedule is an unrelated issue, not the cause of the process failure.
+    monkeypatch.setattr(diagnostic_app, 'get_worker_schedule_status_cached',
+                        lambda **_kwargs: {'installed': True, 'enabled': False})
+    monkeypatch.setattr(diagnostic_app, 'worker_starter_self_test', lambda **_kwargs: probe)
+    service = DiagnosticService(diagnostic_app)
+    report = service.run('beta', self_test=True)
+    assert report['warnings'] == 1
+    assert report['self_test']['reason'] == reason and not report['self_test']['ok']
+    assert word in report['summary'] and 'Замечаний' not in report['summary']
+    assert service.history()[0]['summary'] == report['summary']
+    assert 'private/path' not in json.dumps(report)
+
+
+def test_diagnostic_self_test_keeps_json_separate_from_console_output(diagnostic_app, monkeypatch, capsys):
+    from scripts import start_worker_once as starter
+
+    def collect(self, profile_key, *, include_schedule):
+        print('diagnostic library message')
+        return {'profile_key': profile_key,
+                'checks': [{'essential': True, 'blocking': False, 'status': 'info', 'reason': 'cooldown'}]}
+
+    monkeypatch.setattr(starter, 'PROJECT_ROOT', diagnostic_app.base_dir)
+    monkeypatch.setattr(starter, 'configure_stdio', lambda: None)
+    monkeypatch.setattr(starter.sys, 'argv', ['starter', '--self-test', '--diagnostic-only', '--no-browser', '--profile=beta'])
+    monkeypatch.setattr(DiagnosticService, 'collect', collect)
+    assert starter.main() == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)['ok'] and 'diagnostic library message' in output.err
 
 
 def test_compact_home_does_not_load_history_or_full_message_text(diagnostic_app, monkeypatch):

@@ -71,6 +71,7 @@
 
 #view-browser .browser-selection .select { padding: 9px 12px; }
 #view-browser #dedicated-login-open { margin-top: 12px; }
+#dedicated-login-result[aria-busy="true"] { color: var(--blue); font-weight: 600; }
 #view-browser .browser-login .btn { padding: 10px 12px; }
 #view-browser .browser-login .profile-form { margin-top: 12px; }
 #view-browser .browser-tools { padding-block: 0; }
@@ -158,6 +159,13 @@
 #view-services .setting-toggle { min-width: 0; }
 #view-services .setting-toggle:has(input:checked) { background: var(--blue-soft); border-color: var(--blue-line); }
 #view-services .setting-toggle input { accent-color: var(--blue); }
+#view-services .setting-toggle:has(input:disabled) {
+  cursor: default;
+  color: var(--muted);
+  background: var(--surface-muted);
+  border-color: var(--line);
+}
+#view-services .setting-toggle:has(input:disabled) strong { color: var(--muted); }
 #maintenance-result:empty { display: none; }
 
 @container (max-width: 680px) {
@@ -179,4 +187,11 @@
   #view-browser .kv { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   #view-browser .kv dd { margin-bottom: 8px; }
   .settings-stack .button-grid .btn { width: 100%; }
+}
+#view-protection #protection-recovery-warning {
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-radius: 8px;
+  padding: 10px 12px;
+  overflow-wrap: anywhere;
 }

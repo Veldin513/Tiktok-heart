@@ -81,6 +81,7 @@
 .profile-layout .target-top > div:first-child { flex: 1 1 155px; }
 .profile-layout .target-actions { align-items: center; }
 .target-actions label { font-size: 13px; color: var(--muted); }
+.target-actions .streak-draft { font-size: 12px; color: var(--amber); font-weight: 600; }
 .profile-layout .mini-input { width: 76px; margin-left: 4px; }
 .target-links { justify-content: space-between; gap: 0 6px; margin: 4px -6px -6px; }
 .target-links [data-remove-target] { color: var(--red); }

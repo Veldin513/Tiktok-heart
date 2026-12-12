@@ -30,7 +30,7 @@ TikTok Heart is a Windows desktop control app for a local TikTok worker. It keep
 ### 2.2 Highlights
 
 - The home screen separates a one-off run from the scheduled profile. A quick skip releases the run controls even with automatic refresh disabled.
-- Diagnostics lists blockers first and shows the selected profile's history. In advanced mode use Ctrl+8 to view the profile logs, queue or Windows scheduler.
+- Diagnostics lists blockers first and shows the selected profile's history. Ctrl+8 opens the journal in advanced mode. Ctrl+L focuses journal search. Ctrl+R and F5 refresh the current view without starting a worker.
 
 - Scheduled runs verify the worker script and process creation time; reused Windows PIDs no longer block a run.
 - Worker locks recover after reboot, and completed workers clear their saved PID.
@@ -215,7 +215,7 @@ TikTok Heart - Windows-приложение для локального TikTok w
 ### Что нового в 2.2
 
 - На главной разовый запуск отделён от расписания. После быстрого пропуска кнопка запуска снова доступна даже при выключенном автообновлении.
-- Диагностика показывает препятствия для запуска и историю выбранного профиля. В расширенном режиме по Ctrl+8 доступны журналы профиля, очереди и планировщика Windows. [Как найти записи о запуске](INSTALL.md#как-найти-записи-о-запуске).
+- Диагностика показывает препятствия для запуска и историю выбранного профиля. Ctrl+8 открывает журнал в расширенном режиме, Ctrl+L переводит курсор в поиск по журналу. Ctrl+R и F5 обновляют данные без запуска отправки. [Как найти записи о запуске](INSTALL.md#как-найти-записи-о-запуске).
 
 - Запуск по расписанию проверяет скрипт и время создания процесса: повторно выданный Windows номер процесса больше не блокирует работу.
 - Блокировки worker восстанавливаются после перезагрузки, а завершённый worker очищает свой сохранённый PID.

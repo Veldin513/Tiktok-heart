@@ -214,7 +214,10 @@ def main() -> int:
         if not args.self_test or not args.no_browser:
             parser.error('--diagnostic-only requires --self-test --no-browser')
         from yara_app.diagnostic_service import DiagnosticService
-        report = DiagnosticService(ProjectAdapter(PROJECT_ROOT)).collect(args.profile, include_schedule=False)
+        # stdout is the JSON channel for the parent window. A dependency's
+        # incidental console message must not corrupt a successful check.
+        with redirect_stdout(sys.stderr):
+            report = DiagnosticService(ProjectAdapter(PROJECT_ROOT)).collect(args.profile, include_schedule=False)
         ok = not any(c.get('blocking') or c['status'] == 'unknown' for c in report['checks'] if c['essential'])
         print(json.dumps({'ok': ok, 'safe_mode': 'no_send', 'report': report}, ensure_ascii=False))
         return 0 if ok else 2

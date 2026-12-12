@@ -90,6 +90,31 @@ def test_last_backup_of_each_kind_is_preserved_and_delayed_login_stays_with_its_
     assert page.locator('#bot-profile').input_value() == 'beta'
 
 
+def test_dedicated_login_remains_busy_on_return_to_profile(browser_page):
+    page, _, _ = browser_page
+    page.evaluate("""() => {
+        const request = api;
+        window.starts = 0;
+        api = (path, options) => path === '/api/dedicated-login/open'
+            ? new Promise(resolve => { window.completeLogin = resolve; window.starts++; })
+            : request(path, options);
+    }""")
+    open_login = page.locator('#dedicated-login-open')
+    open_login.click()
+    page.select_option('#bot-profile', 'beta')
+    assert open_login.is_enabled()
+    assert not page.inner_text('#dedicated-login-result')
+    page.select_option('#bot-profile', 'alpha')
+    open_login.evaluate('button => button.click()')
+    assert page.evaluate('starts') == 1
+    assert open_login.is_disabled()
+    assert page.locator('[data-login-method]').first.is_disabled()
+    assert 'Открываем' in page.inner_text('#dedicated-login-result')
+    page.evaluate('completeLogin({})')
+    page.wait_for_function('!document.querySelector("#dedicated-login-open").disabled', timeout=4000)
+    assert page.locator('[data-login-method]').first.is_enabled()
+
+
 def test_browser_actions_require_existing_explicit_profile(tmp_path):
     handler = object.__new__(AppShellHandler)
     handler.adapter = SimpleNamespace(

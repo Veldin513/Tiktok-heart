@@ -1,0 +1,69 @@
+"""Verify the launch preview using temporary profiles and no worker process."""
+import json
+
+import pytest
+
+from yara_app.project_adapter import ProjectAdapter, WorkerStatus
+
+
+@pytest.fixture
+def ready(tmp_path, monkeypatch):
+    adapter = ProjectAdapter(tmp_path)
+    adapter.ensure_runtime_files()
+    adapter.profiles_path.write_text(json.dumps({
+        'alpha': [{'name': 'Alice'}],
+        'beta': {'targets': [{'name': 'Bob'}], 'message_settings': {
+            'source': 'personal', 'messages': ['Private sample', 'Private sample', '# comment']}},
+    }), encoding='utf-8')
+    adapter.update_control_state({'active_profile': 'alpha'})
+    adapter.message_pool_path.write_text('# Note\n Shared A\nShared A\n Shared B\n', encoding='utf-8-sig')
+    monkeypatch.setattr(adapter, 'profile_login_confirmed', lambda key: True)
+    monkeypatch.setattr(adapter, 'get_worker_status', lambda: WorkerStatus(False, None))
+    return adapter
+
+
+def test_compact_home_shows_effective_counts_without_the_text(ready, monkeypatch):
+    expected = {'alpha': {'source': 'shared', 'count': 2}, 'beta': {'source': 'personal', 'count': 1}}
+    for key, summary in expected.items():
+        full = ready.get_profile_overview(key)
+        assert full['message_summary'] == summary
+        assert full['messages']['count'] == summary['count']
+    ready.get_message_pool_stats()
+    monkeypatch.setattr(ready, 'get_message_pool_text', lambda: pytest.fail('Reread unchanged shared pool'))
+    for key, summary in expected.items():
+        preview = ready.get_profile_overview(key, compact=True)
+        assert preview['messages'] == {}
+        assert preview['message_summary'] == summary
+        assert preview['readiness']['kind'] == 'ok'
+        assert preview['scheduled'] == (key == 'alpha')
+        assert 'Private sample' not in json.dumps(preview)
+        assert 'Shared A' not in json.dumps(preview)
+
+
+def test_empty_shared_pool_blocks_only_profiles_that_depend_on_it(ready, monkeypatch):
+    old = ready.get_profile_overview('alpha', compact=True)
+    ready.message_pool_path.write_text('   # no messages\n\n', encoding='utf-8-sig')
+    preview = ready.get_profile_overview('alpha', compact=True)
+    assert preview['launch_revision'] != old['launch_revision']
+    assert preview['message_summary'] == {'source': 'shared', 'count': 0}
+    assert preview['readiness']['kind'] == 'warn'
+    assert preview['readiness']['action'] == 'messages'
+    assert ready.get_profile_overview('beta', compact=True)['readiness']['kind'] == 'ok'
+    monkeypatch.setattr(ready, 'start_profile_worker', lambda *args: pytest.fail('Unexpected launch'))
+    with pytest.raises(ValueError):
+        ready.start_displayed_profile('alpha', preview['launch_revision'])
+    ready.save_message_pool_text_raw('Text restored')
+    updated = ready.get_profile_overview('alpha', compact=True)
+    assert updated['message_summary'] == {'source': 'shared', 'count': 1}
+    assert updated['readiness']['kind'] == 'ok'
+
+
+def test_corrupt_personal_messages_do_not_fall_back_to_shared_pool(ready):
+    profiles = json.loads(ready.profiles_path.read_text(encoding='utf-8'))
+    profiles['beta']['message_settings']['messages'] = [False]
+    ready.profiles_path.write_text(json.dumps(profiles), encoding='utf-8')
+    preview = ready.get_profile_overview('beta', compact=True)
+    assert preview['message_summary'] == {'source': 'personal', 'count': 0, 'error': True}
+    assert preview['readiness']['kind'] == 'warn'
+    assert preview['readiness']['action'] == 'messages'
+    assert ready.get_control_state()['active_profile'] == 'alpha'

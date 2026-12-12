@@ -478,6 +478,17 @@ def test_stale_buttons_cannot_change_a_replacement_recipient(bot):
         assert 'заново' in bot.api.messages[-1][1]
 
 
+def test_admin_enable_disable_is_idempotent_and_owner_cannot_toggle(bot):
+    key = owned_key(bot, 200)
+    prefix = f'p:{profile_token(key)}:'
+    for action, expected in [('disable', False), ('enable', True)]:
+        bot.process_update(callback(200, prefix + action))
+        assert next(p.enabled for p in bot.adapter.get_profiles() if p.key == key) is not expected
+        for _ in range(2):
+            bot.process_update(callback(100, prefix + action))
+            assert next(p.enabled for p in bot.adapter.get_profiles() if p.key == key) is expected
+
+
 def test_old_profile_switch_and_stale_first_recipient_input_are_harmless(bot):
     key = owned_key(bot, 200)
     prefix = f'p:{profile_token(key)}:'

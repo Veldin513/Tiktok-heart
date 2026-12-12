@@ -1,0 +1,38 @@
+#view-logs .log-heading { gap: 8px 12px; }
+#log-latest { max-width: 100%; overflow-wrap: anywhere; text-align: left; }
+.log-limit, .log-info { display: flex; align-items: center; gap: 8px; }
+.log-limit { font-size: 13px; color: var(--muted); }
+.log-info { flex-wrap: wrap; justify-content: space-between; margin: 12px 0; }
+.log-info #logs-meta { margin: 0; flex: 1 1 320px; }
+#view-logs .log-controls .compact-select { min-width: 185px; }
+#view-logs .log-block { line-height: 1.55; }
+#view-logs .log-block:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+@media (max-width: 620px) {
+  #view-logs .log-heading h2 { flex-basis: 100%; }
+  #view-logs .log-heading .btn { flex: 1 1 115px; padding: 8px; }
+  #view-logs .log-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #view-logs .log-controls :is(select, input[type="search"]) { grid-column: 1 / -1; width: 100%; }
+  #view-logs .log-limit input { min-width: 0; }
+  #log-latest { order: 1; width: 100%; }
+}
+@media (min-width: 390px) and (max-width: 620px) {
+  #view-logs .log-pickers {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+    gap: 8px;
+    margin: 10px 0;
+  }
+  #view-logs .log-pickers select {
+    min-width: 0;
+    padding: 8px;
+    font-size: 13px;
+    text-overflow: ellipsis;
+  }
+  #view-logs .log-controls { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
+  #view-logs .log-controls :is(select.compact-select, input[type="search"]) {
+    grid-column: auto;
+    min-width: 0;
+    font-size: 13px;
+    padding: 8px;
+  }
+  #view-logs .log-info { margin: 8px 0; }
+}

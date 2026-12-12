@@ -34,6 +34,34 @@ def test_navigation_is_stable_at_minimum_window_width(theme):
         assert page.locator('.nav-item[aria-current="page"]').inner_text() == 'Главная'
 
 
+def test_refresh_shortcut_never_starts_workers_and_keeps_drafts():
+    with desktop_page() as (page, calls, _):
+        page.set_default_timeout(4000)
+        page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
+        page.click('[data-view="messages"]')
+        page.fill('#message-editor', 'Черновик')
+        with page.expect_request('**/api/diagnostics?*'):
+            page.keyboard.press('Control+r')
+        page.wait_for_function('!state.refreshInFlight')
+        assert page.input_value('#message-editor') == 'Черновик'
+        page.keyboard.press('Control+Shift+r')
+        page.locator('#confirm-dialog').wait_for()
+        page.keyboard.press('Escape')
+        assert not any(method == 'POST' for method, *_ in calls)
+
+
+@pytest.mark.parametrize('shortcut', ['Control+8', 'Control+l'])
+def test_log_shortcuts_open_journal_from_simple_mode(shortcut):
+    with desktop_page() as (page, _, _):
+        page.click('[data-view="browser"]')
+        page.select_option('#bot-profile', 'beta')
+        page.keyboard.press(shortcut)
+        assert page.locator('#view-logs').is_visible()
+        assert page.input_value('#log-profile') == 'beta'
+        if shortcut == 'Control+l':
+            assert page.evaluate('document.activeElement.id') == 'log-search'
+
+
 def test_keyboard_navigation_is_visible_in_a_short_window():
     with desktop_page() as (page, _, _):
         page.set_viewport_size({'width': 1280, 'height': 460})

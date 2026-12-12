@@ -178,19 +178,40 @@ def normalize_log_filter(value: str) -> str:
     return mode if mode in LOG_FILTERS else "all"
 
 
-def keep_log_line(line: str, *, mode: str, search: str, kind: str | None = None) -> bool:
-    low = line.lower()
-    if search and search not in low:
-        return False
-    if mode == "all":
-        return True
-    if kind is None:
-        kind = classify_log_line(line)
-    if mode == "important":
-        return kind in {"error", "warning", "success"} or any(
-            token in low for token in ("auth", "login", "captcha", "409")
-        )
-    return kind == {"errors": "error", "warnings": "warning", "success": "success"}.get(mode)
+def journal_filters(line: str, kind: str) -> set[str]:
+    categories = {"all"}
+    severity = {"error": "errors", "warning": "warnings", "success": "success"}.get(kind)
+    if severity:
+        categories.update((severity, "important"))
+    elif any(token in line for token in ("auth", "login", "captcha", "409")):
+        categories.add("important")
+    return categories
+
+
+def journal_tail(path: Path, limit: int) -> tuple[list[str], float | None, bool]:
+    """Read the newest lines and timestamp from the same file, even during rotation."""
+    try:
+        with path.open("rb") as stream:
+            stat = os.fstat(stream.fileno())
+            offset = stat.st_size
+            start = max(0, offset - 2 * 1024 * 1024)
+            blocks = []
+            breaks = 0
+            while offset > start and breaks <= limit:
+                size = min(offset - start, 65536)
+                offset -= size
+                stream.seek(offset)
+                block = stream.read(size)
+                breaks += block.count(b"\n")
+                blocks.append(block)
+    except FileNotFoundError:
+        return [], None, False
+    data = b"".join(reversed(blocks))
+    truncated = offset > 0 and breaks <= limit
+    if offset and b"\n" in data[:-1]:
+        data = data.partition(b"\n")[2]
+    records = [line for line in data.decode("utf-8-sig", errors="replace").splitlines() if line.strip()]
+    return records[-limit:], stat.st_mtime, truncated
 
 
 class AppShellHandler(BaseHTTPRequestHandler):
@@ -652,14 +673,38 @@ class AppShellHandler(BaseHTTPRequestHandler):
         mode = normalize_log_filter(str((params.get("filter") or ["all"])[0]))
         search = str((params.get("search") or [""])[0]).strip().lower()
         if name not in LOG_LABELS:
-            name = "worker_stdout"
+            raise ValueError("Выберите доступный источник журнала.")
         profile_key = (params.get("profile_key") or [None])[0] if name in PROFILE_LOGS else None
-        path = self.adapter.log_files(profile_key)[name]
-        raw_lines = self.adapter.tail_file(path, lines=lines)
+        paths = self.adapter.log_files(profile_key)
+        path = paths[name]
+        raw_lines, modified_at, truncated = journal_tail(path, lines)
+        alternate = None
+        if name in {"worker_stdout", "log"}:
+            other = "log" if name == "worker_stdout" else "worker_stdout"
+            try:
+                candidate = paths[other].stat()
+                newest = params.get("newest") == ["1"]
+                if candidate.st_size and (not raw_lines or (newest and candidate.st_mtime > modified_at)):
+                    if newest:
+                        fresh, stamp, limited = journal_tail(paths[other], lines)
+                        if fresh and (not raw_lines or stamp > modified_at):
+                            name, path = other, paths[other]
+                            raw_lines, modified_at, truncated = fresh, stamp, limited
+                    else:
+                        alternate = other
+            except OSError:
+                pass
         filtered = []
+        counts = dict.fromkeys(LOG_FILTERS, 0)
         for line in raw_lines:
+            low = line.lower()
+            if search and search not in low:
+                continue
             kind = classify_log_line(line)
-            if keep_log_line(line, mode=mode, search=search, kind=kind):
+            categories = journal_filters(low, kind)
+            for entry in categories:
+                counts[entry] += 1
+            if mode in categories:
                 filtered.append({"text": line, "kind": kind})
         self._send_json({
             "ok": True,
@@ -668,7 +713,11 @@ class AppShellHandler(BaseHTTPRequestHandler):
                 "label": LOG_LABELS.get(name, name),
                 "profile_key": path.parent.parent.name if name in PROFILE_LOGS else None,
                 "path": str(path),
-                "exists": path.exists(),
+                "exists": modified_at is not None,
+                "modified_at": modified_at,
+                "truncated": truncated,
+                "alternate": alternate,
+                "counts": counts,
                 "line_limit": lines,
                 "filter": mode,
                 "search": search,
@@ -778,6 +827,10 @@ class AppShellHandler(BaseHTTPRequestHandler):
             result = self.adapter.create_profile(profile_key)
         elif action == "set_active":
             result = self.adapter.set_active_profile_key(profile_key) if profile_key else self.adapter.set_active_profile(index)
+        elif action in {"enable", "disable"}:
+            if not profile_key:
+                raise ValueError("Выберите профиль.")
+            result = self.adapter.set_profile_enabled(profile_key, action == "enable")
         elif action == "toggle":
             result = self.adapter.toggle_profile_key(profile_key) if profile_key else self.adapter.toggle_profile(index)
         elif action == 'start':
@@ -809,15 +862,19 @@ class AppShellHandler(BaseHTTPRequestHandler):
         elif action == 'remove':
             result = self.adapter.remove_target(profile_key or '', int(payload.get('index', -1)),
                 expected_name=target_name, expected_url=payload.get('profile_url'))
-        elif action == "reset_cooldown":
-            removed, path = self.adapter.reset_target_cooldown(
-                target_name, profile_key, reviewed_guard=str(payload.get('reviewed_guard') or '')
-            )
-            result = {"removed": removed, "path": path}
-        elif action == "set_streak":
-            value = int(payload.get("value") or 0)
-            written, path = self.adapter.set_target_streak(target_name, value, profile_key)
-            result = {"written": written, "path": path, "value": value}
+        elif action in {"reset_cooldown", "set_streak"}:
+            with self.adapter.displayed_target(profile_key or '', target_name, str(payload.get('profile_url') or '')):
+                if action == "reset_cooldown":
+                    removed, path = self.adapter.reset_target_cooldown(
+                        target_name, profile_key, reviewed_guard=str(payload.get('reviewed_guard') or '')
+                    )
+                    result = {"removed": removed, "path": path}
+                else:
+                    value = payload.get("value")
+                    if type(value) is not int or value < 0:
+                        raise ValueError('Введите целое число от нуля.')
+                    written, path = self.adapter.set_target_streak(target_name, value, profile_key)
+                    result = {"written": written, "path": path, "value": value}
         else:
             raise ValueError(f"Unknown target action: {action}")
         self._send_json({"ok": True, "data": result})

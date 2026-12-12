@@ -58,6 +58,36 @@ def test_dedicated_login_buttons_follow_selected_profile():
         assert page.locator('#dedicated-login-result').inner_text() == 'Вход отменён.'
 
 
+def test_schedule_repeat_cannot_be_saved_without_autostart():
+    with desktop_page() as (page, calls, diag):
+        page.set_default_timeout(4000)
+        page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
+        page.click('[data-view="services"]')
+        repeat = page.locator('#schedule-12h')
+        assert repeat.is_checked()
+        page.uncheck('#schedule-enabled')
+        assert repeat.is_disabled() and not repeat.is_checked()
+        page.evaluate('refresh()')
+        assert 'отключится' in page.inner_text('#schedule-mode')
+        assert repeat.is_disabled()
+        posted = []
+
+        def fake_save(route):
+            posted.append(route.request.post_data_json)
+            diag['worker_schedule'].update(enabled=False, every_12_hours=True)
+            route.fulfill(json={'ok': True, 'data': {}})
+
+        page.route('**/api/schedule', fake_save)
+        page.click('#schedule-save')
+        page.wait_for_function('!state.scheduleSaveInFlight && !state.scheduleDirty')
+        assert not posted[0]['enabled'] and not posted[0]['every_12_hours']
+        assert repeat.is_disabled() and not repeat.is_checked()
+        page.check('#schedule-enabled')
+        repeat.check()
+        assert '12 часов' in page.inner_text('#schedule-meta')
+        assert not any(method == 'POST' for method, *_ in calls)
+
+
 def test_settings_fit_in_both_themes(tmp_path):
     with desktop_page() as (page, calls, _):
         page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')

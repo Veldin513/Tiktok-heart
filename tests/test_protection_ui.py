@@ -86,3 +86,57 @@ def test_protection_screen_never_persists_phrase_in_browser_storage(protection_s
             assert not errors
         finally:
             browser.close()
+
+
+@pytest.fixture
+def mock_protection(monkeypatch):
+    from test_desktop_profile_flow import WEB, desktop_page
+
+    browsers = WEB.parents[1] / '.playwright-browsers'
+    if not browsers.exists():
+        pytest.skip('local Chromium not installed')
+    monkeypatch.setenv('PLAYWRIGHT_BROWSERS_PATH', str(browsers))
+    with desktop_page() as (page, calls, _):
+        page.set_default_timeout(4000)
+        page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
+        status = {'enabled': False, 'key_available': False}
+        page.route('**/api/protection?*', lambda r: r.fulfill(json={'ok': True, 'data': status}))
+        yield page, calls, status
+
+
+def test_mock_recovery_failure_after_enabling_still_refreshes_dashboard(mock_protection):
+    page, calls, status = mock_protection
+    page.click('[data-view="protection"]')
+    page.locator('#protection-enable').wait_for()
+    status.update(enabled=True, key_available=True, key_id='demo')
+    page.route('**/api/protection/enable', lambda r: r.fulfill(json={'ok': True, 'data': {}}))
+    page.route('**/api/protection/recovery', lambda r: r.fulfill(
+        status=500, json={'ok': False, 'error': 'Нет места'}))
+    calls.clear()
+    page.click('#protection-enable')
+    page.locator('#toast').get_by_text('Нет места', exact=False).wait_for()
+    assert 'Защита включена' in page.inner_text('#toast')
+    assert any(path == '/api/diagnostics' for _, path, _ in calls)
+    assert page.is_enabled('#protection-recovery')
+    assert page.is_hidden('#protection-recovery-result')
+    assert 'Нет места' in page.inner_text('#protection-recovery-warning')
+    page.route('**/api/protection/recovery', lambda r: r.fulfill(
+        json={'ok': True, 'data': {'key_id': 'demo', 'path': 'demo', 'phrase': 'example only'}}))
+    page.click('#protection-recovery')
+    page.locator('#protection-recovery-result').wait_for()
+    assert page.is_hidden('#protection-recovery-warning')
+
+
+def test_mock_old_recovery_hidden_when_key_changes(mock_protection):
+    page, _, status = mock_protection
+    status.update(enabled=True, key_available=True, key_id='first')
+    page.route('**/api/protection/recovery', lambda r: r.fulfill(
+        json={'ok': True, 'data': {'key_id': 'first', 'path': 'demo', 'phrase': 'example only'}}))
+    page.click('[data-view="protection"]')
+    page.click('#protection-recovery')
+    page.locator('#protection-recovery-result').wait_for()
+    status.update(key_id='second')
+    page.click('#refresh-button')
+    page.locator('#protection-status').get_by_text('second', exact=False).wait_for()
+    assert page.is_hidden('#protection-recovery-result')
+    assert page.input_value('#protection-phrase') == ''

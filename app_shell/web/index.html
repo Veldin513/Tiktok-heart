@@ -8,6 +8,7 @@
     <link rel="stylesheet" href="/editors.css" />
     <link rel="stylesheet" href="/settings.css" />
     <link rel="stylesheet" href="/diagnostics.css" />
+    <link rel="stylesheet" href="/logs.css" />
   </head>
   <body>
     <div class="app-shell">
@@ -49,7 +50,7 @@
           <div class="top-actions">
             <button class="btn secondary" data-action="toggle_dry_run" id="dry-run-button" data-advanced>LIVE</button>
             <button class="btn ghost" id="mode-toggle" type="button">Расширенный режим</button>
-            <button class="btn ghost" id="refresh-button" aria-keyshortcuts="F5" title="Обновить данные (F5)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v5h-5M4 19v-5h5m11-4A8 8 0 0 0 5 8m-1 6a8 8 0 0 0 15 2"/></svg>Обновить</button>
+            <button class="btn ghost" id="refresh-button" aria-keyshortcuts="F5 Control+R" title="Обновить данные (F5 или Ctrl+R)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v5h-5M4 19v-5h5m11-4A8 8 0 0 0 5 8m-1 6a8 8 0 0 0 15 2"/></svg>Обновить</button>
             <span id="refresh-state" class="refresh-state">ожидание</span>
           </div>
         </header>
@@ -67,24 +68,33 @@
               <article class="panel home-control">
                 <div class="home-heading">
                   <h2>Разовая отправка</h2>
-                  <span id="home-readiness" class="badge" role="status">Проверяем профиль…</span>
-                </div>
-                <label class="field-label" for="launch-profile">Профиль для отправки</label>
-                <div class="home-launch">
-                  <select id="launch-profile" class="select" aria-label="Профиль для отправки"></select>
-                  <button id="launch-selected" class="btn primary" disabled>Запустить</button>
-                </div>
-                <div class="home-status-line">
                   <span id="launch-readiness" class="hint">Загрузка…</span>
-                  <button type="button" class="home-shortcut" id="home-next-step" hidden></button>
                 </div>
-                <div class="home-next">
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l4 2"/></svg>
+                <div class="home-launch">
+                  <div class="home-picker">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></svg>
+                    <select id="launch-profile" class="select" aria-label="Профиль для отправки"></select>
+                  </div>
+                  <button id="launch-selected" class="btn primary" disabled>Запустить</button>
+                  <button type="button" class="btn primary" id="home-next-step" hidden></button>
+                </div>
+                <div class="home-next" id="home-status">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path id="home-status-icon" d="M12 7v5l4 2"/></svg>
                   <div>
-                    <div class="home-caption">Следующее сообщение</div>
-                    <div id="queue-value" class="metric-value">—</div>
+                    <div id="home-readiness" role="status">Проверяем профиль…</div>
+                    <div id="queue-value" class="metric-value"></div>
                     <div id="queue-meta" class="metric-meta"></div>
                   </div>
+                </div>
+                <div class="home-editors" id="home-editors" hidden>
+                  <button type="button" id="home-targets">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 20v-1a5 5 0 0 0-5-5H7a5 5 0 0 0-5 5v1M12 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0Zm4-3a3 3 0 0 1 0 6m1 4a5 5 0 0 1 5 5v1"/></svg>
+                    <span>Адресаты<strong id="home-targets-info"></strong></span>
+                  </button>
+                  <button type="button" id="home-messages">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 13a5 5 0 0 1-5 5H9l-6 3V8a5 5 0 0 1 5-5h8a5 5 0 0 1 5 5zM8 9h8m-8 4h5"/></svg>
+                    <span>Сообщения<strong id="home-messages-info"></strong></span>
+                  </button>
                 </div>
               </article>
               <article class="panel home-history">
@@ -106,7 +116,9 @@
                 </div>
                 <div class="metric-value" id="schedule-value">—</div>
                 <div class="metric-meta" id="schedule-card-meta"></div>
-                <p id="home-schedule-profile" class="hint"></p>
+                <div class="home-schedule-owner">
+                  <p id="home-schedule-profile" class="hint"></p>
+                </div>
               </article>
               <article class="panel home-services">
                 <div class="home-service">
@@ -127,24 +139,34 @@
               </article>
             </div>
           </div>
-          <div class="home-system-summary">
+          <footer class="home-system-summary" aria-label="Состояние приложения">
             <div class="home-system-line">
-              <span id="home-profile-count">Профилей: —</span>
-              <span id="home-mode">Режим —</span>
-              <span id="home-protection">Защита: проверяется…</span>
-              <span id="home-environment" data-advanced>Компоненты: проверяются…</span>
-              <span id="home-version" data-advanced></span>
+              <div class="home-system-item">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>
+                <span><small>Режим работы</small><strong id="home-mode">Проверяем…</strong></span>
+              </div>
+              <button type="button" class="home-system-item" data-go-view="protection">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 4 9 8 11 4-2 8-6 8-11V5Z"/><path d="m9 12 2 2 4-5"/></svg>
+                <span><small>Защита профиля</small><strong id="home-protection">Проверяем…</strong></span>
+              </button>
+              <button type="button" class="home-system-item" id="open-checks">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>
+                <span><small>Диагностика</small><strong id="home-environment">Проверить приложение</strong></span>
+              </button>
             </div>
-            <button class="home-link" id="open-checks">Диагностика <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
-          </div>
-          <p class="home-background-note">После закрытия окна отправка, очередь и включённый бот продолжат работу.</p>
+            <p class="home-background-note">
+              <span>После закрытия окна приложение продолжит работу в фоне.</span>
+              <span id="home-profile-count">Профилей: —</span>
+              <span id="home-version" data-advanced></span>
+            </p>
+          </footer>
         </section>
 
         <section class="view" id="view-messages">
           <div class="message-layout">
             <article class="panel editor-panel">
               <div class="editor-heading">
-                <label class="editor-title" for="message-scope">Набор сообщений</label>
+                <label class="editor-title" for="message-scope">Набор сообщений <span id="message-source-type" class="badge info" hidden></span></label>
                 <select id="message-scope" class="select" aria-describedby="message-source-hint"><option value="">Общий набор сообщений</option></select>
               </div>
               <p id="message-source-hint" class="hint"></p>
@@ -232,6 +254,7 @@
                 </div>
               </div>
               <p id="protection-status" role="status">Загрузка…</p>
+              <p id="protection-recovery-warning" class="hint" role="alert" hidden></p>
               <div id="protection-recovery-result" hidden>
                 <p id="protection-recovery-path" class="hint"></p>
                 <label class="field-label" for="protection-phrase">Секретная фраза — сохраните отдельно от файла</label>
@@ -477,6 +500,7 @@
                 <button id="diagnostic-current" class="home-link" hidden>Вернуться к текущей проверке</button>
               </div>
               <p id="diagnostic-meta" class="hint"></p>
+              <p id="diagnostic-timing" class="hint" hidden></p>
               <p id="diagnostic-test-result" class="hint" role="status"></p>
             </article>
             <div class="diagnostic-body span-2">
@@ -488,7 +512,7 @@
                 <p class="hint">Проверка и самотест сохраняют отчёт. Просмотр раздела историю не меняет.</p>
               </article>
             </div>
-            <article class="panel" data-advanced>
+            <article class="panel span-2" data-advanced>
               <div class="panel-title">Зависимости</div>
               <div id="dependency-list" class="dependency-list"></div>
             </article>
@@ -571,11 +595,23 @@
           <article class="panel">
             <div class="log-heading">
               <h2>События приложения</h2>
+              <button id="log-latest" class="home-link" hidden></button>
               <button class="btn secondary" data-open-current-log disabled>Открыть файл</button>
               <button id="log-folder" class="btn secondary" data-open-parent="1" disabled>Папка журналов</button>
             </div>
             <div class="log-pickers">
-              <label>Источник<select id="log-source" class="select"></select></label>
+              <label>Источник
+                <select id="log-source" class="select">
+                  <option value="worker_stdout" data-profile="true">Запуск отправки</option>
+                  <option value="log" data-profile="true">События отправки</option>
+                  <option value="auth_debug" data-profile="true">Вход в TikTok</option>
+                  <option value="worker_scheduler">Планировщик Windows</option>
+                  <option value="worker_queue">Очередь</option>
+                  <option value="launcher_log">Запуск приложения</option>
+                  <option value="telegram_log">Бот Telegram</option>
+                  <option value="app_shell_perf">Быстродействие</option>
+                </select>
+              </label>
               <label>Профиль<select id="log-profile" class="select"></select></label>
             </div>
             <div class="log-controls">
@@ -586,12 +622,16 @@
                 <option value="success">Успешные</option>
                 <option value="important">Важные</option>
               </select>
-              <input id="log-search" class="input" placeholder="Поиск по журналу" aria-label="Поиск по журналу" />
-              <input id="log-lines" class="mini-input" type="number" min="40" max="900" step="20" value="160" title="Количество строк" aria-label="Количество строк" />
+              <input id="log-search" type="search" class="input" placeholder="Поиск по журналу" title="Поиск в последних строках" aria-label="Поиск по журналу" />
+              <label class="log-limit">Строк<input id="log-lines" class="mini-input" type="number" min="40" max="900" step="20" value="160" title="Количество последних строк" aria-label="Количество последних строк" /></label>
               <button id="logs-refresh" class="btn primary">Обновить</button>
             </div>
-            <div id="logs-meta" class="hint" role="status">Загрузка…</div>
-            <pre id="logs" class="log-block"></pre>
+            <div class="log-info">
+              <div id="logs-meta" class="hint" role="status">Загрузка…</div>
+              <button id="log-reset" class="home-link" hidden>Сбросить фильтры</button>
+              <button id="log-alternate" class="home-link" hidden></button>
+            </div>
+            <pre id="logs" class="log-block" tabindex="0" aria-label="Новые записи сверху"></pre>
           </article>
         </section>
       </main>

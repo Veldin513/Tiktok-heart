@@ -396,8 +396,7 @@ class PersonalProfileControls:
             if action == 'enabled':
                 text = 'Меню обновилось. Проверьте состояние профиля и выберите действие.'
             elif action != 'activate':
-                if profile.enabled != (action == 'enable'):
-                    profile = self.adapter.toggle_profile_key(profile.key)
+                profile = self.adapter.set_profile_enabled(profile.key, action == 'enable')
                 text = 'Профиль включён.' if profile.enabled else 'Профиль отключён.'
             else:
                 self.adapter.set_active_profile_key(profile.key)

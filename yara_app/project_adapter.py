@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 from collections import deque
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import RLock
@@ -192,6 +192,7 @@ class ProjectAdapter:
         self._dir_size_cache: dict[str, tuple[int, float, int]] = {}
         self._chrome_profiles_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
         self._dependency_report_cache: tuple[float, dict[str, Any]] = (0.0, {})
+        self._shared_message_count: tuple[tuple[int, int, int], int] | None = None
         self.backups = BackupService(self)
         self.performance_reports = PerformanceService(self)
         self.scheduler = WorkerScheduleService(self, task_name=WORKER_SCHEDULE_TASK_NAME)
@@ -1791,6 +1792,19 @@ class ProjectAdapter:
             return ''
         return guard.get('revision', '') + ('.' + invalid_time.revision if invalid_time is not None else '')
 
+    @contextmanager
+    def displayed_target(self, profile_key: str, name: str, url: str):
+        """Keep the displayed recipient stable until its state has been updated."""
+        if not profile_key:
+            raise ValueError('Выберите профиль адресата.')
+        with file_lock(self.control_dir / 'worker_launch'), _PROFILE_EDIT_LOCK, file_lock(self.profiles_path):
+            record = profile_record(self._read_json(self.profiles_path, {}), profile_key)
+            matches = [t for t in self._extract_targets(record)
+                       if str(t.get('name') or t.get('url') or '').strip() == name]
+            if len(matches) != 1 or str(matches[0].get('url') or '') != url:
+                raise ValueError('Адресат изменился. Обновите список и проверьте профиль.')
+            yield
+
     def reset_target_cooldown(self, target_name: str, profile_key: str | None = None, *,
                               reviewed_guard: str = '') -> tuple[int, str]:
         with file_lock(self.control_dir / 'worker_launch'):
@@ -1896,11 +1910,24 @@ class ProjectAdapter:
         raise ValueError("Profiles configuration must be a list or object")
 
     def toggle_profile_key(self, profile_key: str) -> ProfileEntry:
+        return self._change_profile_enabled(profile_key, None)
+
+    def set_profile_enabled(self, profile_key: str, enabled: bool) -> ProfileEntry:
+        """Repeating the same enable/disable request must not reverse the first one."""
+        if not isinstance(enabled, bool):
+            raise ValueError('Укажите, должен ли профиль быть включён.')
+        return self._change_profile_enabled(profile_key, enabled)
+
+    def _change_profile_enabled(self, profile_key: str, enabled: bool | None) -> ProfileEntry:
         key = str(profile_key or "").strip()
-        profiles = self.get_profiles()
-        for index, profile in enumerate(profiles):
-            if profile.key == key:
-                return self.toggle_profile(index)
+        # A concurrent edit can change the order of profiles. Resolve the index
+        # under the same lock as the write, including for legacy list files.
+        with file_lock(self.profiles_path):
+            for index, profile in enumerate(self.get_profiles()):
+                if profile.key == key:
+                    if profile.enabled == enabled:
+                        return profile
+                    return self._toggle_profile_locked(index)
         raise ValueError(f"Unknown profile: {key}")
 
     def _message_pool_stats_from_text(self, raw: str, *, exists: bool = True) -> dict[str, Any]:
@@ -1931,11 +1958,21 @@ class ProjectAdapter:
             "sample": unique[:8],
         }
 
+    def _message_pool_version(self) -> tuple[int, int, int] | None:
+        try:
+            info = self.message_pool_path.stat()
+        except FileNotFoundError:
+            return None
+        return info.st_ino, info.st_size, info.st_mtime_ns
+
     def get_message_pool_stats(self) -> dict[str, Any]:
-        if not self.message_pool_path.exists():
+        version = self._message_pool_version()
+        if version is None:
             return self._message_pool_stats_from_text("", exists=False)
         raw = self.get_message_pool_text()
-        return self._message_pool_stats_from_text(raw, exists=True)
+        stats = self._message_pool_stats_from_text(raw, exists=True)
+        self._shared_message_count = (version, stats['count'])
+        return stats
 
     def normalize_message_pool_text(self, text: str) -> str:
         normalized = str(text or "").replace("\r\n", "\n")
@@ -2057,20 +2094,37 @@ class ProjectAdapter:
             removed = self.worker_queue().cancel(profile_key)
         return {'removed': True, 'cancelled_jobs': removed}
 
-    def _desktop_launch_revision(self, profile, state):
+    def _desktop_launch_context(self, profile, state):
         from yara_app.worker_queue import launch_revision
         source = profile.raw.get('source')
         settings = source.get('message_settings') if isinstance(source, dict) else None
-        # На главной не читаем весь общий список при каждом обновлении.
         if isinstance(settings, dict) and settings.get('source') == 'personal':
             version = settings
         else:
-            try:
-                info = self.message_pool_path.stat()
-                version = [info.st_ino, info.st_size, info.st_mtime_ns]
-            except FileNotFoundError:
-                version = None
-        return launch_revision(profile, {'revision': version}, state.get('dry_run'))
+            version = self._message_pool_version()
+        return launch_revision(profile, {'revision': version}, state.get('dry_run')), version
+
+    def _desktop_launch_revision(self, profile, state):
+        return self._desktop_launch_context(profile, state)[0]
+
+    def _desktop_message_summary(self, profile, version):
+        # Сводка и кнопка запуска относятся к одной версии сообщений.
+        # Текст личного набора не отправляем в окно при обновлении главной.
+        record = profile.raw.get('source')
+        try:
+            source, values = effective_messages(record if isinstance(record, dict) else {}, [])
+            if source == 'personal':
+                return {'source': source, 'count': len(values)}
+            cached = self._shared_message_count
+            if cached and cached[0] == version:
+                count = cached[1]
+            else:
+                count = len(shared_message_lines(self.get_message_pool_text()))
+                if version is not None:
+                    self._shared_message_count = (version, count)
+            return {'source': source, 'count': count}
+        except (OSError, ValueError):
+            return {'source': 'personal' if isinstance(version, dict) else 'shared', 'count': 0, 'error': True}
 
     def _profile_list_revision(self, profiles, state) -> str:
         # Быстрая сводка сообщает окну, когда изменились список или кнопки запуска.
@@ -2097,6 +2151,14 @@ class ProjectAdapter:
         browser = self.browser_profile_live_status(profile_key)
         queue = self.queue_snapshot(profile_key)
         history = {} if compact else self.get_run_history_snapshot(profile_key)
+        state = self.get_control_state()
+        revision, version = self._desktop_launch_context(profile, state)
+        if compact:
+            messages = {}
+            message_summary = self._desktop_message_summary(profile, version)
+        else:
+            messages = self.get_profile_messages(profile_key)
+            message_summary = {'source': messages['source'], 'count': messages['count']}
         if not profile.enabled:
             readiness = {'label': 'Профиль выключен', 'kind': 'warn', 'action': 'profiles'}
         elif profile.raw.get('duplicate_targets'):
@@ -2107,16 +2169,18 @@ class ProjectAdapter:
             readiness = {'label': 'Нужен вход в TikTok', 'kind': 'warn', 'action': 'browser'}
         elif queue.get('unconfirmed_count'):
             readiness = {'label': 'Проверьте предыдущую отправку', 'kind': 'warn', 'action': 'profiles'}
+        elif not message_summary['count']:
+            label = 'Проверьте сообщения' if message_summary.get('error') else 'Добавьте сообщение'
+            readiness = {'label': label, 'kind': 'warn', 'action': 'messages'}
         else:
             readiness = {'label': 'Можно запустить', 'kind': 'ok', 'action': None}
-        state = self.get_control_state()
         return {'profile_key': profile.key, 'label': profile.label, 'enabled': profile.enabled,
-                'launch_revision': self._desktop_launch_revision(profile, state), 'dry_run': bool(state.get('dry_run')),
+                'launch_revision': revision, 'dry_run': bool(state.get('dry_run')),
                 'worker_running': self.get_profile_worker_status(profile_key).running,
                 'targets': profile.raw.get('targets') or [], 'readiness': readiness,
                 'queue': queue, 'browser': browser, 'run': self.get_current_run_snapshot(profile_key),
                 'history': history, 'scheduled': profile.active,
-                'messages': {} if compact else self.get_profile_messages(profile_key)}
+                'messages': messages, 'message_summary': message_summary}
 
     def get_current_run_snapshot(self, profile_key: str | None = None) -> dict[str, Any]:
         profile = str(profile_key or self._active_profile_name() or 'default')

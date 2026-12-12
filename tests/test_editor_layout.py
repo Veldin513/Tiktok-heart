@@ -35,6 +35,26 @@ def test_target_drafts_are_private_to_the_selected_profile(editor_page):
     assert page.input_value('#new-target-name') == ''
 
 
+def test_unchanged_profile_cannot_replace_shared_text_or_cancel_a_queued_job(editor_page):
+    page, _ = editor_page
+    page.route('**/api/profile-messages?profile_key=beta*', lambda r: r.fulfill(json={
+        'ok': True, 'data': {'source': 'shared', 'text': 'Общий текст', 'revision': 'v1'}}))
+    page.click('[data-view="messages"]')
+    page.select_option('#message-scope', 'beta')
+    page.locator('#message-editor:enabled').wait_for()
+    assert page.is_hidden('#message-use-shared')
+    assert page.is_disabled('#message-save')
+    page.fill('#message-editor', 'Другой текст')
+    assert page.is_enabled('#message-save')
+    page.fill('#message-editor', 'Общий текст\nОбщий текст')
+    page.click('#message-normalize')
+    assert page.is_disabled('#message-save')
+    assert not page.evaluate('state.messageDirty')
+    page.select_option('#message-scope', 'alpha')
+    page.locator('#message-use-shared').wait_for(timeout=3000)
+    assert page.is_disabled('#message-save')
+
+
 def test_draft_stats_match_saved_stats_and_stay_with_editor(editor_page, tmp_path):
     page, diag = editor_page
     adapter = ProjectAdapter(tmp_path)
@@ -46,6 +66,33 @@ def test_draft_stats_match_saved_stats_and_stay_with_editor(editor_page, tmp_pat
     diag['message_pool_details'] = {'sample': ['Different list']}
     page.evaluate('refresh({ full: true })')
     assert page.locator('#message-sample').inner_text() == page.input_value('#message-editor') == 'Shared text'
+
+
+@pytest.mark.parametrize('draft', ['5', '7'])
+def test_streak_save_keeps_next_edit_even_if_it_equals_the_previous_value(editor_page, draft):
+    page, diag = editor_page
+    page.set_default_timeout(4000)
+    page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
+    pending = []
+    page.route('**/api/target-action', lambda route: pending.append(route))
+    target = {'name': 'demo', 'url': '@demo', 'state': {'streak_count': 5, 'ready': True}}
+    diag['profiles']['items'][0].update(targets=[target], target_count=1)
+    page.evaluate('refresh({full:true})')
+    page.click('[data-view="profiles"]')
+    field = page.locator('[data-streak-input]')
+    field.fill('6')
+    with page.expect_request('**/api/target-action'):
+        page.click('[data-target-action="set_streak"]')
+    assert pending[0].request.post_data_json['profile_url'] == '@demo'
+    field.fill(draft)
+    target['state']['streak_count'] = 6
+    pending[0].fulfill(json={'ok': True, 'data': {'value': 6}})
+    page.wait_for_function('!document.querySelector("[data-target-action=set_streak]").disabled')
+    assert field.input_value() == draft
+    assert field.evaluate('el => document.activeElement === el && el.defaultValue === "6"')
+    assert page.locator('.streak-draft').is_visible()
+    field.fill('6')
+    assert page.locator('.streak-draft').is_hidden()
 
 
 def test_diagnostics_update_the_open_recipient_panel_and_preserve_unmodified_rows(editor_page):

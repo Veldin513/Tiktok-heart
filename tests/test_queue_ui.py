@@ -41,6 +41,29 @@ def test_long_names_fit_without_cutting_off_queue_actions(queue_page, width, the
     assert 'Выбран для расписания' not in page.locator('.profile-item').first.inner_text()
 
 
+def test_streak_draft_survives_countdown_but_never_moves_to_another_target(queue_page):
+    page, diag, _ = queue_page
+    target = {'name': 'Demo', 'url': '@demo', 'state': {'streak_count': 3, 'cooldown_left_text': '2 мин'}}
+    diag['profiles']['items'][0].update(targets=[target], target_count=1)
+    page.evaluate('refresh({full:true})')
+    field = page.locator('[data-streak-input]')
+    field.fill('19')
+    assert page.locator('.streak-draft').is_visible()
+    target['state']['cooldown_left_text'] = '1 мин'
+    page.evaluate('refresh({full:true})')
+    assert '1 мин' in page.inner_text('#targets-list')
+    assert field.input_value() == '19'
+    assert page.locator('.streak-draft').is_visible()
+    assert field.evaluate('el => document.activeElement === el')
+    target['state']['ready'] = True
+    page.evaluate('refresh({full:true})')
+    assert field.input_value() == '19'
+    assert page.locator('[data-target-action="reset_cooldown"]').is_hidden()
+    target['url'] = '@other'
+    page.evaluate('refresh({full:true})')
+    assert field.input_value() == '3'
+
+
 def test_queue_keeps_focus_and_only_animates_changed_jobs(queue_page):
     page, _, queue = queue_page
     page.emulate_media(reduced_motion='no-preference')

@@ -18,6 +18,49 @@ class FakeRequest:
         self.rfile = io.BytesIO(payload)
 
 
+@pytest.mark.parametrize('legacy', [True, False])
+def test_explicit_profile_actions_are_idempotent_after_reordering(tmp_path, legacy):
+    adapter = ProjectAdapter(tmp_path)
+    adapter.profiles_path.parent.mkdir(parents=True, exist_ok=True)
+    handler = object.__new__(server.AppShellHandler)
+    handler.adapter = adapter
+    replies = []
+    handler._send_json = lambda payload: replies.append(payload['data'])
+    records = [{'key': key, 'enabled': True, 'targets': []} for key in ('beta', 'alpha')]
+    adapter.profiles_path.write_text(json.dumps(records if legacy else {r['key']: r for r in records}))
+    for action, expected in [('disable', False), ('enable', True)]:
+        for _ in range(2):
+            handler._handle_profile_action({'action': action, 'profile_key': 'beta', 'index': 1})
+            assert replies[-1].key == 'beta' and replies[-1].enabled is expected
+            assert {p.key: p.enabled for p in adapter.get_profiles()} == {'alpha': True, 'beta': expected}
+    with pytest.raises(ValueError):
+        handler._handle_profile_action({'action': 'disable', 'index': 0})
+
+
+@pytest.mark.parametrize('action', ['set_streak', 'reset_cooldown'])
+def test_recipient_actions_require_the_displayed_profile_and_recipient(tmp_path, action):
+    adapter = ProjectAdapter(tmp_path)
+    adapter.profiles_path.parent.mkdir(parents=True, exist_ok=True)
+    adapter.profiles_path.write_text(json.dumps({'beta': [{'name': 'friend', 'url': '@new'}]}))
+    handler = object.__new__(server.AppShellHandler)
+    handler.adapter = adapter
+    replies = []
+    handler._send_json = lambda payload: replies.append(payload['data'])
+    payload = {'profile_key': 'beta', 'target_name': 'friend', 'profile_url': '@new', 'action': action, 'value': 6}
+    for changed in [{'profile_key': ''}, {'profile_key': 'deleted'}, {'profile_url': '@old'}, {'target_name': 'old'}]:
+        with pytest.raises(ValueError):
+            handler._handle_target_action({**payload, **changed})
+    if action == 'set_streak':
+        for value in [None, -1, 0.5, True]:
+            with pytest.raises(ValueError):
+                handler._handle_target_action({**payload, 'value': value})
+    assert not replies
+    handler._handle_target_action(payload)
+    assert len(replies) == 1
+    if action == 'set_streak':
+        assert adapter.get_target_state('friend', 'beta')['streak_count'] == 6
+
+
 @pytest.mark.parametrize('normalize', [True, False])
 def test_shared_text_rejects_stale_editor_before_backup(tmp_path, normalize):
     adapter = ProjectAdapter(tmp_path)

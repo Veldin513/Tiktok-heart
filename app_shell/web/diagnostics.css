@@ -50,6 +50,8 @@
 .diagnostic-state.bad { color: var(--red); }
 .diagnostic-state.warn { color: var(--amber); }
 .diagnostic-state.ok { color: var(--green); }
+.diagnostic-attempt .diagnostic-state { font-size: 15px; font-weight: 600; }
+.diagnostic-attempt > div .hint { margin: 0; font-variant-numeric: tabular-nums; }
 #view-diagnostics .diagnostic-item > summary {
   list-style: none;
   cursor: pointer;
@@ -92,6 +94,13 @@
   cursor: pointer;
 }
 .history-entry strong { color: var(--ink); font-size: 14px; }
+.history-entry[aria-current="true"] {
+  border-radius: 8px;
+  padding-inline: 12px;
+  background: var(--blue-soft);
+  box-shadow: inset 3px 0 var(--blue);
+}
+.history-entry[aria-current="true"] strong { color: var(--blue); }
 .history-entry:disabled { cursor: progress; }
 .history-entry + .history-entry { border-top: 1px solid var(--line); }
 .diagnostic-archive > .hint { margin: 12px 0 0; border-top: 1px solid var(--line); padding-top: 12px; }
