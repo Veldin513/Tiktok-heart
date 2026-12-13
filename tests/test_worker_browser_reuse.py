@@ -250,9 +250,10 @@ def test_target_send_guard_blocks_recent_duplicate(tmp_path, monkeypatch) -> Non
     assert second["reason"] == "delivery_unconfirmed"
 
 
-def test_stop_during_worker_start_is_not_cleared_before_work(monkeypatch):
+@pytest.mark.parametrize('dry_run', [False, True])
+def test_stop_during_worker_start_is_not_cleared_before_work(monkeypatch, dry_run):
     events = []
-    state = SimpleNamespace(paused=False, last_run_pid=None, stop_requested=False)
+    state = SimpleNamespace(paused=False, last_run_pid=None, stop_requested=False, dry_run=dry_run)
     def update(**changes):
         if 'last_run_started_at' in changes:
             state.stop_requested = True
@@ -262,10 +263,13 @@ def test_stop_during_worker_start_is_not_cleared_before_work(monkeypatch):
     monkeypatch.setattr(checker, 'control_store', SimpleNamespace(
         load_state=lambda: state, update_state=update, load_profiles=lambda: pytest.fail('must not begin work')))
     monkeypatch.setattr(checker, 'log_lifecycle', lambda *_a, **_kw: None)
-    monkeypatch.setattr(checker, '_append_run_history', lambda event, **_kw: events.append(event))
-    monkeypatch.setattr(checker, '_write_run_state', lambda **data: events.append(data['status']))
+    monkeypatch.setattr(checker, '_append_run_history', lambda event, **data: events.append((event, data)))
+    monkeypatch.setattr(checker, '_write_run_state', lambda **data: events.append(('state', data)))
     checker.check_tiktok_streak()
-    assert events == ['stopped', 'run_stopped', 'released']
+    history, snapshot, release = events
+    assert history[0] == 'run_stopped' and snapshot == ('state', history[1])
+    assert history[1]['status'] == 'stopped' and history[1]['dry_run'] is dry_run
+    assert release == 'released'
     assert state.last_run_pid is None and not state.stop_requested
 
 
