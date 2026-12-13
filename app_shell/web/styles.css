@@ -396,15 +396,6 @@ h1 {
   overflow-wrap: anywhere;
 }
 
-.quick-card .button-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
-}
-
-.quick-card .btn {
-  width: 100%;
-}
-
 .refresh-state {
   min-width: 136px;
   font-variant-numeric: tabular-nums;
@@ -584,7 +575,6 @@ h1 {
   }
 }
 
-.hero-grid,
 .content-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(320px, 0.84fr);
@@ -593,32 +583,11 @@ h1 {
   align-items: start;
 }
 
-.card-grid {
-  display: grid;
-  gap: 12px;
-  margin-bottom: 14px;
-}
-
-.card-grid.four {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-}
-
-.card-grid.six {
-  grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
-}
-
 #view-profiles .content-grid {
   grid-template-columns: minmax(0, 1fr) minmax(300px, 0.76fr);
 }
 
-.focus-grid {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-
-.panel,
-.health-panel,
-.quick-card,
-.metric-card {
+.panel {
   min-width: 0;
   background: var(--surface);
   border: 1px solid var(--line);
@@ -627,36 +596,12 @@ h1 {
   transition: transform 160ms ease, box-shadow 160ms ease, border-color 160ms ease;
 }
 
-.panel:hover,
-.health-panel:hover,
-.quick-card:hover,
-.metric-card:hover {
+.panel:hover {
   box-shadow: var(--shadow-hover);
 }
 
-.health-panel,
-.quick-card,
 .panel {
   padding: 18px;
-}
-
-.health-panel {
-  min-height: 210px;
-  display: grid;
-  align-content: start;
-  gap: 14px;
-}
-
-.health-panel.ok {
-  border-color: var(--green-line);
-}
-
-.health-panel.warning {
-  border-color: var(--amber-line);
-}
-
-.health-panel.critical {
-  border-color: var(--red-line);
 }
 
 .panel-title {
@@ -666,12 +611,8 @@ h1 {
   margin-bottom: 12px;
 }
 
-.disclosure,
-.inline-disclosure {
-  min-width: 0;
-}
-
 .disclosure {
+  min-width: 0;
   margin-bottom: 14px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
@@ -679,8 +620,7 @@ h1 {
   box-shadow: var(--shadow);
 }
 
-.disclosure > summary,
-.inline-disclosure > summary {
+.disclosure > summary {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -693,42 +633,23 @@ h1 {
   list-style: none;
 }
 
-.disclosure > summary::-webkit-details-marker,
-.inline-disclosure > summary::-webkit-details-marker {
+.disclosure > summary::-webkit-details-marker {
   display: none;
 }
 
-.disclosure > summary::after,
-.inline-disclosure > summary::after {
+.disclosure > summary::after {
   content: "+";
   color: var(--muted);
   font-size: 20px;
   font-weight: 400;
 }
 
-.disclosure[open] > summary::after,
-.inline-disclosure[open] > summary::after {
+.disclosure[open] > summary::after {
   content: "−";
 }
 
 .disclosure-content {
   padding: 0 14px 14px;
-}
-
-.inline-disclosure {
-  margin-top: 12px;
-  border-top: 1px solid var(--line);
-}
-
-.inline-disclosure > summary {
-  min-height: 38px;
-  padding: 0;
-  color: var(--muted);
-  font-size: 12px;
-}
-
-.compact-actions {
-  margin-top: 2px;
 }
 
 .browser-disclosure {
@@ -739,132 +660,6 @@ h1 {
   box-shadow: none;
 }
 
-.health-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 18px;
-}
-
-.health-label {
-  font-size: 28px;
-  line-height: 1.05;
-  font-weight: 800;
-}
-
-.health-score {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  font-size: 64px;
-  line-height: 0.95;
-  font-weight: 800;
-  white-space: nowrap;
-}
-
-.health-score small {
-  color: var(--muted);
-  font-size: 20px;
-}
-
-.health-summary {
-  margin-top: 8px;
-  max-width: 620px;
-  color: var(--muted);
-}
-
-.focus-card {
-  min-height: 132px;
-}
-
-.focus-value {
-  color: var(--ink);
-  font-size: 24px;
-  line-height: 1.08;
-  font-weight: 800;
-  overflow-wrap: anywhere;
-}
-
-.focus-meta {
-  margin-top: 10px;
-  color: var(--muted);
-  font-size: 13px;
-  line-height: 1.35;
-  overflow-wrap: anywhere;
-}
-
-.score-track {
-  height: 10px;
-  overflow: hidden;
-  border-radius: 999px;
-  background: var(--surface-soft);
-}
-
-.score-track span {
-  display: block;
-  width: 0;
-  height: 100%;
-  border-radius: inherit;
-  background: var(--blue);
-  transition: width 360ms ease;
-}
-
-.health-panel.ok .score-track span {
-  background: var(--green);
-}
-
-.health-panel.warning .score-track span {
-  background: var(--amber);
-}
-
-.health-panel.critical .score-track span {
-  background: var(--red);
-}
-
-.health-flags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.health-flag {
-  border-radius: 999px;
-  padding: 6px 9px;
-  font-size: 12px;
-  font-weight: 800;
-  background: var(--surface-soft);
-  color: var(--muted);
-}
-
-.health-flag.ok {
-  background: var(--green-soft);
-  color: var(--green);
-}
-
-.health-flag.warning {
-  background: var(--amber-soft);
-  color: var(--amber);
-}
-
-.health-flag.critical {
-  background: var(--red-soft);
-  color: var(--red);
-}
-
-.health-flag.info {
-  background: var(--info-soft);
-  color: var(--info);
-}
-
-.metric-card {
-  min-width: 0;
-  padding: 14px;
-  min-height: 110px;
-  display: grid;
-  align-content: start;
-}
-
-.metric-card.changed,
 .status-pill.changed {
   animation: pulse-change 520ms ease;
 }
@@ -892,12 +687,6 @@ h1 {
     transform: translateX(0);
     opacity: 0.35;
   }
-}
-
-.metric-label {
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 800;
 }
 
 .metric-value {
@@ -1344,10 +1133,6 @@ h1 {
   font-weight: 800;
 }
 
-.sub-title {
-  margin-top: 18px;
-}
-
 .profile-list,
 .target-list,
 .dependency-list,
@@ -1365,9 +1150,6 @@ h1 {
 .queue-help { margin-bottom: 0; }
 .profile-create-disclosure { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px; }
 .profile-create-disclosure .profile-form { margin: 12px 0 0; }
-.profile-options { margin: 0; padding: 0; border: 0; font-size: 12px; align-self: center; }
-.profile-options > summary { padding: 8px 0; gap: 8px; }
-.profile-options[open] { flex-basis: 100%; }
 .profile-run-status { flex-shrink: 0; }
 .profile-top { flex-wrap: wrap; }
 .profile-queue-panel .worker-queue-row { border-top: 1px solid var(--line); }
@@ -1995,16 +1777,9 @@ h1 {
   }
 
   .topbar,
-  .hero-grid,
-  .focus-grid,
   .content-grid,
-  #view-profiles .content-grid,
-  .card-grid.four {
+  #view-profiles .content-grid {
     grid-template-columns: 1fr;
-  }
-
-  .card-grid.six {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
   .status-strip {
@@ -2025,10 +1800,6 @@ h1 {
     display: flex;
     flex-wrap: wrap;
     gap: 8px 14px;
-  }
-
-  .health-head {
-    align-items: flex-start;
   }
 
   .signal-list {
@@ -2105,7 +1876,6 @@ h1 {
     margin-bottom: 10px;
   }
 
-  .topbar .eyebrow { display: none; }
 
   h1 {
     font-size: 23px;
@@ -2165,25 +1935,8 @@ h1 {
     width: 100%;
   }
 
-  .health-head {
-    display: grid;
-    gap: 10px;
-  }
-
-  .health-label {
-    font-size: 24px;
-  }
-
-  .health-score {
-    font-size: 52px;
-  }
-
   .text-editor {
     min-height: 420px;
-  }
-
-  .card-grid.six {
-    grid-template-columns: 1fr;
   }
 
   .performance-cards,
@@ -2218,16 +1971,8 @@ h1 {
 #diagnostic-summary { color: var(--ink); font-weight: 600; font-size: 15px; margin-bottom: 6px; }
 #diagnostic-meta, #diagnostic-test-result { margin: 4px 0 0; }
 #diagnostic-timing { margin: 8px 0 0; color: var(--blue); font-weight: 500; }
-.diagnostic-check .hint:empty { display: none; }
-.diagnostic-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: 12px; }
-.diagnostic-check { min-width: 0; overflow-wrap: anywhere; }
-.diagnostic-check .badge { margin-bottom: 8px; }
-.diagnostic-check h3 { margin: 4px 0; font-size: 16px; }
-.diagnostic-check p { line-height: 1.5; }
 /* Keep primary controls and profile forms visible without opening a disclosure. */
 #launch-profile, #message-scope { width: 100%; }
-.quick-card .button-grid { margin-top: 12px; }
-.quick-card .sub-title { margin-top: 20px; }
 .profile-create-disclosure { margin-top: 24px; }
 .result-ok { color: var(--green); }
 .result-warn { color: var(--amber); }

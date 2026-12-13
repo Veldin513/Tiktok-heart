@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 import re
 import time
@@ -23,6 +24,7 @@ def schedule_enabled(status: dict[str, Any]) -> bool | None:
 
 DEFAULT_WORKER_SCHEDULE_TASK_NAME = "Yara TikTok Worker"
 DEFAULT_WORKER_STARTUP_TASK_SUFFIX = " Startup"
+OTHER_INSTALLATION = "Расписание Windows относится к другой папке TikTok Heart."
 
 
 class WorkerScheduleService:
@@ -151,6 +153,20 @@ if ($changed) {
         return None
 
     def normalize_status(self, status: dict[str, Any]) -> dict[str, Any]:
+        # Windows task names are shared between installations. A second copy must
+        # never advertise (or reanchor) the first copy's next run.
+        tasks = status.get("tasks") or {}
+        for task in (tasks.get("repeat"), tasks.get("startup"), status):
+            if not task or not task.get("installed"):
+                continue
+            args = str(task.get("action_arguments") or "").strip()
+            match = re.match(r'^"?(.+?[\\/]start_worker\.(?:vbs|ps1|bat))"?(?:\s|$)', args, re.I)
+            if match and ntpath.isabs(match[1]):
+                path = ntpath.normcase(ntpath.normpath(match[1]))
+                root = ntpath.normcase(ntpath.normpath(str(self.adapter.base_dir)))
+                if ntpath.dirname(path) not in (root, ntpath.join(root, 'scripts', 'windows')):
+                    return {**self._missing_status(state="other_installation"),
+                            "other_installation": True, "schedule_warning": OTHER_INSTALLATION}
         normalized = dict(status)
         repeat = (normalized.get("tasks") or {}).get("repeat") or normalized
         next_ts = self.parse_timestamp(normalized.get("next_run_time"))

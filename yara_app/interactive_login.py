@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from yara_app.fileio import atomic_write_text, read_json
+from yara_app.journal_writer import login_event
 from yara_app.native_login import (
     LOGIN_PENDING,
     browser_lease,
@@ -267,6 +268,9 @@ class InteractiveLogin:
         photo = None
         terminal_stage = 'failed'
         terminal_text = 'Не получилось войти. Попробуйте ещё раз.'
+        channel = 'Telegram' if self.channel == 'telegram' else 'приложение'
+        method = 'по QR-коду' if session.method == 'qr' else 'по логину'
+        login_event(root, f'Начат вход {method} через {channel}.')
         try:
             with browser_lease(browser):
                 if not self.allowed(session.owner, session.profile):
@@ -406,5 +410,7 @@ class InteractiveLogin:
             session.stop.set()
             with self.lock:
                 self.sessions.pop(session.id, None)
+            # Only terminal_text comes from the fixed set of safe UI explanations.
+            login_event(root, f'Вход через {channel}. {terminal_text}', 'WARNING' if terminal_stage == 'failed' else 'INFO')
             with suppress(Exception):
                 self._emit(session, terminal_stage, terminal_text)

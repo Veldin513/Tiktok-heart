@@ -13,6 +13,7 @@ from contextlib import ExitStack, suppress
 import psutil
 
 from yara_app.fileio import atomic_write_text, file_lock, read_json
+from yara_app.journal_writer import append_event
 from yara_app.notifications import notify_worker_result
 from yara_app.telegram_setup import parse_chat_ids
 
@@ -72,6 +73,10 @@ class WorkerQueue:
                 profiles.add(item['profile'])
         return data
 
+    def _event(self, message, level='INFO'):
+        # The GUI and Telegram process do not share the dispatcher's stderr.
+        append_event(self.adapter.common_logs_dir / 'worker_queue.log', message, level)
+
     def save(self, data):
         data['history'] = data['history'][-50:]
         atomic_write_text(self.path, json.dumps(data, ensure_ascii=False, indent=2))
@@ -79,7 +84,7 @@ class WorkerQueue:
     def snapshot(self):
         try:
             data = self.read()
-        except ValueError:
+        except (ValueError, OSError):
             return {'waiting': [], 'awaiting_login': [], 'current': None, 'paused': True,
                     'error': 'Очередь не удалось прочитать. Данные сохранены; нужен администратор.'}
         labels = {p.key: p.label for p in self.adapter.get_profiles()}
@@ -131,6 +136,7 @@ class WorkerQueue:
             held.pop('blocked_at', None)
             data['waiting'].append(held)
             self.save(data)
+            self._event(f'Заявка профиля {profile.key} возвращена после входа. Место {len(data["waiting"])}.')
             return len(data['waiting'])
         position = next((i + 1 for i, item in enumerate(data['waiting']) if item['profile'] == profile.key), None)
         if position is not None:
@@ -154,7 +160,7 @@ class WorkerQueue:
             'message_revision': self.adapter.get_profile_messages(profile.key)['revision'],
             'created_at': time.time(), 'fingerprint': targets_fingerprint(profile)})
         self.save(data)
-        logger.info('Профиль %s добавлен в очередь: место %s', profile.key, len(data['waiting']))
+        self._event(f'Профиль {profile.key} добавлен в очередь. Место {len(data["waiting"])}.')
         return len(data['waiting'])
 
     def cancel(self, profile=None, *, expected_token=None):
@@ -172,7 +178,9 @@ class WorkerQueue:
             for item in removed:
                 data['history'].append({**item, 'status': 'cancelled', 'finished_at': time.time()})
             self.save(data)
-            logger.info('Из очереди убрано ожидающих запусков: %s', len(removed))
+            if removed:
+                scope = f' для профиля {profile}' if profile else ''
+                self._event(f'Отменено заявок{scope}: {len(removed)}.')
             return len(removed)
 
     def kick(self):
@@ -186,6 +194,7 @@ class WorkerQueue:
             return True
         script = self.adapter.base_dir / 'scripts' / 'worker_queue_runner.py'
         if not script.is_file():
+            self._event('Не найден файл запуска очереди. Проверьте установку приложения.', 'ERROR')
             return False
         env = os.environ.copy()
         env.pop('WORKER_FORCE_SEND_ON_BOOT', None)
@@ -237,6 +246,10 @@ class WorkerQueue:
                 data['current'] = None
                 data['history'].append({**job, 'status': status, 'finished_at': time.time(), 'error': error})
                 self.save(data)
+                if status == 'finished':
+                    self._event(f'Завершён процесс профиля {job["profile"]}. Результат указан в истории запусков.')
+                else:
+                    self._event(f'Не удалось выполнить заявку профиля {job["profile"]}. Проверьте настройки и вход.', 'ERROR')
 
     @staticmethod
     def wait_for_process(pid):
@@ -264,14 +277,19 @@ class WorkerQueue:
                 data = self.read()
                 status = self.adapter.get_worker_status()
                 current = data.get('current')
+                # Windows may hand off to a child with a different PID. Only a
+                # known different profile proves a live worker is unrelated.
+                active = self.adapter._running_worker_profile(status) if current and status.running else None
+                if current and (not status.running or (active and active != current['profile'])):
+                    interrupted = current
+                    data['current'] = None
+                    data['history'].append({**current, 'status': 'interrupted', 'finished_at': time.time()})
+                    self.save(data)
+                    self._event(f'Запуск профиля {current["profile"]} прерван. Проверьте чат перед повтором.', 'WARNING')
+                    current = None
                 if status.running:
                     pid = status.pid
                 else:
-                    if current:
-                        interrupted = current
-                        data['current'] = None
-                        data['history'].append({**current, 'status': 'interrupted', 'finished_at': time.time()})
-                        self.save(data)
                     state = self.adapter.get_control_state()
                     if state.get('paused') or state.get('stop_requested') or not data['waiting']:
                         pid = None
@@ -292,6 +310,7 @@ class WorkerQueue:
                             data['current'] = None
                             data['awaiting_login'].append({**job, 'blocked_at': time.time()})
                             self.save(data)
+                            self._event(f'Заявка сохранена. Нужен вход в профиль {job["profile"]}.', 'WARNING')
                             pid = None
                         except Exception as exc:
                             failure = str(exc) or 'Не удалось проверить заявку из очереди.'
@@ -302,13 +321,20 @@ class WorkerQueue:
                                     ignore_cooldown=job['ignore_cooldown'], boot_force=job['boot_force'])
                                 if not started.running or not started.pid:
                                     raise RuntimeError('Не удалось запустить отправку из очереди.')
-                                pid = started.pid
-                                data['current'] = {**job, 'pid': pid, 'started_at': time.time()}
-                                self.save(data)
-                                logger.info('Начат запуск профиля %s из очереди', job['profile'])
                             except Exception as exc:
                                 failure = str(exc) or 'Не удалось запустить отправку из очереди.'
                                 pid = None
+                            else:
+                                pid = started.pid
+                                job = {**job, 'pid': pid, 'started_at': time.time()}
+                                data['current'] = job
+                                try:
+                                    self.save(data)
+                                except OSError:
+                                    # The claim is already durable. Losing metadata
+                                    # must not turn a live worker into a failed run.
+                                    logger.warning('Не удалось записать PID %s в очередь. Ожидаю завершения процесса.', pid)
+                                self._event(f'Начат запуск профиля {job["profile"]} из очереди.')
             if interrupted:
                 self._report_failed(interrupted, 'Результат прерванного запуска нужно проверить. Автоматического повтора нет.')
             if awaiting_login is not None:

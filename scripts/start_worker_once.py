@@ -252,59 +252,58 @@ def start_scheduled(adapter, original, *, boot_request=False, can_wait=True):
         print_lifecycle('skip_schedule_changed')
         return 0
 
-    def resume_queue():
+    def resume_queue() -> int:
         resume = getattr(adapter, 'resume_worker_queue', None)
-        if resume:
-            resume()
+        try:
+            if not resume or resume() is not False:
+                return 0
+        except (OSError, ValueError) as exc:
+            print_lifecycle('queue_resume_failed', reason=type(exc).__name__)
+            return 3
+        print_lifecycle('queue_resume_failed', reason='runner_unavailable')
+        return 3
+
     running_profile = adapter._running_worker_profile(status) if status.running else None
     if status.running and running_profile in (None, state.get('active_profile')):
-        resume_queue()
         print_lifecycle("skip_worker_running", pid=status.pid)
-        return 0
-    def report_blocked(reason: str) -> None:
+        return resume_queue()
+
+    def report_blocked(reason: str) -> int:
         notify_worker_result(adapter, {'profile_name': state.get('active_profile'), 'results': []},
                              status='failed', reason=reason)
-        resume_queue()
+        return resume_queue()
 
     if state.get('paused') or state.get('stop_requested'):
         print_lifecycle('skip_control_flag', paused=bool(state.get('paused')), stop_requested=bool(state.get('stop_requested')))
         return 0
     active = next((profile for profile in adapter.get_profiles() if profile.key == state.get('active_profile')), None)
     if active is None or not active.enabled:
-        resume_queue()
         print_lifecycle('skip_profile_disabled')
-        return 0
+        return resume_queue()
     profile_root = adapter._bot_profile_root(key)
     if (profile_root / 'state' / 'session_import_required.json').exists():
         print_lifecycle('skip_session_import_required')
-        report_blocked('session_import_required')
-        return 0
+        return report_blocked('session_import_required')
     if (profile_root / 'browser' / '.session_import.lock').exists():
         print_lifecycle('skip_session_import_running')
-        report_blocked('session_import_running')
-        return 0
+        return report_blocked('session_import_running')
     if (profile_root / 'browser' / '.manual_login.json').exists():
         print_lifecycle('skip_manual_login_pending')
-        report_blocked('manual_login_pending')
-        return 0
+        return report_blocked('manual_login_pending')
     backoff_left = adapter._auth_backoff_seconds_left(profile_root / 'state' / 'auth_backoff.json')
     if backoff_left > 0:
         print_lifecycle('skip_auth_backoff', seconds_left=backoff_left)
-        report_blocked('auth_backoff')
-        return 0
+        return report_blocked('auth_backoff')
     queue = adapter.queue_snapshot(key)
     if queue.get('duplicate_targets'):
         print_lifecycle('skip_duplicate_targets')
-        report_blocked('duplicate_targets')
-        return 0
+        return report_blocked('duplicate_targets')
     if int(queue.get('target_count') or 0) == 0:
         print_lifecycle('skip_no_targets')
-        report_blocked('no_targets')
-        return 0
+        return report_blocked('no_targets')
     if queue.get('unconfirmed_count') == queue['target_count']:
         print_lifecycle('skip_delivery_unconfirmed')
-        report_blocked('delivery_unconfirmed')
-        return 0
+        return report_blocked('delivery_unconfirmed')
     # Only the explicit sign-in task may bypass cooldown. A recovery tick after
     # a recent reboot must still honour the user's disabled startup setting.
     boot_force = boot_request and configure_boot_force_environment(adapter, force=True, profile_key=key)
@@ -315,9 +314,9 @@ def start_scheduled(adapter, original, *, boot_request=False, can_wait=True):
             return start_scheduled(adapter, original, can_wait=False)
     if not boot_force and int(queue.get("target_count") or 0) > 0 and int(queue.get("ready_count") or 0) == 0:
         if int(queue.get('cooldown_count') or 0) < int(queue.get('target_count') or 0):
-            report_blocked('delivery_unconfirmed')
+            queue_result = report_blocked('delivery_unconfirmed')
         else:
-            resume_queue()
+            queue_result = resume_queue()
         wait_seconds = int(queue.get("next_send_in_s") or 0)
         print_lifecycle("skip_all_cooldown", target_count=queue.get("target_count"), next_ready_in_s=wait_seconds)
         try:
@@ -326,7 +325,7 @@ def start_scheduled(adapter, original, *, boot_request=False, can_wait=True):
         except Exception:
             print_lifecycle('schedule_update_failed', reason='check_task_permissions_and_save_schedule')
             return 3
-        return 0
+        return queue_result
 
     try:
         # Успех здесь означает запуск процесса или приём заявки в очередь.

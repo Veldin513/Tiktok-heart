@@ -47,6 +47,8 @@ def test_public_project_backup_excludes_runtime_private_files(tmp_path: Path, mo
     _write(tmp_path / "message_pool.txt", "private text")
     _write(tmp_path / "scripts" / ".env.local", "private settings")
     _write(tmp_path / "app_shell" / "web" / "app.js", "console.log('ok')")
+    _write(tmp_path / "UPDATE_MANIFEST.json", "{}")
+    _write(tmp_path / "release" / "source_updates" / "restore.json", "local only")
     _write(tmp_path / "control" / "control_state.example.json", "{}")
     _write(tmp_path / "control" / "control_state.json", "{}")
     _write(tmp_path / "profiles" / "main" / "browser" / "user_data" / "Default" / "Network" / "Cookies")
@@ -72,6 +74,8 @@ def test_public_project_backup_excludes_runtime_private_files(tmp_path: Path, mo
     assert "message_pool.txt" not in names
     assert "scripts/.env.local" not in names
     assert "app_shell/web/app.js" in names
+    assert "UPDATE_MANIFEST.json" in names
+    assert "release/source_updates/restore.json" not in names
     assert "control/control_state.example.json" in names
     assert "control/control_state.json" not in names
     assert not any(name.startswith("profiles/") for name in names)

@@ -351,6 +351,9 @@ class DiagnosticService:
         def schedule():
             data = adapter.get_worker_schedule_status_cached(max_age_seconds=0) if fresh_schedule else adapter.get_worker_schedule_status_cached()
             automatic = schedule_enabled(data)
+            if data.get('other_installation'):
+                return result('info', 'Расписание другой копии',
+                              'Эта папка запускается вручную. Расписание другой установки не изменено.')
             if automatic is None:
                 return result('unknown', 'Не удалось проверить', 'Windows не подтвердил состояние задач. Откройте управление расписанием.')
             if not data.get('installed'):

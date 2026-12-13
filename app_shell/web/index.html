@@ -4,11 +4,12 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>TikTok Heart</title>
-    <link rel="stylesheet" href="/styles.css?v=2.1.2" />
+    <link rel="stylesheet" href="/styles.css?v=2.3.0" />
     <link rel="stylesheet" href="/editors.css" />
     <link rel="stylesheet" href="/settings.css" />
     <link rel="stylesheet" href="/diagnostics.css" />
     <link rel="stylesheet" href="/logs.css" />
+    <link rel="stylesheet" href="/activity.css" />
   </head>
   <body>
     <div class="app-shell">
@@ -99,12 +100,14 @@
               </article>
               <article class="panel home-history">
                 <div class="history-heading">
-                  <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2.2 7M3 5v6h6M12 7v5l3 2"/></svg>Последняя попытка</h2>
-                  <button class="home-link" data-open-log-source="worker_stdout" data-advanced>Журнал</button>
+                  <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2.2 7M3 5v6h6M12 7v5l3 2"/></svg>Последние запуски</h2>
+                  <button class="home-link" id="home-all-runs">История</button>
+                  <button class="home-link" data-open-log-source="worker_stdout" data-advanced>События</button>
                 </div>
-                <p id="home-last-result" role="status">Загрузка…</p>
+                <div role="status"><button type="button" id="home-last-result" disabled>Загрузка…</button></div>
                 <p id="home-last-meta" class="hint"></p>
                 <p id="home-notification" class="hint"></p>
+                <div id="home-earlier" hidden></div>
               </article>
             </div>
 
@@ -136,6 +139,13 @@
                   <button class="btn secondary" data-action="stop_all" title="Остановить отправку, очередь и бота"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12q2 0 2 2v12q0 2-2 2H6q-2 0-2-2V6q0-2 2-2Z"/></svg>Остановить всё</button>
                 </div>
                 <p id="home-stop-error" class="hint" role="alert" hidden></p>
+              </article>
+              <article class="panel home-availability" hidden>
+                <div class="history-heading">
+                  <h2 title="Когда закончится пауза между отправками"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l4 2"/></svg>Паузы у адресатов</h2>
+                  <button type="button" class="home-link" id="availability-open">Все</button>
+                </div>
+                <div id="availability-list"></div>
               </article>
             </div>
           </div>
@@ -210,6 +220,11 @@
               <div class="editor-heading">
                 <h2 class="editor-title">Профили</h2>
                 <span class="hint">Выберите имя для просмотра адресатов</span>
+              </div>
+              <div class="profile-search" hidden>
+                <input id="profile-search" class="input" type="search" placeholder="Поиск по профилям" aria-label="Поиск по профилям" autocomplete="off" aria-controls="profiles-list">
+                <button id="profile-search-clear" class="btn ghost" type="button" hidden>Сбросить</button>
+                <span id="profile-search-summary" class="hint" role="status"></span>
               </div>
               <div id="profiles-list" class="profile-list"></div>
               <div id="create-profile-details" class="profile-create-disclosure">
@@ -480,6 +495,16 @@
               </div>
               <pre id="maintenance-result" class="mono-block compact small-block"></pre>
             </article>
+            <article id="source-updates" class="panel">
+              <h2>Обновление приложения <span class="badge info" id="update-version"></span></h2>
+              <p class="hint" id="update-message" role="status">Проверка на GitHub запускается вручную. Перед установкой сохраняется предыдущая версия.</p>
+              <div class="button-grid">
+                <button class="btn primary" id="update-check">Проверить обновления</button>
+                <button class="btn secondary" id="update-status">Проверить локальную копию</button>
+                <button class="btn primary" id="update-install" hidden>Установить</button>
+                <button class="btn secondary" id="update-rollback" hidden>Вернуть версию</button>
+              </div>
+            </article>
           </div>
         </section>
 
@@ -502,6 +527,7 @@
               <p id="diagnostic-meta" class="hint"></p>
               <p id="diagnostic-timing" class="hint" hidden></p>
               <p id="diagnostic-test-result" class="hint" role="status"></p>
+              <div id="diagnostic-comparison" class="hint" hidden></div>
             </article>
             <div class="diagnostic-body span-2">
               <div id="diagnostic-results"></div>
@@ -513,7 +539,7 @@
               </article>
             </div>
             <article class="panel span-2" data-advanced>
-              <div class="panel-title">Зависимости</div>
+              <div class="panel-title" id="diagnostic-dependencies" tabindex="-1">Зависимости</div>
               <div id="dependency-list" class="dependency-list"></div>
             </article>
             <article class="panel span-2" data-advanced>
@@ -592,7 +618,29 @@
         </section>
 
         <section class="view" id="view-logs">
-          <article class="panel">
+          <div class="activity-tabs" role="group" aria-label="Вид журнала">
+            <button type="button" id="tab-events" aria-pressed="true">События</button>
+            <button type="button" id="tab-runs" aria-pressed="false">Запуски</button>
+          </div>
+          <article id="run-archive" class="panel" hidden>
+            <div class="run-filters">
+              <label>Профиль<select id="runs-profile" class="select"></select></label>
+              <label>Дата<input type="date" id="runs-date" class="input"></label>
+              <label>Результат<select id="runs-filter" class="select">
+                <option value="">Все запуски</option>
+                <option value="accepted">Приняты</option>
+                <option value="problem">Требуют проверки</option>
+                <option value="skipped">Пропущены</option>
+                <option value="stopped">Остановлены</option>
+                <option value="check">Тестовые</option>
+              </select></label>
+              <label>Адресат<input type="search" class="input" id="runs-target" placeholder="Поиск по имени"></label>
+            </div>
+            <div class="run-info"><span id="runs-info" class="hint" role="status"></span>
+              <button class="home-link" id="runs-reset" hidden>Сбросить фильтры</button></div>
+            <div id="run-list"></div>
+          </article>
+          <article id="log-events" class="panel">
             <div class="log-heading">
               <h2>События приложения</h2>
               <button id="log-latest" class="home-link" hidden></button>
@@ -607,7 +655,8 @@
                   <option value="auth_debug" data-profile="true">Вход в TikTok</option>
                   <option value="worker_scheduler">Планировщик Windows</option>
                   <option value="worker_queue">Очередь</option>
-                  <option value="launcher_log">Запуск приложения</option>
+                  <option value="launcher_log">Приложение</option>
+                  <option value="installation">Установка</option>
                   <option value="telegram_log">Бот Telegram</option>
                   <option value="app_shell_perf">Быстродействие</option>
                 </select>
@@ -622,14 +671,20 @@
                 <option value="success">Успешные</option>
                 <option value="important">Важные</option>
               </select>
-              <input id="log-search" type="search" class="input" placeholder="Поиск по журналу" title="Поиск в последних строках" aria-label="Поиск по журналу" />
-              <label class="log-limit">Строк<input id="log-lines" class="mini-input" type="number" min="40" max="900" step="20" value="160" title="Количество последних строк" aria-label="Количество последних строк" /></label>
+              <input id="log-search" type="search" class="input" placeholder="Поиск на странице" title="Поиск в строках текущей страницы" aria-label="Поиск по журналу" maxlength="220" />
+              <label class="log-limit">Строк<input id="log-lines" class="mini-input" type="number" min="40" max="900" step="20" value="160" title="Строк на странице, от 40 до 900" aria-label="Количество строк на странице" /></label>
               <button id="logs-refresh" class="btn primary">Обновить</button>
             </div>
             <div class="log-info">
               <div id="logs-meta" class="hint" role="status">Загрузка…</div>
               <button id="log-reset" class="home-link" hidden>Сбросить фильтры</button>
               <button id="log-alternate" class="home-link" hidden></button>
+            </div>
+            <div class="log-pages" role="group" aria-label="Страницы журнала" hidden>
+              <button id="log-newest" class="home-link" hidden>К последним</button>
+              <span id="log-page"></span>
+              <button id="log-newer" class="home-link">← Новее</button>
+              <button id="log-older" class="home-link">Старее →</button>
             </div>
             <pre id="logs" class="log-block" tabindex="0" aria-label="Новые записи сверху"></pre>
           </article>
@@ -649,6 +704,8 @@
         </div>
       </form>
     </dialog>
-    <script src="/app.js?v=2.1.2"></script>
+    <script src="/activity.js"></script>
+    <script src="/updates.js"></script>
+    <script src="/app.js?v=2.3.0"></script>
   </body>
 </html>

@@ -1,6 +1,6 @@
 {
-  "build": "tiktok-heart-2.2-2026-10-15",
-  "version": "2.2.0",
+  "build": "tiktok-heart-2.3-2026-12-12",
+  "version": "2.3.0",
   "notes": [
     "Python runtime moved into yara_app/",
     "Legacy Windows launchers moved into scripts/windows/",

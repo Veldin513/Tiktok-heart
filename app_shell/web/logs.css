@@ -7,6 +7,28 @@
 #view-logs .log-controls .compact-select { min-width: 185px; }
 #view-logs .log-block { line-height: 1.55; }
 #view-logs .log-block:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.log-pages {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.log-pages[hidden] { display: none; }
+#log-page { margin-right: auto; font-variant-numeric: tabular-nums; }
+.log-pages .home-link:disabled { cursor: default; opacity: .5; text-decoration: none; }
+#logs.log-empty { font-family: inherit; font-size: 14px; padding: 18px; color: var(--muted); }
+.log-line mark {
+  color: var(--ink);
+  background: var(--amber-soft);
+  border-bottom: 2px solid var(--amber);
+}
+@media (max-width: 500px) {
+  .log-pages { gap: 6px 10px; }
+  #log-newest { flex-basis: 100%; text-align: left; }
+}
 @media (max-width: 620px) {
   #view-logs .log-heading h2 { flex-basis: 100%; }
   #view-logs .log-heading .btn { flex: 1 1 115px; padding: 8px; }

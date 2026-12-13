@@ -10,14 +10,11 @@ const state = {
       return "light";
     }
   })(),
-  refreshTimer: null,
   refreshInFlight: false,
   refreshQueued: false,
   refreshQueuedFull: false,
   refreshQueuedFresh: false,
   workerWatch: null,
-  lastLiveAt: 0,
-  activeQueue: null,
   activeView: "overview",
   // У редактора, разового запуска и диагностики свой выбор профиля.
   // Расписание читает active_profile на сервере. Его меняет действие set_active.
@@ -48,6 +45,9 @@ const state = {
   logSource: "worker_stdout",
   logNewest: false,
   logQuery: "",
+  logPages: [],
+  logContext: "",
+  logOlder: "",
   logSearchTimer: null,
   selectedBrowserProfile: null,
   browserRequest: 0,
@@ -130,7 +130,7 @@ function setText(selector, value) {
   const next = String(value);
   if (node.textContent !== next) {
     node.textContent = next;
-    flashChange(node.closest(".metric-card") || node);
+    flashChange(node);
   }
 }
 
@@ -224,6 +224,7 @@ function scheduleShortLabel(schedule = {}) {
 }
 
 function scheduleMetaLabel(schedule = {}) {
+  if (schedule.other_installation) return "Расписание настроено для другой папки";
   if (scheduleState(schedule) === "unknown") return "Состояние задач не удалось прочитать";
   if (!schedule.installed) return "ручной режим";
   if (schedule.enabled === false) return "Задачи Windows отключены";
@@ -396,15 +397,12 @@ function renderLiveStatus(diag, options = {}) {
   const telegram = diag.telegram_bot || {};
   const browser = diag.browser_profile || {};
   const schedule = diag.worker_schedule || {};
-  const health = diag.health || {};
   const appState = diag.state || {};
-  const messages = diag.message_pool_details || {};
-  const profiles = diag.profiles || {};
   const run = diag.run || {};
   const queue = diag.queue || {};
 
   if (options.full) {
-    renderHealth(health);
+    renderHomeReadinessLabel();
   }
 
   const waitingForSchedule = scheduleKind(schedule) === "ok";
@@ -424,16 +422,6 @@ function renderLiveStatus(diag, options = {}) {
   $("#dry-run-button").textContent = appState.dry_run ? "DRY RUN" : "LIVE";
   $("#dry-run-button").classList.toggle("danger", Boolean(appState.dry_run));
 
-  setText("#worker-value", worker.running ? "Запущен" : "Стоп");
-  setText("#worker-meta", worker.running ? `Начало: ${formatDate(worker.started_at)}` : "Можно запустить вручную или дождаться расписания");
-  setText("#telegram-value", telegram.running ? "Запущен" : "Стоп");
-  setText("#telegram-meta", `PID: ${text(telegram.pid)} · ready: ${diag.telegram_ready ? "да" : "нет"}`);
-  setText("#profile-value", text(appState.active_profile));
-  const profileValue = $("#profile-value");
-  if (profileValue) profileValue.title = text(appState.active_profile);
-  setText("#profile-meta", `${profiles.total || 0} профилей · ${browser.cookies_exists ? "cookies есть" : "cookies нет"}`);
-  setText("#messages-value", text(messages.unique_count || messages.count || 0, "0"));
-  setText("#messages-meta", `дублей: ${messages.duplicates || messages.duplicate_count || 0}`);
   setText("#schedule-value", scheduleShortLabel(schedule));
   const scheduleValue = $("#schedule-value");
   const scheduleStale = scheduleIsStale(schedule);
@@ -441,11 +429,6 @@ function renderLiveStatus(diag, options = {}) {
     ? `Просрочено: ${schedule.next_run_time || ""}`
     : (schedule.next_run_time || "");
   setText("#schedule-card-meta", scheduleMetaLabel(schedule));
-  if (browser.size_bytes !== undefined) {
-    setText("#browser-size-value", formatBytes(browser.size_bytes));
-  }
-  setText("#browser-size-meta", `${browser.backup_count || 0} backup · ${browser.cookies_exists ? "cookies есть" : "cookies нет"}`);
-  state.activeQueue = queue;
 
   $("#run-state").textContent = [
     `Статус   : ${text(run.status, "idle")}`,
@@ -461,9 +444,6 @@ function renderLiveStatus(diag, options = {}) {
 
   renderSchedule(schedule);
 
-  if (options.full || diag.health || Array.isArray(diag.run_history)) {
-    renderFocusPanel(diag);
-  }
   renderRunProgress(run);
   if (options.full || Array.isArray(diag.run_history)) {
     renderRunHistory(diag.run_history || []);
@@ -476,7 +456,7 @@ function renderLiveStatus(diag, options = {}) {
   }
 }
 
-function renderHealth(health) {
+function renderHomeReadinessLabel() {
   // The overview describes its selected profile, never a percentage calculated
   // from another profile, optional services or historical log lines.
   const selected = state.homeReadiness;
@@ -677,6 +657,20 @@ function setHomeStatus(selector, label, tone = "") {
   $(selector).closest(".home-system-item").dataset.state = tone;
 }
 
+function distinctProfileNames(profiles) {
+  const counts = new Map();
+  for (const {key, label} of profiles) counts.set(label || key, (counts.get(label || key) || 0) + 1);
+  return new Map(profiles.map(({key, label}) => {
+    const name = label || key;
+    return [key, counts.get(name) > 1 ? key + " · " + name : name];
+  }));
+}
+
+function profileOptions(profiles) {
+  const names = distinctProfileNames(profiles);
+  return profiles.map(p => new Option(names.get(p.key), p.key));
+}
+
 function renderProfileSelectors(diag) {
   const profiles = diag.profiles?.items;
   if (!Array.isArray(profiles)) return;
@@ -686,19 +680,14 @@ function renderProfileSelectors(diag) {
   if (launch.dataset.options !== signature) {
     const labels = profiles.map(p => p.label || p.key);
     const shortNames = labels.map(label => label.replace(/\s*·\s*\d{5,}$/, "") || label);
-    const counts = values => {
-      const map = new Map();
-      for (const value of values) map.set(value, (map.get(value) || 0) + 1);
-      return map;
-    };
-    const fullCounts = counts(labels);
-    const shortCounts = counts(shortNames);
-    const names = labels.map((label, i) => fullCounts.get(label) > 1 ? `${profiles[i].key} · ${label}` : label);
+    const shortCounts = new Map();
+    for (const name of shortNames) shortCounts.set(name, (shortCounts.get(name) || 0) + 1);
+    const names = distinctProfileNames(profiles);
     launch.replaceChildren(...profiles.map((p, i) =>
-      new Option(shortCounts.get(shortNames[i]) > 1 ? names[i] : shortNames[i], p.key)));
+      new Option(shortCounts.get(shortNames[i]) > 1 ? names.get(p.key) : shortNames[i], p.key)));
     launch.dataset.options = signature;
     messages.replaceChildren(new Option("Общий набор сообщений", ""),
-      ...profiles.map((p, i) => new Option(names[i], p.key)));
+      ...profiles.map(p => new Option(names.get(p.key), p.key)));
     if (state.messageScope && !profiles.some(p => p.key === state.messageScope)) {
       const removed = new Option("Профиль больше недоступен", state.messageScope);
       removed.disabled = true;
@@ -720,7 +709,7 @@ function renderProfileSelectors(diag) {
     setPlainText("#launch-readiness", "");
     setPlainText("#home-last-result", "Запусков пока нет");
     setHomeStatus("#home-protection", "Нет профиля");
-    renderHealth({});
+    renderHomeReadinessLabel();
     renderHomeQueue();
     setPlainText("#home-schedule-profile", "Профиль не выбран");
     setPlainText("#home-queue-status", "");
@@ -749,6 +738,7 @@ function renderProfileSelectors(diag) {
 }
 
 function clearHomeProfile(error = "") {
+  activity.clearHome();
   state.homeQueue = null;
   state.homeReadiness = error ? {key: state.launchProfileKey, kind: "warn", label: "Не удалось проверить"} : null;
   setHomeStatus("#home-protection", error ? "Не удалось проверить" : "Проверяем…", error ? "warn" : "");
@@ -767,7 +757,7 @@ function clearHomeProfile(error = "") {
   delete launch.dataset.launchRevision;
   setPlainText("#launch-readiness", error || "Загрузка…");
   renderHomeQueue();
-  renderHealth({});
+  renderHomeReadinessLabel();
 }
 
 function notificationSummary(report) {
@@ -838,11 +828,12 @@ function renderHomeReadiness(data, { queue, paused, stopping, dryRun, waiting, h
     label = "Пауза между отправками";
   }
   const enqueue = Boolean(queue.current || queue.waiting?.length || state.diagnostics?.worker?.running);
-  state.homeReadiness = { key, kind, label, action, dryRun, enqueue, waiting: Boolean(waiting),
+  const addTarget = data.enabled !== false && data.queue?.target_count === 0;
+  state.homeReadiness = { key, kind, label, action, dryRun, enqueue, addTarget, waiting: Boolean(waiting),
     position: waiting?.position, running: data.worker_running };
-  renderHealth({});
+  renderHomeReadinessLabel();
   setPlainText("#launch-readiness", hint);
-  const caption = { browser: "Войти в TikTok", profiles: data.enabled !== false && data.queue?.target_count === 0 ? "Добавить адресата" : "Открыть профиль",
+  const caption = { browser: "Войти в TikTok", profiles: addTarget ? "Добавить адресата" : "Открыть профиль",
     messages: "К сообщениям", queue: "К очереди", diagnostics: "Диагностика" }[action];
   showHomeAction(action, caption);
   renderHomeEditors(data);
@@ -996,17 +987,19 @@ async function loadHomeProfile() {
       paused: "Была включена пауза.",
       dry_run: "Проверка без отправки.",
     };
-    $("#home-last-result").textContent = reason === "cooldown" && result?.code === "skipped" ? "Пропущено: ещё не прошла пауза"
+    const cooldownSkip = reason === "cooldown" && result?.code === "skipped" && !run.dry_run && !run.summary?.dry_run;
+    $("#home-last-result").textContent = cooldownSkip ? "Пропущено: ещё не прошла пауза"
       : result?.label || "Запусков пока нет";
     const total = Number(run.total_targets || run.summary?.total_targets || 0);
     const accepted = Number(result?.confirmed_count || 0);
     const count = total > 1 && accepted > 0 && accepted <= total ? `TikTok принял: ${accepted} из ${total}` : "";
-    let detail = reasons[reason] || "";
-    if (result?.code === "unknown") detail = reasons.delivery_unconfirmed;
+    let detail = cooldownSkip || reason === "dry_run" ? "" : reasons[reason] || "";
+    if (result?.code === "unknown") detail = reason === "offline"
+      ? reasons.offline + " " + reasons.delivery_unconfirmed : reasons.delivery_unconfirmed;
     else if (accepted > 0) detail = detail.replace(" Отправка не начиналась.", "");
     $("#home-last-meta").textContent = [count, at ? `Когда: ${formatDate(at)}` : "", detail].filter(Boolean).join(" · ");
     // The global stop control applies to the actual worker, even when viewing another profile.
-    const activeName = running ? data.label || key : queue.current?.label || queue.current?.profile;
+    const activeName = running ? $("#launch-profile").title || data.label || key : queue.current?.label || queue.current?.profile;
     const suffix = activeName ? ` · ${activeName}` : "";
     $("#home-current-state").dataset.running = String(workerActive);
     $("#home-current-state").textContent = stopping ? `Останавливаем работу${suffix}`
@@ -1016,6 +1009,7 @@ async function loadHomeProfile() {
       : "Сейчас отправка не выполняется.";
     $("#home-last-result").className = `result-${result?.kind || "info"}`;
     $("#home-notification").textContent = notificationSummary(data.run?.notification);
+    activity.showHome(key, data);
     // Подсвечиваем только новые данные. Отсчёт секунд и обычное обновление остаются неподвижными.
     if (state.activeView === "overview" && !document.hidden) {
       if (previous?.label !== state.homeReadiness.label || previous?.kind !== state.homeReadiness.kind) {
@@ -1061,6 +1055,31 @@ function showTargetDraft(key, profiles) {
   $("#target-create-status").textContent = "";
 }
 
+function filterProfileList() {
+  const search = $("#profile-search");
+  const items = $$("#profiles-list .profile-item");
+  const selected = items.find(item => item.classList.contains("selected"));
+  let filter = search.value.trim().toLowerCase();
+  const matches = item => [item.dataset.profileKey, item.querySelector(".profile-name").textContent]
+    .some(value => value.toLowerCase().includes(filter));
+  const key = selected?.dataset.profileKey || "";
+  // После перехода из другого раздела или создания профиля оставляем его видимым.
+  if (items.length < 2 || (selected && key !== search.dataset.selected && !matches(selected))) {
+    search.value = "";
+    filter = "";
+  }
+  search.dataset.selected = key;
+  search.closest(".profile-search").hidden = items.length < 2;
+  let count = 0;
+  for (const item of items) {
+    item.hidden = Boolean(filter && !matches(item));
+    if (!item.hidden) count++;
+  }
+  $("#profile-search-clear").hidden = !search.value;
+  const summary = count ? `Найдено: ${count} из ${items.length}` : "Профили не найдены";
+  $("#profile-search-summary").textContent = filter ? summary : "";
+}
+
 function renderProfiles(diag) {
   const profiles = ((diag.profiles && diag.profiles.items) || []).filter(Boolean);
   const profilesBox = $("#profiles-list");
@@ -1075,6 +1094,7 @@ function renderProfiles(diag) {
     $("#add-target-details").hidden = true;
     $("#profile-import-shortcut").hidden = true;
     profilesBox.innerHTML = `<div class="list-item">Профили не найдены</div>`;
+    filterProfileList();
     targetsBox.innerHTML = `<div class="list-item">Нет адресатов</div>`;
     return;
   }
@@ -1086,7 +1106,8 @@ function renderProfiles(diag) {
   const selectedProfile = profiles.find((profile) => profile.key === state.selectedProfileKey) || activeProfile;
   showTargetDraft(selectedProfile.key, profiles);
   renderProfileLoginShortcut(diag);
-  $("#target-profile-caption").textContent = selectedProfile.label || selectedProfile.key;
+  const names = distinctProfileNames(profiles);
+  $("#target-profile-caption").textContent = names.get(selectedProfile.key);
 
   const cards = profiles.map((profile) => {
     const selected = profile.key === selectedProfile.key;
@@ -1102,8 +1123,9 @@ function renderProfiles(diag) {
         <button class="profile-top" data-profile-select="${escapeHtml(profile.key)}" aria-pressed="${selected}" aria-controls="profile-targets">
           <span class="profile-initial" aria-hidden="true">${escapeHtml(Array.from(profile.label || profile.key)[0])}</span>
           <span class="profile-id">
-            <span class="profile-name">${escapeHtml(profile.label || profile.key)}</span>
+            <span class="profile-name">${escapeHtml(names.get(profile.key))}</span>
             <span class="profile-meta">Адресатов: ${targetCount}${profile.active ? " · По расписанию" : ""}</span>
+            <span class="profile-login"></span>
           </span>
           <span class="badge profile-run-status"></span>
         </button>
@@ -1118,6 +1140,7 @@ function renderProfiles(diag) {
     profilesBox.innerHTML = cards;
     profilesBox.dataset.cards = cards;
   }
+  filterProfileList();
   renderProfileRunControls(diag);
 
   const targets = Array.isArray(selectedProfile.targets) ? selectedProfile.targets : [];
@@ -1209,6 +1232,12 @@ function renderProfileRunControls(diag) {
     if (!profile) continue;
     const waiting = (queue.waiting || []).find((p) => p.profile === key);
     const held = (queue.awaiting_login || []).find((p) => p.profile === key);
+    const login = item.querySelector(".profile-login");
+    const confirmed = diag.profile_login_confirmed?.[key];
+    login.textContent = confirmed === true ? "Вход подтверждён"
+      : confirmed === false ? "Вход не подтверждён" : "Нет данных о входе";
+    login.classList.toggle("confirmed", confirmed === true);
+    login.title = "По последней локальной проверке. Текущее состояние входа можно проверить в разделе «Браузер».";
     const running = queue.current?.profile === key;
     const empty = !Number(profile.target_count || profile.targets?.length || 0);
     let label = "Не запущен";
@@ -1243,20 +1272,6 @@ function renderProfileRunControls(diag) {
 }
 
 function renderDiagnosticsPanel(diag) {
-  const health = diag.health || {};
-  const issuesBox = $("#diagnostic-issues");
-  if (issuesBox) {
-    const issues = (health.issues || diag.issues || []).filter(Boolean);
-    const visible = issues.length ? issues : [{ severity: "ok", title: "Блокеров нет", details: "Диагностика не видит критичных проблем." }];
-    issuesBox.innerHTML = visible.map((issue) => `
-      <div class="list-item">
-        <span class="badge ${badgeKind(issue.severity || issue.level)}">${escapeHtml(issue.severity || issue.level || "info")}</span>
-        <strong>${escapeHtml(issue.title || "Сигнал")}</strong>
-        <div class="target-meta">${escapeHtml(issue.details || "")}</div>
-      </div>
-    `).join("");
-  }
-
   const depsBox = $("#dependency-list");
   if (depsBox) {
     const modules = ((diag.dependencies && diag.dependencies.modules) || []).filter(Boolean);
@@ -1298,72 +1313,6 @@ function renderDiagnosticsPanel(diag) {
   if (raw) {
     raw.textContent = JSON.stringify(diag, null, 2);
   }
-}
-
-function renderFocusPanel(diag = {}) {
-  const queue = diag.queue || {};
-  const health = diag.health || {};
-  const run = diag.run || {};
-  const history = Array.isArray(diag.run_history) ? diag.run_history : [];
-  const issues = Array.isArray(health.issues) ? health.issues : [];
-  const blocker = issues.find((item) => item.severity === "critical" || item.severity === "warning") || issues[0] || null;
-  const last = history.length ? history[history.length - 1] : null;
-  const runStatus = String(run.status || "unknown");
-  const runLabels = {
-    success: run.delivery_verified ? `TikTok принял ${Number(run.success_count || 0)}/${Number(run.total_targets || 0)}` : "Успех записан без подтверждения (старая версия)",
-    partial: `Частично: ${Number(run.success_count || 0)} успешно`,
-    failed: "Запуск завершён с ошибкой",
-    skipped: "Запуск пропущен",
-    stopped: "Запуск остановлен",
-    paused: "Отправка на паузе",
-    running: "Выполняется отправка",
-    starting: "Подготовка отправки",
-    idle: "Ожидание отправки",
-    unknown: "Результата пока нет",
-  };
-  const reasonLabels = {
-    cooldown: "ожидание паузы",
-    no_targets: "нет адресатов",
-    offline: "нет подключения к интернету",
-    auth_failed: "нужна авторизация",
-    auth_check_inconclusive: "страница не проверена; потеря входа не подтверждена",
-    delivery_unconfirmed: "результат отправки неизвестен — проверьте чат",
-    send_rejected: "TikTok отклонил сообщение",
-    send_not_attempted: "отправка не выполнялась",
-    chat_not_confirmed: "чат адресата не подтверждён",
-    dry_run: "тест без отправки",
-    stop_requested: "остановлено пользователем",
-    paused: "пауза",
-    recent_guard: "защита от повторной отправки",
-    unhandled_exception: "необработанная ошибка",
-  };
-  const runTimestamp = Number(run.completed_at || run.updated_at || 0);
-  const runMeta = [
-    runTimestamp ? formatDate(runTimestamp) : "",
-    Number(run.duration_seconds || 0) > 0 ? `${Number(run.duration_seconds).toFixed(1)} с` : "",
-    reasonLabels[run.reason] || run.reason || "",
-  ].filter(Boolean).join(" · ");
-
-  const nextTitle = Number(queue.ready_count || 0) > 0
-    ? `${queue.ready_count} адресатов готовы`
-    : queue.next_target
-      ? `Ждать ${formatDuration(queue.next_send_in_s)}`
-      : (run.status && run.status !== "idle" ? run.status : "Ожидание расписания");
-  const nextMeta = queue.next_target
-    ? `${queue.next_target} · ${queue.next_send_at_text || "без точного времени"}`
-    : `${Number(queue.target_count || 0)} адресатов · ${Number(queue.cooldown_count || 0)} ожидают`;
-
-  setText("#focus-next", nextTitle);
-  setText("#focus-next-meta", nextMeta);
-  setText("#focus-blocker", blocker ? blocker.title || blocker.severity : "Блокеров нет");
-  setText("#focus-blocker-meta", blocker ? blocker.details || "" : "Критичных действий сейчас нет.");
-  setText("#focus-last", run.outcome?.label || runLabels[runStatus] || runStatus || (last ? last.event : "Результата пока нет"));
-  setText(
-    "#focus-last-meta",
-    runMeta || (last
-      ? [last.time, reasonLabels[last.reason] || last.reason, last.duration_seconds ? `${last.duration_seconds} с` : ""].filter(Boolean).join(" · ")
-      : "Отправок пока не было."),
-  );
 }
 
 function renderRunProgress(run = {}) {
@@ -1748,9 +1697,7 @@ function renderSelectors(diag) {
   chromeSelect.innerHTML = chromeProfiles.map((profile) => (
     `<option value="${escapeHtml(profile.id)}">${escapeHtml(profile.label || profile.id)}</option>`
   )).join("");
-  botSelect.innerHTML = botProfiles.map((profile) => (
-    `<option value="${escapeHtml(profile.key)}">${escapeHtml(profile.label || profile.key)}</option>`
-  )).join("");
+  botSelect.replaceChildren(...profileOptions(botProfiles));
   if (oldChrome) chromeSelect.value = oldChrome;
   const activeProfile = (diag.state && diag.state.active_profile) || "";
   const selectedProfile = state.loginProfile || oldBot || (botSelect.dataset.missing ? "" : activeProfile);
@@ -1827,11 +1774,11 @@ function renderSchedule(schedule) {
     enabled.checked = scheduleState(schedule) === "enabled";
     repeat.checked = enabled.checked && Boolean(schedule.every_12_hours);
   }
-  const locked = unknown || state.scheduleSaveInFlight;
+  const locked = unknown || schedule.other_installation || state.scheduleSaveInFlight;
   enabled.disabled = locked;
   repeat.disabled = locked || !enabled.checked;
   $("#schedule-save").disabled = locked;
-  const draft = state.scheduleDirty && !unknown;
+  const draft = state.scheduleDirty && !unknown && !schedule.other_installation;
   const mode = draft ? (enabled.checked ? "Есть несохранённые изменения" : "После сохранения автозапуск отключится")
     : scheduleMetaLabel(schedule);
   const modeNode = $("#schedule-mode");
@@ -1847,6 +1794,7 @@ function renderSchedule(schedule) {
   }
   const next = scheduleNextLabel(schedule);
   $("#schedule-meta").textContent = [
+    schedule.other_installation && "Для переноса отключите автозапуск в прежней папке, затем обновите этот экран.",
     next !== "—" && `Следующий запуск: ${next}`,
     schedule.last_task_result != null && schedule.last_task_result !== "" && `Результат: ${schedule.last_task_result}`,
   ].filter(Boolean).join(" · ");
@@ -1854,6 +1802,9 @@ function renderSchedule(schedule) {
 
 function showLogMessage(message) {
   $("#logs").textContent = message;
+  $("#logs").classList.add("log-empty");
+  $(".log-pages").hidden = true;
+  state.logOlder = "";
   state.currentLogPath = "";
   $("#log-alternate").hidden = true;
   updateLogCounts();
@@ -1878,8 +1829,63 @@ function updateLastLogShortcut(profiles) {
   button.hidden = !profile;
   if (!profile) return;
   button.dataset.profile = key;
-  button.textContent = (active ? "Идёт запуск" : "Последний запуск") + " · " + (profile.label || key);
+  button.textContent = (active ? "Идёт запуск" : "Последний запуск") + " · " + distinctProfileNames(profiles).get(key);
   button.title = "Открыть журнал запуска этого профиля без фильтров";
+}
+
+function logEmptyText(data, total) {
+  if (total) return "Совпадений нет на этой странице. " + (data.older
+    ? "Проверьте более старые записи или сбросьте фильтры." : "Измените фильтр или поиск.");
+  if (data.truncated) return "Строка длиннее доступного фрагмента. Перейдите к более старым записям.";
+  const reason = {
+    worker_stdout: "Здесь появится вывод после запуска отправки или проверки этого профиля.",
+    log: "Здесь появятся события после запуска выбранного профиля.",
+    auth_debug: "Здесь появятся события входа в TikTok для выбранного профиля.",
+    worker_scheduler: "Здесь появится результат запуска по расписанию.",
+    worker_queue: "Здесь появятся события очереди.",
+    launcher_log: "Здесь появятся запуски приложения и результаты команд управления.",
+    telegram_log: "Здесь появятся события после запуска бота.",
+    app_shell_perf: "Здесь отображаются только медленные запросы.",
+    installation: "Здесь появятся записи программы установки.",
+  }[data.name];
+  return [data.exists === false ? "Файл журнала ещё не создан." : "В этом журнале пока нет записей.", reason]
+    .filter(Boolean).join(" ");
+}
+
+function renderLogLines(lines) {
+  const output = $("#logs");
+  const rows = [...lines].reverse();
+  const search = $("#log-search").value.trim().toLowerCase();
+  const old = [...output.children];
+  const same = (node, item) => node && node.textContent === item.text && node.dataset.kind === (item.kind || "");
+  if (old.length === rows.length && rows.every((item, i) => same(old[i], item))) return;
+  const topEdge = output.getBoundingClientRect().top + 1;
+  const anchor = output.scrollTop && old.find(node => node.getBoundingClientRect().bottom > topEdge);
+  const shift = anchor ? anchor.getBoundingClientRect().top : 0;
+  let index = -1;
+  if (anchor) {
+    const previous = old.indexOf(anchor);
+    // Keep repeated identical events near their previous position.
+    for (let i = 0; i < rows.length; i++) {
+      if (same(anchor, rows[i]) && (index < 0 || Math.abs(i - previous) < Math.abs(index - previous))) index = i;
+    }
+  }
+  const nodes = rows.map(item => {
+    const node = document.createElement("span");
+    node.className = "log-line " + (item.kind || "");
+    node.dataset.kind = item.kind || "";
+    const line = item.text || "";
+    const at = search ? line.toLowerCase().indexOf(search) : -1;
+    if (at < 0) node.textContent = line;
+    else {
+      const mark = document.createElement("mark");
+      mark.textContent = line.slice(at, at + search.length);
+      node.append(line.slice(0, at), mark, line.slice(at + search.length));
+    }
+    return node;
+  });
+  output.replaceChildren(...nodes);
+  if (index >= 0) output.scrollTop += nodes[index].getBoundingClientRect().top - shift;
 }
 
 function renderLogsPayload(data) {
@@ -1903,11 +1909,23 @@ function renderLogsPayload(data) {
   const lines = data.lines || [];
   const count = data.shown ?? lines.length;
   const total = data.total ?? count;
+  if (data.reset) {
+    state.logPages = [];
+    $("#logs").scrollTop = 0;
+  }
+  state.logOlder = data.older || "";
+  const page = state.logPages.length + 1;
+  $(".log-pages").hidden = !state.logOlder && page === 1;
+  $("#log-page").textContent = "Страница " + page;
+  $("#log-newer").disabled = page === 1;
+  $("#log-newest").hidden = page === 1;
+  $("#log-older").disabled = !state.logOlder;
   $("#logs-meta").textContent = [
+    data.reset && "Файл изменился. Открыты последние записи",
     "Показано " + count + " из " + total,
     data.modified_at && total && "Запись в файл " + formatDate(data.modified_at),
     total && "Новые записи сверху",
-    data.truncated && "Показана только последняя часть файла (2 МБ)",
+    data.truncated && "Часть строки за пределами 2 МБ пропущена",
   ].filter(Boolean).join(" · ");
   const other = data.options?.find(item => item.value === data.alternate);
   const alternate = $("#log-alternate");
@@ -1916,32 +1934,22 @@ function renderLogsPayload(data) {
     alternate.dataset.source = other.value;
     alternate.textContent = "Есть записи в «" + other.label + "»";
   }
-  if (!lines.length) {
-    $("#logs").textContent = total ? "Совпадений нет. Измените фильтр или поиск."
-      : data.exists === false ? "Файл журнала ещё не создан." : "В этом журнале пока нет записей.";
-    return;
-  }
-  const html = [...lines].reverse().map(item =>
-    `<span class="log-line ${escapeHtml(item.kind || "")}">${escapeHtml(item.text || "")}</span>`
-  ).join("");
-  const output = $("#logs");
-  if (output.innerHTML === html) return;
-  const top = output.scrollTop;
-  const height = output.scrollHeight;
-  output.innerHTML = html;
-  if (top > 0) output.scrollTop = top + output.scrollHeight - height;
+  $("#logs").classList.toggle("log-empty", !lines.length);
+  if (lines.length) renderLogLines(lines);
+  else $("#logs").textContent = logEmptyText(data, total);
 }
 
 async function loadLogs() {
   if (state.activeView !== "logs") return;
   clearTimeout(state.logSearchTimer);
   const request = ++state.logRequest;
+  if (activity.showingRuns()) return activity.loadArchive(request);
   const profile = $("#log-profile");
   const source = $("#log-source");
   const profiles = state.diagnostics?.profiles?.items || [];
   const key = state.logProfile || state.launchProfileKey;
   updateLastLogShortcut(profiles);
-  const filtering = Boolean($("#log-search").value) || $("#log-filter").value !== "all";
+  const filtering = Boolean($("#log-search").value.trim()) || $("#log-filter").value !== "all";
   $("#log-reset").hidden = !filtering;
   source.value = state.logSource;
   const local = source.selectedOptions[0]?.dataset.profile === "true";
@@ -1949,7 +1957,7 @@ async function loadLogs() {
   if (local) {
     const choices = JSON.stringify(profiles.map(p => [p.key, p.label]));
     if (profile.dataset.options !== choices || profile.lastElementChild?.disabled) {
-      profile.replaceChildren(...profiles.map(p => new Option(p.label || p.key, p.key)));
+      profile.replaceChildren(...profileOptions(profiles));
       profile.dataset.options = choices;
     }
     if (!profiles.some(p => p.key === key)) {
@@ -1970,8 +1978,15 @@ async function loadLogs() {
     search: $("#log-search").value, lines: $("#log-lines").value || "160",
   });
   if (local) params.set("profile_key", key);
+  const context = () => JSON.stringify([state.logSource, local ? key : null, params.get("lines")]);
+  if (state.logContext !== context()) {
+    state.logPages = [];
+    state.logContext = context();
+  }
+  const before = state.logPages.at(-1);
+  if (before) params.set("before", before);
   // Keep the file being searched even if another log is written in the meantime.
-  const newest = local && !filtering && state.logNewest && ["worker_stdout", "log"].includes(state.logSource);
+  const newest = local && !before && !filtering && state.logNewest && ["worker_stdout", "log"].includes(state.logSource);
   if (newest) params.set("newest", "1");
   const query = params.toString();
   if (query !== state.logQuery) {
@@ -1989,6 +2004,7 @@ async function loadLogs() {
     if (local && data.profile_key !== key) throw new Error("Не удалось подтвердить профиль журнала.");
     if (automatic && state.logSource !== data.name) {
       state.logSource = data.name;
+      state.logContext = context();
       params.set("name", data.name);
       state.logQuery = params.toString();
       $("#logs").scrollTop = 0;
@@ -2052,7 +2068,6 @@ async function refresh(options = {}) {
     document.documentElement.dataset.connection = "online";
     status?.classList.remove("error");
     if (useLive) {
-      state.lastLiveAt = Date.now();
       const authKeys = ["profile_key", "exists", "local_state_exists", "preferences_exists", "cookies_exists", "needs_recovery", "session_import_required", "session_validation"];
       const oldBrowser = state.diagnostics?.browser_profile || {};
       const newBrowser = diag.browser_profile || {};
@@ -2481,14 +2496,19 @@ function activateView(view, logSource = null) {
   if (view === "services" && !state.telegramDirty) {
     loadTelegramSettings();
   }
+  if (view === "services") updates.showVersion(state.diagnostics?.app?.version);
   if (view === "logs") {
     if (previous !== "logs") {
       state.logProfile = previous === "diagnostics" ? state.diagnosticProfileKey : contextProfile || state.launchProfileKey;
-      state.logSource = logSource || (state.logProfile || state.launchProfileKey ? "worker_stdout" : "launcher_log");
+      activity.selectTab(logSource === "runs");
+      activity.resetFilters();
+      state.logSource = logSource === "runs" ? "worker_stdout" :
+        logSource || (state.logProfile || state.launchProfileKey ? "worker_stdout" : "launcher_log");
       state.logNewest = state.logSource === "worker_stdout";
       $("#log-search").value = "";
       $("#log-filter").value = "all";
       state.logQuery = "";
+      state.logPages = [];
     }
     loadLogs().catch(error => toast(error.message));
   }
@@ -2503,7 +2523,7 @@ function checkGroup(item) {
 }
 
 function renderDiagnosticRows(checks, historical) {
-  const actions = {browser: "Открыть вход", profiles: "Открыть профиль", messages: "Настроить текст",
+  const actions = {browser: "К настройкам входа", profiles: "Открыть профиль", messages: "Настроить текст",
     services: "Открыть управление", logs: "Открыть журнал", protection: "Открыть защиту", overview: "На главную", mode: "Показать режим"};
   const titles = {blocked: "Мешает отправке", unknown: "Не удалось проверить", attention: "Требует внимания",
     attempt: "Последняя попытка", normal: "Состояние компонентов"};
@@ -2513,6 +2533,8 @@ function renderDiagnosticRows(checks, historical) {
     const list = items.map(item => {
       const tone = group === "blocked" ? "bad" : group === "unknown" ? "warn" : badgeKind(item.status);
       let action = Object.hasOwn(actions, item.action) ? actions[item.action] : "";
+      if (item.key === "runtime") action = "Показать зависимости";
+      if (item.key === "telegram") action = "К настройкам Telegram";
       if (item.key === "schedule") action = "К расписанию";
       if (["queue", "controls"].includes(item.key) && item.action === "profiles") action = "К очереди";
       if (["timing", "recipients"].includes(item.key)) action = "К адресатам";
@@ -2549,7 +2571,7 @@ function renderDiagnosticRows(checks, historical) {
 
 function renderDiagnosticProfiles(profiles, key) {
   const selector = $("#diagnostic-profile");
-  const options = profiles.map(p => new Option(p.label || p.key, p.key));
+  const options = profileOptions(profiles);
   const found = options.some(option => option.value === key);
   if (!found) {
     const missing = new Option(options.length ? "Выберите доступный профиль" : "Нет профилей", "");
@@ -2659,9 +2681,74 @@ async function loadCheckHistory() {
   renderCheckHistory();
 }
 
+function comparisonChecks(report) {
+  const checks = new Map();
+  for (const item of report.checks || []) {
+    if (item.key && ["ok", "info", "warning", "error", "unknown"].includes(item.status)) {
+      checks.set(item.key, item);
+    }
+  }
+  if (typeof report.self_test?.ok === "boolean") {
+    checks.set("self_test", {title: "Самотест запуска", status: report.self_test.ok ? "ok" : "error",
+      state: report.self_test.ok ? "Пройден" : "Не пройден"});
+  }
+  return checks;
+}
+
+function renderCheckComparison(current, items) {
+  const box = $("#diagnostic-comparison");
+  box.replaceChildren();
+  box.hidden = true;
+  if (!current?.profile_key || state.diagnosticHistoryError || !Number.isFinite(current.checked_at)) return;
+  const previous = items.map(item => item.report).filter(report =>
+    report.profile_key === current.profile_key && (!current.report_id || report.report_id !== current.report_id) &&
+    Number.isFinite(report.checked_at) && report.checked_at > 0 && report.checked_at < current.checked_at
+  ).sort((a, b) => b.checked_at - a.checked_at)[0];
+  box.hidden = false;
+  if (!previous) {
+    box.textContent = current.kind === "preview" && !items.length
+      ? "Нажмите «Проверить приложение», чтобы сохранить результат для сравнения."
+      : "Для сравнения нет более ранней проверки этого профиля.";
+    return;
+  }
+  const before = comparisonChecks(previous);
+  const after = comparisonChecks(current);
+  const issue = check => ["blocked", "attention"].includes(checkGroup(check));
+  const status = {ok: "Готово", info: "Сведения", warning: "Замечание", error: "Ошибка", unknown: "Не проверено"};
+  const changes = [];
+  let compared = 0;
+  for (const [key, item] of after) {
+    const old = before.get(key);
+    if (!old) continue;
+    compared++;
+    if (old.status === item.status && !!old.blocking === !!item.blocking && old.state === item.state) continue;
+    const resolved = issue(old) && !item.blocking && item.status === "ok";
+    const label = resolved ? "Устранено" : !issue(old) && issue(item) ? "Обнаружено" : "Изменилось";
+    const description = check => {
+      if (old.state !== item.state && check.state) return check.state;
+      return check.blocking ? "Мешает отправке" : status[check.status];
+    };
+    const title = item.title || old.title || "Результат проверки";
+    const jump = $("#diagnostic-current").hidden && key !== "self_test" && (issue(item) || item.status === "unknown")
+      ? `<button class="home-link" data-check-help="${escapeHtml(key)}" aria-label="Что делать · ${escapeHtml(title)}">Что делать</button>` : "";
+    changes.push(`<li><strong class="diagnostic-state ${resolved ? "ok" : issue(item) ? "warn" : ""}">${label}</strong>
+      <span>${escapeHtml(title)} · ${escapeHtml(description(old))} → ${escapeHtml(description(item))}</span>${jump}</li>`);
+  }
+  const when = formatDate(previous.checked_at);
+  const partial = compared < before.size || compared < after.size;
+  if (!changes.length) {
+    box.textContent = !compared ? "Нет общих пунктов с проверкой от " + when + "."
+      : (partial ? "Общие пункты без изменений с " : "Без изменений с ") + when;
+    return;
+  }
+  box.innerHTML = `<details><summary>Изменения с ${escapeHtml(when)} · ${changes.length}</summary>
+    <ul>${changes.join("")}</ul>${partial ? "Сравнены только общие пункты." : ""}</details>`;
+}
+
 function renderCheckHistory() {
   const key = state.diagnosticProfileKey || state.launchProfileKey;
   const items = state.diagnosticHistory.map((report, index) => ({report, index})).filter(item => item.report.profile_key === key);
+  renderCheckComparison(state.diagnosticReport, items);
   $("#diagnostic-more").hidden = items.length <= state.diagnosticHistoryLimit;
   $("#diagnostic-history").innerHTML = items.slice(0, state.diagnosticHistoryLimit).map(({report, index}) => `
     <button class="history-entry" data-check-history="${index}"
@@ -2686,6 +2773,15 @@ function bindAppChecks() {
   });
   $("#diagnostic-run").addEventListener("click", () => loadAppChecks("run"));
   $("#diagnostic-current").addEventListener("click", () => loadAppChecks());
+  $("#diagnostic-comparison").addEventListener("click", event => {
+    const help = event.target.closest("[data-check-help]");
+    if (!help) return;
+    const item = $("#diagnostic-results").querySelector(`[data-check-key="${CSS.escape(help.dataset.checkHelp)}"]`);
+    if (!item) return;
+    item.tabIndex = -1;
+    item.focus({preventScroll: true});
+    item.scrollIntoView({block: "center"});
+  });
   $("#diagnostic-more").addEventListener("click", () => {
     state.diagnosticHistoryLimit += 5;
     renderCheckHistory();
@@ -2712,6 +2808,11 @@ function bindAppChecks() {
     const view = button.dataset.checkAction;
     const key = state.diagnosticReport.profile_key;
     const check = button.closest("[data-check-key]").dataset.checkKey;
+    if (check === "runtime") {
+      applyUiMode("advanced");
+      $("#diagnostic-dependencies").focus();
+      return;
+    }
     if (view === "mode") {
       applyUiMode("advanced");
       $("#dry-run-button").focus();
@@ -2737,6 +2838,7 @@ function bindAppChecks() {
     if (view === "messages" && !await selectMessageScope(key)) return;
     if (isAdvancedView(view)) applyUiMode("advanced");
     activateView(view, view === "logs" ? button.dataset.checkSource : null);
+    if (check === "telegram") $("#telegram-state").scrollIntoView({block: "center"});
     if (check === "queue" || check === "controls") window.scrollTo(0, 0);
     if (["recipients", "timing"].includes(check) || (check === "delivery" && view === "profiles")) $("#profile-targets").scrollIntoView({block: "nearest"});
     if (view === "browser") loadSelectedBrowserProfile().catch(error => toast(error.message));
@@ -2750,6 +2852,22 @@ function renderWorkerQueue(queue, stopping = false) {
   const current = queue.current;
   const entries = queue.waiting || [];
   const held = queue.awaiting_login || [];
+  const profileItems = state.diagnostics?.profiles?.items;
+  const profiles = new Map((profileItems || []).filter(Boolean).map(profile => [profile.key, profile]));
+  const names = distinctProfileNames([...profiles.values()]);
+  const queueName = item => {
+    const name = names.get(item.profile);
+    return name && name !== (profiles.get(item.profile)?.label || item.profile) ? name : item.label || item.profile;
+  };
+  const heldReason = (item) => {
+    if (!profileItems) return "Загрузка профилей…";
+    const profile = profiles.get(item.profile);
+    if (!profile) return "Профиль недоступен";
+    if (!item.can_resume) return "";
+    if (!profile.enabled) return "Профиль отключён";
+    if (profile.duplicate_targets) return "Адресаты повторяются";
+    return stopping ? "Остановка…" : queue.paused ? "На паузе" : "";
+  };
   const dryRun = Boolean(state.diagnostics?.state?.dry_run);
   $(".queue-help").hidden = Boolean(current || entries.length || held.length || stopping || queue.error || queue.paused);
   const summary = [];
@@ -2757,9 +2875,15 @@ function renderWorkerQueue(queue, stopping = false) {
   else if (stopping) summary.push("Остановка ещё не завершена.");
   else {
     if (queue.paused) summary.push("Отправка на паузе. Ожидающие профили сохранены.");
-    else if (current) summary.push(`Сейчас: ${current.label || current.profile}.`);
+    else if (current) summary.push(`Сейчас: ${queueName(current)}.`);
     if (entries.length) summary.push(`Ожидают запуска: ${entries.length}.`);
-    if (held.length) summary.push(`Ждут входа или продолжения: ${held.length}.`);
+    const loginCount = held.filter(item => !item.can_resume && profiles.has(item.profile)).length;
+    const readyCount = held.filter(item => item.can_resume && !heldReason(item)).length;
+    const blockedCount = held.length - loginCount - readyCount;
+    if (!profileItems && held.length) summary.push("Загрузка профилей…");
+    if (loginCount) summary.push(`Ждут входа: ${loginCount}.`);
+    if (readyCount) summary.push(`Можно продолжить: ${readyCount}.`);
+    if (profileItems && blockedCount) summary.push(`Приостановлено: ${blockedCount}.`);
     if (!summary.length) summary.push("Нет ожидающих запусков");
   }
   const statusLine = $("#worker-queue-status");
@@ -2776,6 +2900,16 @@ function renderWorkerQueue(queue, stopping = false) {
   // Сохраняем фокус на неизменившихся кнопках и не повторяем эффект при автообновлении.
   const previous = new Map(Array.from(box.children, row => [row.dataset.job, row]));
   const rows = [];
+  const profileLink = (item, text) => {
+    const link = document.createElement("button");
+    link.type = "button";
+    link.className = "queue-profile-link";
+    link.textContent = text;
+    link.disabled = !profiles.has(item.profile);
+    link.dataset.queueProfile = item.profile;
+    link.title = !profileItems ? "Загрузка профилей…" : link.disabled ? "Профиль недоступен" : "Показать адресатов";
+    return link;
+  };
   const put = (row, key) => {
     row.dataset.job = key;
     const old = previous.get(key);
@@ -2788,7 +2922,7 @@ function renderWorkerQueue(queue, stopping = false) {
     const row = document.createElement("div");
     row.className = "worker-queue-row current";
     const name = document.createElement("strong");
-    name.textContent = current.label || current.profile;
+    name.append(profileLink(current, queueName(current)));
     const status = document.createElement("span");
     status.className = stopping || queue.paused ? "badge warn" : "badge ok";
     status.textContent = stopping ? "Остановка…" : queue.paused ? "На паузе" : dryRun ? "Проверка" : "Выполняется";
@@ -2800,26 +2934,30 @@ function renderWorkerQueue(queue, stopping = false) {
     const row = document.createElement("div");
     row.className = "worker-queue-row";
     const title = document.createElement("span");
-    const label = item.label || item.profile;
+    const label = queueName(item);
     const actions = document.createElement("div");
     actions.className = "worker-queue-actions";
-    title.textContent = needsLogin ? `${label} · ${item.can_resume ? "Можно продолжить" : "Нужен вход"}` : `${item.position}. ${label}`;
+    const reason = needsLogin ? heldReason(item) : "";
+    const status = reason || (item.can_resume ? "Можно продолжить" : "Нужен вход");
+    title.append(profileLink(item, needsLogin ? `${label} · ${status}` : `${item.position}. ${label}`));
+    const created = new Date(Number(item.created_at) * 1000);
+    if (created.getTime() > 0) {
+      const time = document.createElement("time");
+      time.dateTime = created.toISOString();
+      time.textContent = "В очереди с " + created.toLocaleString("ru-RU", {
+        day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"
+      });
+      title.append(time);
+    }
     if (needsLogin) {
       const action = document.createElement("button");
       action.className = "btn secondary mini";
       action.textContent = item.can_resume ? "Продолжить" : "Войти в TikTok";
-      action.disabled = Boolean(queue.error || item.can_resume && (queue.paused || stopping));
+      action.disabled = Boolean(queue.error || reason);
       if (item.can_resume) {
         action.dataset.profileAction = "start";
         action.dataset.profileKey = item.profile;
-        const profile = state.diagnostics?.profiles?.items?.find(p => p.key === item.profile);
-        action.dataset.launchRevision = profile?.launch_revision || "";
-        const reason = !profile ? "Профиль недоступен" : !profile.enabled ? "Профиль отключён"
-          : profile.duplicate_targets ? "Адресаты повторяются" : stopping ? "Остановка…" : queue.paused ? "На паузе" : "";
-        if (reason) {
-          action.disabled = true;
-          title.textContent = `${label} · ${reason}`;
-        }
+        action.dataset.launchRevision = profiles.get(item.profile)?.launch_revision || "";
       } else {
         action.addEventListener("click", () => {
           if (state.loginInProgress) { toast("Сначала завершите или отмените вход."); return; }
@@ -3061,7 +3199,8 @@ function bindActions() {
     const index = Number(button.dataset.removeTarget);
     const target = profile?.targets?.[index];
     if (!target) return;
-    if (!await confirmAction({title: "Удалить адресата?", message: `Убрать ${target.name} из профиля ${profile.label || profile.key}? История сохранится.`, confirmLabel: "Удалить", danger:true})) return;
+    const profileName = distinctProfileNames(state.diagnostics.profiles.items).get(profile.key);
+    if (!await confirmAction({title: "Удалить адресата?", message: `Убрать ${target.name} из профиля ${profileName}? История сохранится.`, confirmLabel: "Удалить", danger:true})) return;
     try {
       await api('/api/target-action', {method:'POST', body:JSON.stringify({action:'remove', profile_key:profile.key, index, target_name:target.name, profile_url:target.url || null})});
       await refresh({full:true}); toast("Адресат удалён");
@@ -3089,6 +3228,12 @@ function bindActions() {
   });
   bindSimpleLogin();
   bindTelegramSettings();
+  $("#profile-search").addEventListener("input", filterProfileList);
+  $("#profile-search-clear").addEventListener("click", () => {
+    $("#profile-search").value = "";
+    filterProfileList();
+    $("#profile-search").focus();
+  });
   $("#create-profile-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.currentTarget;
@@ -3166,14 +3311,15 @@ function bindActions() {
   });
 
   document.addEventListener("click", async (event) => {
-    const button = event.target.closest("[data-profile-select]");
+    const button = event.target.closest("[data-profile-select], [data-queue-profile]");
     if (!button) return;
-    state.selectedProfileKey = button.dataset.profileSelect;
+    if (button.dataset.queueProfile) $("#profile-search").value = "";
+    state.selectedProfileKey = button.dataset.profileSelect || button.dataset.queueProfile;
     renderProfiles(state.diagnostics || {});
     const recipients = $("#profile-targets");
     const singleColumn = recipients.offsetTop > $("#profiles-list").offsetTop;
     if (singleColumn) recipients.focus();
-    else $("#profiles-list .selected [data-profile-select]")?.focus({preventScroll: true});
+    else $("#profiles-list .selected [data-profile-select]")?.focus({preventScroll: !button.dataset.queueProfile});
   });
 
   document.addEventListener("click", (event) => {
@@ -3424,9 +3570,19 @@ function bindActions() {
   });
 
   $("#logs-refresh").addEventListener("click", () => loadLogs().catch((error) => toast(error.message)));
+  for (const button of $$("#log-older, #log-newer, #log-newest")) {
+    button.addEventListener("click", () => {
+      if (button.id === "log-older" && state.logOlder) state.logPages.push(state.logOlder);
+      else if (button.id === "log-newer") state.logPages.pop();
+      else state.logPages = [];
+      state.logNewest = false;
+      loadLogs().catch(error => toast(error.message));
+    });
+  }
   for (const button of $$("#log-latest, #log-alternate, #log-reset")) {
     button.addEventListener("click", () => {
       if (button.id === "log-latest") {
+        state.logPages = [];
         state.logProfile = button.dataset.profile;
         state.logSource = "worker_stdout";
         state.logNewest = true;
@@ -3450,7 +3606,10 @@ function bindActions() {
     loadLogs().catch(error => toast(error.message));
   });
   $("#log-filter").addEventListener("change", () => loadLogs().catch((error) => toast(error.message)));
-  $("#log-lines").addEventListener("change", () => loadLogs().catch((error) => toast(error.message)));
+  $("#log-lines").addEventListener("change", event => {
+    event.target.value = Math.max(40, Math.min(900, Math.trunc(Number(event.target.value) || 160)));
+    loadLogs().catch(error => toast(error.message));
+  });
   $("#log-search").addEventListener("input", () => {
     ++state.logRequest;
     clearTimeout(state.logSearchTimer);
@@ -3916,7 +4075,7 @@ function bindProtection() {
 }
 
 function startAutoRefresh() {
-  state.refreshTimer = setInterval(() => {
+  setInterval(() => {
     if (!state.autoRefresh || document.hidden) return;
     if (Date.now() - state.lastRefreshAt < state.autoRefreshIntervalMs - 1000) return;
     refresh({ silent: true }).catch((error) => toast(error.message));
@@ -3960,7 +4119,9 @@ function renderHomeQueue() {
       browser: "Подтвердите вход для этого профиля.",
       messages: "Выберите общий набор или добавьте свой текст.",
       profiles: queue.duplicate_targets ? "Проверьте имена и ссылки в профиле."
-        : queue.unconfirmed_count ? "Проверьте чат TikTok перед повтором." : "",
+        : queue.unconfirmed_count ? "Проверьте чат TikTok перед повтором."
+        : status.addTarget
+          ? "Укажите имя и ссылку на профиль TikTok. Затем проверьте вход в разделе «Браузер»." : "",
       diagnostics: "Не удалось прочитать очередь.",
     };
     return homeStatus("warn", status.label, details[status.action]);
@@ -4012,6 +4173,7 @@ function bindShortcuts() {
       event.preventDefault();
       if (event.repeat) return;
       if (state.uiMode === "simple") applyUiMode("advanced");
+      if (searchLogs) activity.selectTab(false);
       activateView("logs");
       if (searchLogs) $("#log-search").focus();
       return;
@@ -4049,6 +4211,8 @@ applyTheme(state.theme);
 applyUiMode(state.uiMode);
 bindNavigation();
 bindActions();
+activity.bind();
+updates.bind();
 bindAppChecks();
 bindShortcuts();
 refresh().catch((error) => toast(error.message));

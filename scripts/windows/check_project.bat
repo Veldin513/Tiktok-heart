@@ -27,5 +27,7 @@ exit /b %ERRORLEVEL%
 exit /b %ERRORLEVEL%
 
 :js
-node --check app_shell\web\app.js
-exit /b %ERRORLEVEL%
+for %%F in (app_shell\web\*.js) do (
+  node --check "%%F" || exit /b 1
+)
+exit /b 0

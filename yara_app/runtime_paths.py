@@ -60,18 +60,6 @@ class RunLock:
         self.acquired = True
         return True
 
-    def _discard_stale_lock(self) -> bool:
-        pid = _read_lock_pid(self.path)
-        if pid is not None and _process_is_running(pid) and not _lock_pid_was_reused(self.path, pid):
-            return False
-        try:
-            self.path.unlink()
-            return True
-        except FileNotFoundError:
-            return True
-        except Exception:
-            return False
-
     def release(self) -> None:
         if not self.acquired:
             return
@@ -255,14 +243,22 @@ class SafeConsoleHandler(logging.StreamHandler):
     """
 
     def emit(self, record: logging.LogRecord) -> None:
+        # StreamHandler.emit swallows UnicodeEncodeError internally and dumps the
+        # *unformatted* arguments to stderr. Write the redacted line ourselves.
+        if self.stream is None:
+            return
         try:
-            super().emit(record)
-        except UnicodeEncodeError:
-            message = self.format(record)
-            encoding = getattr(self.stream, 'encoding', None) or 'utf-8'
-            safe_message = message.encode(encoding, errors='replace').decode(encoding, errors='replace')
-            self.stream.write(safe_message + self.terminator)
+            line = self.format(record) + self.terminator
+            try:
+                self.stream.write(line)
+            except UnicodeEncodeError:
+                encoding = getattr(self.stream, 'encoding', None) or 'utf-8'
+                self.stream.write(line.encode(encoding, errors='replace').decode(encoding, errors='replace'))
             self.flush()
+        except (OSError, ValueError, LookupError, TypeError):
+            # The file handler already received the event. Never replay a
+            # partial line or expose unredacted input on a broken console.
+            return
 
 
 def configure_logging(paths: ProfilePaths) -> logging.Logger:
@@ -288,7 +284,7 @@ def configure_logging(paths: ProfilePaths) -> logging.Logger:
     auth_logger.setLevel(logging.INFO)
     auth_logger.handlers.clear()
     auth_logger.propagate = False
-    auth_file_handler = RotatingFileHandler(auth_log_file, maxBytes=1024 * 1024, backupCount=3, encoding='utf-8')
+    auth_file_handler = RotatingFileHandler(auth_log_file, maxBytes=1024 * 1024, backupCount=3, encoding='utf-8', delay=True)
     auth_file_handler.setFormatter(formatter)
     auth_logger.addHandler(auth_file_handler)
     return logging.getLogger(__name__)

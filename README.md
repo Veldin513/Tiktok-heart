@@ -1,6 +1,6 @@
 # TikTok Heart
 
-**Установка с нуля, с пояснениями для новичка: [INSTALL.md](INSTALL.md).**
+**Windows 10/11 x64** · Распакуйте ZIP и откройте **Install.bat**. При следующем запуске используйте **start_app.vbs**. [Подробная инструкция](INSTALL.md).
 
 **Setup guide: [INSTALL.md](INSTALL.md).**
 
@@ -59,7 +59,7 @@ release/            Local build output, ignored
 
 Windows 10/11, Python 3.12+, Playwright Chromium, and Google Chrome for session transfer. Building the Tauri shell also requires Node.js LTS, Rust MSVC, C++ Build Tools, Windows SDK, and WebView2.
 
-Follow [INSTALL.md](INSTALL.md) for downloads, installation, build commands, and checks after each step. A ready-made executable is not included in Git; build the desktop shell before first use.
+Extract the entire ZIP and double-click **Install.bat**. The first run downloads a local Python runtime, pinned packages and Chromium. The Windows package opens the native window. A source checkout opens the same interface in a browser. Building the native shell is optional. See [INSTALL.md](INSTALL.md).
 
 ### First Run
 
@@ -212,6 +212,13 @@ TikTok Heart - Windows-приложение для локального TikTok w
 - Backup исходников без приватных runtime-данных.
 - Диагностика, логи, готовность к запуску и обслуживание.
 
+### Что нового в 2.3
+
+- На главной видны последние запуски выбранного профиля и паузы у адресатов. Время окончания паузы может отличаться от времени автозапуска.
+- В разделе «Журнал» на вкладке «Запуски» можно искать по имени адресата, дате и результату. Раскройте строку для подробностей.
+- В «Профилях и очереди» появились поиск по профилям, состояние входа и переход из очереди к адресатам. Диагностика сравнивает проверки одного профиля и подсказывает, что делать.
+- В разделе «Управление» можно вручную [проверить обновления и вернуться к предыдущей версии](INSTALL.md#12-как-обновить-приложение).
+
 ### Что нового в 2.2
 
 - На главной разовый запуск отделён от расписания. После быстрого пропуска кнопка запуска снова доступна даже при выключенном автообновлении.
@@ -244,7 +251,7 @@ release/            Локальные сборки, игнорируются
 
 Для работы нужны Windows 10/11, Python 3.12+ и отдельный Chromium от Playwright. Google Chrome используется для переноса входа. Для сборки окна Tauri нужны Node.js LTS, Rust MSVC, C++ Build Tools, Windows SDK и WebView2.
 
-**Пошаговая установка с нуля вынесена в [INSTALL.md](INSTALL.md): ссылки на загрузку, действия в установщиках, команды и ожидаемые результаты.** Готового exe в Git нет — перед первым запуском нужно собрать оболочку по инструкции.
+**[Установка с нуля](INSTALL.md)**. Install.bat скачивает компоненты в папку приложения. В готовом архиве Windows уже есть отдельное окно. В исходниках с GitHub доступен запуск в браузере без сборки.
 
 ### Запуск
 

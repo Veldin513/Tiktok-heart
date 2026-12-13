@@ -36,7 +36,7 @@ def dispatch(tmp_path, monkeypatch):
         update_streak_stats=lambda _n: writes.append('streak') or SimpleNamespace(current_count=1, is_new_day=True),
         get_streak_count=lambda _n: 0,
     ))
-    monkeypatch.setattr(checker, 'tg', SimpleNamespace(send_target_success=lambda **_k: notifications.append('success')))
+    monkeypatch.setattr(checker, 'notify_worker_result', lambda *_a, **_kw: notifications.append('report'))
     return writes, notifications
 
 
@@ -239,9 +239,7 @@ def test_confirmed_send_with_failed_cooldown_write_keeps_no_retry_guard(dispatch
 
 def test_target_processing_does_not_contact_telegram_while_browser_is_open(dispatch, monkeypatch):
     monkeypatch.setattr(checker, 'send_message', lambda *_a: SendReceipt('123', 'client-1', 'websocket'))
-    def fail(**_kwargs):
-        raise OSError('Telegram unavailable')
-    monkeypatch.setattr(checker.tg, 'send_target_success', fail)
+    monkeypatch.setattr(checker, 'notify_worker_result', lambda *_a, **_kw: pytest.fail('Unexpected Telegram report'))
     summary = RunSummary('test', 1)
     checker.process_target(object(), Target('alice'), summary)
     assert summary.success_count == 1 and summary.failed_count == 0

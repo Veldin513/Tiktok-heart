@@ -26,6 +26,46 @@
 .queue-heading { flex: 1 1 230px; min-width: 0; }
 .queue-heading .hint { overflow-wrap: anywhere; }
 .profile-queue-panel .queue-help { margin-top: 6px; }
+.queue-profile-link {
+  max-width: 100%;
+  padding: 2px 0;
+  color: var(--ink);
+  font: inherit;
+  font-weight: 600;
+  background: none;
+  border: 0;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.queue-profile-link:disabled { color: var(--muted); cursor: default; }
+.queue-profile-link:enabled:hover { text-decoration: underline; color: var(--blue); }
+.worker-queue-row time { display: block; font-size: 13px; color: var(--muted); }
+.profile-search {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.profile-search .hint { grid-column: 1 / -1; margin: 0; }
+.profile-search .hint:empty { display: none; }
+.profile-login {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-top: 3px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.profile-login::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.profile-login.confirmed { color: var(--green); }
 .profile-layout .profile-list { gap: 4px; }
 .profile-layout .profile-item {
   padding: 10px 12px;

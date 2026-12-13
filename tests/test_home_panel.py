@@ -68,10 +68,19 @@ def test_identical_full_profile_labels_use_keys_and_reuse_unchanged_options(pane
     page, diag, _ = panel
     for item in diag['profiles']['items']:
         item.update(label='Личный · @example · 12345678')
-    page.evaluate('refresh()')
+    page.evaluate('refresh({full:true})')
     names = [f"{item['key']} · {item['label']}" for item in diag['profiles']['items']]
     assert page.locator('#launch-profile option').all_text_contents() == names
     assert page.locator('#message-scope option').all_text_contents()[1:] == names
+    assert page.locator('#bot-profile option').all_text_contents() == names
+    assert page.locator('.profile-name').all_text_contents() == names
+    page.evaluate('renderDiagnosticProfiles(state.diagnostics.profiles.items, "beta")')
+    assert page.locator('#diagnostic-profile option').all_text_contents() == names
+    page.click('#home-all-runs')
+    assert page.locator('#runs-profile option').all_text_contents() == names
+    page.click('#tab-events')
+    assert page.locator('#log-profile option').all_text_contents() == names
+    page.click('[data-view="overview"]')
     assert names[0] in page.inner_text('#home-schedule-profile')
     assert page.get_attribute('#launch-profile', 'title') == names[1]
     original = page.locator('#launch-profile option').last.element_handle()

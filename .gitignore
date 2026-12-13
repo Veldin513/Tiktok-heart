@@ -8,6 +8,8 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .venv/
+.runtime/
+.heart-setup-*/
 venv/
 .env
 .env.*

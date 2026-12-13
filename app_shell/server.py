@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import socket
@@ -8,7 +9,8 @@ import sys
 import threading
 import time
 import webbrowser
-from dataclasses import asdict, is_dataclass
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict, dataclass, is_dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -33,11 +35,14 @@ SECURITY_HEADERS = {
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from yara_app.fileio import file_lock  # noqa: E402
+from yara_app.journal_writer import append_event  # noqa: E402
 from yara_app.local_login import LocalLogin  # noqa: E402
 from yara_app.log_events import classify_log_line  # noqa: E402
+from yara_app.native_login import LOGIN_PENDING  # noqa: E402
 from yara_app.project_adapter import ProjectAdapter  # noqa: E402
 from yara_app.redaction import redact_secrets, redact_value  # noqa: E402
-from yara_app.scheduler import schedule_enabled  # noqa: E402
+from yara_app.scheduler import OTHER_INSTALLATION, schedule_enabled  # noqa: E402
 from yara_app.single_instance import SingleInstanceGuard  # noqa: E402
 from yara_app.telegram_setup import TelegramSetup  # noqa: E402
 
@@ -47,12 +52,40 @@ LOG_LABELS = {
     "auth_debug": "Вход в TikTok",
     "worker_scheduler": "Планировщик Windows",
     "worker_queue": "Очередь",
-    "launcher_log": "Запуск приложения",
+    "launcher_log": "Приложение",
+    "installation": "Установка",
     "telegram_log": "Бот Telegram",
     "app_shell_perf": "Быстродействие",
 }
 PROFILE_LOGS = {"worker_stdout", "log", "auth_debug"}
 LOG_FILTERS = {"all", "errors", "warnings", "success", "important"}
+LOG_PAGE_BYTES = 2 * 1024 * 1024
+_LOG_CURSOR_KEY = os.urandom(16)
+UPDATE_READ = {"/api/updates/status", "/api/updates/check"}
+UPDATE_WRITE = {"/api/updates/install", "/api/updates/rollback"}
+
+# Keep only names of desktop operations, never the request fields or exception text.
+DESKTOP_OPERATIONS = {
+    "/api/schedule": "Настройка расписания",
+    "/api/profile-action": "Управление профилем",
+    "/api/message-pool": "Изменение общего набора сообщений",
+    "/api/profile-messages": "Настройка сообщений профиля",
+    "/api/target-action": "Изменение адресатов",
+    "/api/protection/enable": "Включение защиты",
+    "/api/protection/restore": "Восстановление профилей",
+    "/api/telegram/settings": "Настройка Telegram",
+    "/api/updates/check": "Проверка обновлений",
+    "/api/updates/install": "Установка обновления",
+    "/api/updates/rollback": "Восстановление предыдущей версии",
+}
+DESKTOP_ACTIONS = {
+    "start_all": "Запуск служб", "restart_all": "Перезапуск служб", "stop_all": "Общая остановка",
+    "start_worker": "Запрос запуска", "stop_worker": "Остановка отправки",
+    "restart_worker": "Перезапуск отправки", "start_telegram": "Запуск бота Telegram",
+    "stop_telegram": "Остановка бота Telegram", "clear_telegram_lock": "Снятие блокировки бота",
+    "reset_runtime_flags": "Сброс паузы и остановки", "toggle_pause": "Изменение паузы",
+    "toggle_dry_run": "Переключение режима проверки",
+}
 
 
 def json_ready(value: Any) -> Any:
@@ -128,13 +161,16 @@ def read_live_server_url() -> str | None:
         payload = json.loads(SERVER_STATE_FILE.read_text(encoding="utf-8"))
     except Exception:
         return None
-    url = str(payload.get("url") or "").strip()
-    if not url:
+    if not isinstance(payload, dict):
         return None
-    parsed = urlparse(url)
-    host = parsed.hostname or ""
-    port = int(parsed.port or 0)
-    if host not in {"127.0.0.1", "localhost"} or port <= 0:
+    url = str(payload.get("url") or "").strip()
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        port = int(parsed.port or 0)
+    except ValueError:
+        return None
+    if host not in {"127.0.0.1", "localhost"} or port <= 0 or url != f"http://{host}:{port}/":
         return None
     try:
         with socket.create_connection((host, port), timeout=0.5):
@@ -188,30 +224,94 @@ def journal_filters(line: str, kind: str) -> set[str]:
     return categories
 
 
-def journal_tail(path: Path, limit: int) -> tuple[list[str], float | None, bool]:
-    """Read the newest lines and timestamp from the same file, even during rotation."""
+@dataclass
+class JournalPage:
+    lines: list[str]
+    modified_at: float | None
+    older: str = ""
+    truncated: bool = False
+    reset: bool = False
+
+
+def _journal_cursor(path: Path, stream, stat: os.stat_result, end: int) -> str:
+    """Allow appends but invalidate a page on rotation, rewrites or source changes."""
+    digest = hashlib.blake2b(key=_LOG_CURSOR_KEY, digest_size=16)
+    digest.update(os.fsencode(path))
+    digest.update(f":{stat.st_dev}:{stat.st_ino}:{end}:".encode())
+    stream.seek(max(0, end - 128))
+    digest.update(stream.read(min(end, 128)))
+    return f"{end}-{digest.hexdigest()}"
+
+
+def journal_page(path: Path, limit: int, before: str = "") -> JournalPage:
+    """Read backwards, bounding the byte budget and never showing partial lines."""
     try:
         with path.open("rb") as stream:
             stat = os.fstat(stream.fileno())
-            offset = stat.st_size
-            start = max(0, offset - 2 * 1024 * 1024)
-            blocks = []
-            breaks = 0
-            while offset > start and breaks <= limit:
+            end = stat.st_size
+            reset = False
+            partial = False
+            if before:
+                try:
+                    pos = int(before.partition("-")[0])
+                except ValueError:
+                    pos = 0
+                if 0 < pos <= end and before == _journal_cursor(path, stream, stat, pos):
+                    end = pos
+                    stream.seek(end - 1)
+                    partial = stream.read(1) != b"\n"
+                else:
+                    reset = True
+            page = JournalPage([], stat.st_mtime, reset=reset)
+            start = max(0, end - LOG_PAGE_BYTES)
+            aligned = False
+            if start:
+                stream.seek(start - 1)
+                aligned = stream.read(1) == b"\n"
+            offset = end
+            pending = b""
+            while offset > start:
                 size = min(offset - start, 65536)
                 offset -= size
                 stream.seek(offset)
                 block = stream.read(size)
-                breaks += block.count(b"\n")
-                blocks.append(block)
+                if len(block) != size:
+                    raise ValueError("Файл журнала изменился. Обновите записи.")
+                data = block + pending
+                stop = len(data)
+                while stop:
+                    sep = data.rfind(b"\n", 0, stop)
+                    if sep < 0 and offset and (offset != start or not aligned):
+                        break
+                    boundary = offset + stop + 1  # byte after this record's newline
+                    raw = data[sep + 1:stop]
+                    stop = max(sep, 0)
+                    if partial:
+                        partial = False
+                        page.truncated = True
+                        continue
+                    line = raw.decode("utf-8-sig", errors="replace").rstrip("\r")
+                    if not line.strip():
+                        continue
+                    if len(page.lines) == limit:
+                        page.older = _journal_cursor(path, stream, stat, boundary)
+                        page.lines.reverse()
+                        return page
+                    # Searching and counting must never reveal the hidden part of a secret.
+                    page.lines.append(redact_secrets(line))
+                pending = data[:stop]
+            if start:
+                # Retry the first incomplete record in full on the next page.
+                # Only a single record larger than the entire budget is skipped.
+                boundary = start if aligned else start + len(pending) + 1
+                if boundary >= end:
+                    boundary = start
+                    page.truncated = True
+                page.older = _journal_cursor(path, stream, stat, boundary)
+            page.lines.reverse()
+            return page
     except FileNotFoundError:
-        return [], None, False
-    data = b"".join(reversed(blocks))
-    truncated = offset > 0 and breaks <= limit
-    if offset and b"\n" in data[:-1]:
-        data = data.partition(b"\n")[2]
-    records = [line for line in data.decode("utf-8-sig", errors="replace").splitlines() if line.strip()]
-    return records[-limit:], stat.st_mtime, truncated
+        return JournalPage([], None, reset=bool(before))
 
 
 class AppShellHandler(BaseHTTPRequestHandler):
@@ -224,6 +324,11 @@ class AppShellHandler(BaseHTTPRequestHandler):
     _live_cache_ttl = 1.25
     _schedule_lock = threading.Lock()
     _process_action_lock = threading.Lock()
+    _update_gate = threading.Lock()
+    _active_posts = 0
+    _updating = False
+    _restart_required = False
+    _closing = False
     _diagnostic_run_lock = threading.Lock()
     _login_lock = threading.Lock()
     _login_service = None
@@ -269,9 +374,16 @@ class AppShellHandler(BaseHTTPRequestHandler):
         if os.getenv("APP_SHELL_HTTP_LOG") != "1":
             return
         timestamp = time.strftime("%H:%M:%S")
-        print(f"[{timestamp}] {self.address_string()} {fmt % args}")
+        message = "/api/logs" if getattr(self, "path", "").startswith("/api/logs?") else fmt % args
+        print(f"[{timestamp}] {self.address_string()} {message}")
 
     def _send_json(self, payload: Any, status: int = 200, *, recovery_phrase: bool = False) -> None:
+        operation = getattr(self, "_desktop_operation", None)
+        if operation:
+            self._desktop_operation = None
+            failed = status >= 400 or (isinstance(payload, dict) and payload.get("ok") is False)
+            end = f"отказ (код {status})" if failed else "команда обработана"
+            append_event(self.adapter.launcher_log_path, f"{operation} — {end}.", "ERROR" if failed else "INFO")
         safe = redact_value(json_ready(payload))
         if recovery_phrase:
             # Only the explicit, origin-checked local recovery POST may reveal
@@ -414,6 +526,11 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     profile_key = self._browser_profile_key((query.get("profile_key") or [""])[0])
                     self._send_json({"ok": True, "data": self.adapter.browser_profile_summary(profile_key)})
                     return
+                if parsed.path == "/api/run-activity":
+                    from yara_app.run_activity import profile_activity
+                    key = (parse_qs(parsed.query).get("profile_key") or [""])[0].strip()
+                    self._send_json({"ok": True, "data": profile_activity(self.adapter, key)})
+                    return
                 if parsed.path == "/api/profiles":
                     self._send_json({"ok": True, "data": self.adapter.get_profiles()})
                     return
@@ -462,9 +579,32 @@ class AppShellHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         started = time.perf_counter()
+        cls = type(self)
+        registered = False
+        updating = parsed.path in UPDATE_WRITE
         try:
             try:
                 payload = read_json_body(self)
+                self._desktop_operation = (DESKTOP_ACTIONS.get(str(payload.get("action") or "").strip())
+                                           if parsed.path == "/api/action" else DESKTOP_OPERATIONS.get(parsed.path))
+                # Admit ordinary requests concurrently, but keep the entire source
+                # replacement exclusive, including login, queue and schedule actions.
+                with cls._update_gate:
+                    if cls._restart_required and parsed.path != "/api/updates/status":
+                        conflict = "Для продолжения перезапустите приложение."
+                    elif cls._updating or (updating and cls._active_posts):
+                        conflict = "Дождитесь завершения текущей операции."
+                    else:
+                        conflict = None
+                        cls._active_posts += 1
+                        cls._updating = updating
+                        registered = True
+                if conflict:
+                    self._send_json({"ok": False, "error": conflict}, status=HTTPStatus.CONFLICT)
+                    return
+                if updating or parsed.path in UPDATE_READ:
+                    self._handle_update(parsed.path, payload)
+                    return
                 self._clear_diagnostics_cache()
                 if parsed.path in {'/api/checks/run', '/api/checks/self-test'}:
                     from yara_app.diagnostic_service import DiagnosticService
@@ -632,7 +772,81 @@ class AppShellHandler(BaseHTTPRequestHandler):
                 return
             self._send_error_json(RuntimeError("Unknown endpoint"), HTTPStatus.NOT_FOUND)
         finally:
+            self._desktop_operation = None
+            if registered:
+                with cls._update_gate:
+                    cls._active_posts -= 1
+                    cls._updating = False
             append_perf_log("POST", parsed.path, (time.perf_counter() - started) * 1000)
+
+    def _handle_update(self, path: str, payload: dict[str, Any]) -> None:
+        from yara_app import source_updates
+
+        if self.adapter.base_dir != PROJECT_ROOT:
+            raise ValueError("Обновление доступно только из папки приложения.")
+        token = payload.get("token")
+        if path in UPDATE_WRITE:
+            if set(payload) != {"token"} or not isinstance(token, str) or not token.strip() or len(token) > 1024:
+                raise ValueError("Подтвердите выбранную версию заново.")
+        elif path not in UPDATE_READ or payload:
+            raise ValueError("Некорректный запрос обновления.")
+        try:
+            if path == "/api/updates/status":
+                result = source_updates.update_status(PROJECT_ROOT)
+                if self._restart_required:
+                    result = {**result, "restart_required": True, "install_token": "", "rollback_token": "",
+                              "message": "Для продолжения перезапустите приложение."}
+            elif path == "/api/updates/check":
+                result = source_updates.check_update(PROJECT_ROOT)
+            else:
+                # Shutdown waits for accepted changes. Do not retain launch locks
+                # while downloading, as a scheduled start can arrive meanwhile.
+                with self._process_action_lock:
+                    if self._closing:
+                        raise ValueError("Приложение закрывается.")
+                    if path == "/api/updates/install":
+                        with self._idle_for_update():
+                            pass  # Reject busy installations before beginning a download.
+                        result = source_updates.install_update(PROJECT_ROOT, token, before_write=self._idle_for_update)
+                    else:
+                        with self._idle_for_update():
+                            result = source_updates.rollback_update(PROJECT_ROOT, token)
+                    type(self)._restart_required = bool(result.get("restart_required"))
+                    self._clear_diagnostics_cache()
+        except source_updates.UpdateError:
+            raise
+        except OSError:
+            raise ValueError("Файлы обновления заняты или недоступны. Повторите попытку позже.") from None
+        self._send_json({"ok": True, "data": result})
+
+    @contextmanager
+    def _idle_for_update(self):
+        from yara_app import source_updates
+
+        queue = self.adapter.worker_queue()
+        # The dispatcher acquires its lease before worker_launch. A busy lease
+        # means we cannot replace files, even between two processes.
+        with ExitStack() as locks:
+            try:
+                for path in (queue.dispatch_lock, queue.launch_lock, self.adapter.control_dir / "telegram_launch"):
+                    locks.enter_context(file_lock(path, timeout=0))
+            except TimeoutError:
+                raise source_updates.UpdateError("Дождитесь завершения запуска и освобождения очереди.") from None
+            scripts = (self.adapter.main_script_path, self.adapter.telegram_script_path,
+                       PROJECT_ROOT / "scripts" / "start_worker_once.py")
+            if (self.adapter.get_worker_status().running or self.adapter.get_telegram_bot_status().running
+                    or any(self.adapter._iter_python_script_pids(path) for path in scripts)):
+                raise source_updates.UpdateError("Сначала дождитесь окончания запуска и остановите бота Telegram.")
+            try:
+                jobs = queue.read()
+            except (OSError, ValueError):
+                raise source_updates.UpdateError("Не удалось проверить очередь. Откройте диагностику.") from None
+            if jobs["current"] is not None or jobs["waiting"] or jobs["awaiting_login"]:
+                raise source_updates.UpdateError("Сначала завершите или отмените задания в очереди.")
+            if ((self._login_service and self._login_service.engine.current(0))
+                    or any((PROJECT_ROOT / "profiles").glob(f"*/browser/{LOGIN_PENDING}"))):
+                raise source_updates.UpdateError("Сначала завершите вход в TikTok.")
+            yield
 
     def _handle_action(self, payload: dict[str, Any]) -> None:
         action = str(payload.get("action") or "").strip()
@@ -672,31 +886,33 @@ class AppShellHandler(BaseHTTPRequestHandler):
         lines = int_query(params, "lines", 160, 40, 900)
         mode = normalize_log_filter(str((params.get("filter") or ["all"])[0]))
         search = str((params.get("search") or [""])[0]).strip().lower()
+        before = (params.get("before") or [""])[0]
         if name not in LOG_LABELS:
             raise ValueError("Выберите доступный источник журнала.")
         profile_key = (params.get("profile_key") or [None])[0] if name in PROFILE_LOGS else None
         paths = self.adapter.log_files(profile_key)
         path = paths[name]
-        raw_lines, modified_at, truncated = journal_tail(path, lines)
+        try:
+            page = journal_page(path, lines, before)
+        except OSError:
+            raise ValueError("Файл журнала недоступен. Проверьте права чтения и обновите записи.") from None
         alternate = None
-        if name in {"worker_stdout", "log"}:
+        if not before and name in {"worker_stdout", "log"}:
             other = "log" if name == "worker_stdout" else "worker_stdout"
             try:
                 candidate = paths[other].stat()
                 newest = params.get("newest") == ["1"]
-                if candidate.st_size and (not raw_lines or (newest and candidate.st_mtime > modified_at)):
-                    if newest:
-                        fresh, stamp, limited = journal_tail(paths[other], lines)
-                        if fresh and (not raw_lines or stamp > modified_at):
-                            name, path = other, paths[other]
-                            raw_lines, modified_at, truncated = fresh, stamp, limited
-                    else:
+                if candidate.st_size and (not page.lines or (newest and candidate.st_mtime > page.modified_at)):
+                    fresh = journal_page(paths[other], lines)
+                    if newest and fresh.lines and (not page.lines or fresh.modified_at > page.modified_at):
+                        name, path, page = other, paths[other], fresh
+                    elif fresh.lines and not page.lines:
                         alternate = other
-            except OSError:
+            except (OSError, ValueError):
                 pass
         filtered = []
         counts = dict.fromkeys(LOG_FILTERS, 0)
-        for line in raw_lines:
+        for line in page.lines:
             low = line.lower()
             if search and search not in low:
                 continue
@@ -713,16 +929,17 @@ class AppShellHandler(BaseHTTPRequestHandler):
                 "label": LOG_LABELS.get(name, name),
                 "profile_key": path.parent.parent.name if name in PROFILE_LOGS else None,
                 "path": str(path),
-                "exists": modified_at is not None,
-                "modified_at": modified_at,
-                "truncated": truncated,
+                "exists": page.modified_at is not None,
+                "modified_at": page.modified_at,
+                "truncated": page.truncated,
+                "older": page.older,
+                "reset": page.reset,
                 "alternate": alternate,
                 "counts": counts,
                 "line_limit": lines,
                 "filter": mode,
-                "search": search,
                 "shown": len(filtered),
-                "total": len(raw_lines),
+                "total": len(page.lines),
                 "options": [{"value": key, "label": label, "profile": key in PROFILE_LOGS}
                             for key, label in LOG_LABELS.items()],
                 "filters": sorted(LOG_FILTERS),
@@ -778,6 +995,8 @@ class AppShellHandler(BaseHTTPRequestHandler):
             return
         enabled = bool(payload.get("enabled", True))
         try:
+            if self.adapter.get_worker_schedule_status_cached(max_age_seconds=0).get("other_installation"):
+                raise ValueError(OTHER_INSTALLATION + " Отключите его в прежней папке перед переносом.")
             if not enabled:
                 result = self.adapter.unregister_worker_schedule()
             else:
@@ -1046,7 +1265,10 @@ def main() -> int:
         existing_url = read_live_server_url()
         if existing_url:
             print(f"TikTok Heart Desktop: {existing_url}", flush=True)
+            if args.open_browser:
+                webbrowser.open(existing_url)
         return 0
+    log_path = AppShellHandler.adapter.launcher_log_path
     try:
         port = find_free_port(args.port)
         server = ThreadingHTTPServer(("127.0.0.1", port), AppShellHandler)
@@ -1054,6 +1276,8 @@ def main() -> int:
         write_server_state(port, url)
         from yara_app.profile_vault import seal_idle_profiles
         seal_idle_profiles(AppShellHandler.adapter)
+        mode = "окно Windows" if args.desktop else "локальный интерфейс"
+        append_event(log_path, "Приложение запущено — " + mode + ".")
         # Opening the panel is read-only for sending. The dispatcher lives independently.
         if args.desktop:
             threading.Thread(target=_watch_desktop, args=(server,), daemon=True).start()
@@ -1069,11 +1293,16 @@ def main() -> int:
             print("\nStopping...")
         finally:
             server.server_close()
-            # HTTP request threads are daemons. Finish an accepted start/stop before exiting.
+            # HTTP request threads are daemons. Finish any accepted source replacement
+            # or start/stop before exiting, and prevent late replacement requests.
             with AppShellHandler._process_action_lock:
-                pass
+                AppShellHandler._closing = True
             if AppShellHandler._login_service is not None:
                 AppShellHandler._login_service.close()
+        append_event(log_path, "Интерфейс закрыт. Фоновые задачи работают независимо.")
+    except Exception as exc:
+        append_event(log_path, f"Ошибка интерфейса ({type(exc).__name__}). Проверьте установку.", "ERROR")
+        raise
     finally:
         guard.release()
     return 0

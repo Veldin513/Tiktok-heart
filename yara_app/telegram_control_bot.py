@@ -17,8 +17,8 @@ from typing import Any
 
 from yara_app.fileio import atomic_write_text, file_lock, read_json
 from yara_app.https import verified_context
+from yara_app.journal_writer import JournalHandler
 from yara_app.project_adapter import ProjectAdapter
-from yara_app.redaction import RedactingFormatter
 from yara_app.telegram_errors import TelegramAPIError
 from yara_app.telegram_login import TelegramLoginControls
 from yara_app.telegram_profiles import PersonalProfileControls, profile_token, run_token
@@ -174,15 +174,10 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
         self._init_login()
 
     def _configure_logger(self) -> logging.Logger:
-        logger = logging.getLogger("telegram_control_bot_v2")
-        if logger.handlers:
-            return logger
-        logger.setLevel(logging.INFO)
-        path = self.adapter.telegram_log_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handler = logging.FileHandler(path, encoding="utf-8")
-        handler.setFormatter(RedactingFormatter("%(asctime)s [%(levelname)s] %(message)s"))
-        logger.addHandler(handler)
+        # A global named logger keeps the first project's file even after switching roots.
+        logger = logging.Logger("telegram_control_bot_v2", logging.INFO)
+        logger.propagate = False
+        logger.addHandler(JournalHandler(self.adapter.telegram_log_path))
         return logger
 
     def _load_settings(self) -> BotSettings:
@@ -307,7 +302,7 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
                     MenuBuilder.main_inline(admin=self._is_admin(chat_id)),
                 )
             except Exception as exc:  # noqa: BLE001
-                self.logger.warning("Unable to restore panel for %s: %s", chat_id, exc)
+                self.logger.warning("Не удалось восстановить меню Telegram (%s).", type(exc).__name__)
 
     def _safe_edit_or_send(
         self,
@@ -686,7 +681,7 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
             return True
         except (TelegramAPIError, urllib.error.URLError, OSError) as exc:
             # Telegram's spinner acknowledgement must not break navigation.
-            self.logger.warning('Callback acknowledgement failed: %s', exc)
+            self.logger.warning('Не удалось подтвердить нажатие кнопки Telegram (%s).', type(exc).__name__)
             return False
 
     def process_update(self, update: dict[str, Any]) -> None:
@@ -702,7 +697,7 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
             elif isinstance(update.get('callback_query'), dict):
                 self._handle_callback(update['callback_query'])
         except (ValueError, PermissionError, RuntimeError, OSError, KeyError, IndexError) as exc:
-            self.logger.warning('Telegram action rejected: %s', exc)
+            self.logger.warning('Действие Telegram отклонено (%s).', type(exc).__name__)
             private = (message.get('chat') or {}).get('type', 'private') == 'private'
             if chat_id is not None and private:
                 if isinstance(exc, TelegramAPIError):
@@ -718,7 +713,7 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
                     self.api.send_message(int(chat_id), '⚠ ' + text, MenuBuilder.inline([
                         [('↩ Отменить ввод', 'input:cancel'), ('🏠 Главное меню', 'nav:main')]]))
                 except (RuntimeError, OSError) as send_error:
-                    self.logger.warning('Unable to deliver error explanation: %s', send_error)
+                    self.logger.warning('Не удалось отправить пояснение ошибки (%s).', type(send_error).__name__)
 
     def _consume_startup_updates(self, updates: list[dict]) -> None:
         """Coalesce old menu requests; never execute commands queued while offline."""
@@ -742,7 +737,7 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
             try:
                 self.process_update({'message': safe_message})
             except Exception:
-                self.logger.exception('Unable to restore a single startup menu')
+                self.logger.exception('Не удалось восстановить меню Telegram при запуске.')
 
     def _drain_startup_updates(self, first: list[dict]) -> list[dict]:
         """Telegram returns at most 100 updates: later backlog pages are stale too."""
@@ -758,7 +753,7 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
         if not self._acquire_instance_lock():
             return
         atexit.register(self._release_instance_lock)
-        self.logger.info("Bot started")
+        self.logger.info("Бот Telegram запущен.")
         try:
             backoff = 2
             startup = True
@@ -775,7 +770,7 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
                         try:
                             self.process_update(update)
                         except Exception:
-                            self.logger.exception('Update %s failed; it will not be replayed automatically', update_id)
+                            self.logger.exception('Не удалось обработать событие Telegram. Автоматического повтора не будет.')
                         self.offset = update_id + 1
                         self._save_state()
                     backoff = 2
@@ -783,23 +778,24 @@ class TelegramControlBot(TelegramLoginControls, PersonalProfileControls):
                     if getattr(exc, "code", None) == 409:
                         self.logger.error("HTTP 409 Conflict: обнаружен конкурентный polling другого процесса. Экземпляр будет остановлен.")
                         break
-                    self.logger.exception("HTTP error: %s", exc)
+                    self.logger.error("Telegram вернул HTTP %s. Новая попытка через %s с.", exc.code, backoff)
                     time.sleep(backoff)
                     backoff = min(backoff * 2, 60)
                 except urllib.error.URLError as exc:
-                    self.logger.exception("URL error: %s", exc)
+                    self.logger.warning("Нет связи с Telegram (%s). Новая попытка через %s с.", type(exc.reason).__name__, backoff)
                     time.sleep(backoff)
                     backoff = min(backoff * 2, 60)
                 except KeyboardInterrupt:
-                    self.logger.info("Bot interrupted by user")
+                    self.logger.info("Получена команда остановки бота.")
                     raise
                 except Exception as exc:  # noqa: BLE001
-                    self.logger.exception("Unhandled error: %s", exc)
+                    self.logger.error("Ошибка Telegram (%s). Новая попытка через %s с.", type(exc).__name__, backoff)
                     time.sleep(backoff)
                     backoff = min(backoff * 2, 60)
         finally:
             self.login.close()
             self._release_instance_lock()
+            self.logger.info("Бот Telegram остановлен.")
 
 
 if __name__ == "__main__":

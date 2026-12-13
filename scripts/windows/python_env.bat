@@ -3,7 +3,8 @@ rem Shared Python discovery for Windows launchers. Sets PY and PYW in the caller
 set "PY="
 set "PYW="
 
-if defined YARA_PYTHON if exist "%YARA_PYTHON%" set "PY=%YARA_PYTHON%"
+for %%I in ("%~dp0..\..") do if exist "%%~fI\.runtime\python.exe" set "PY=%%~fI\.runtime\python.exe"
+if not defined PY if defined YARA_PYTHON if exist "%YARA_PYTHON%" set "PY=%YARA_PYTHON%"
 for %%I in ("%~dp0..\..") do if not defined PY if exist "%%~fI\.venv\Scripts\python.exe" set "PY=%%~fI\.venv\Scripts\python.exe"
 
 for %%P in (

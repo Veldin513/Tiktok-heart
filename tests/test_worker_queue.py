@@ -438,7 +438,8 @@ def test_stop_after_preview_blocks_desktop_launch(runtime):
     assert not state['starts'] and adapter.get_control_state()['stop_requested']
 
 
-def test_crashed_current_is_never_replayed(runtime):
+@pytest.mark.parametrize('other_worker', [False, True])
+def test_crashed_current_is_never_replayed(runtime, other_worker):
     adapter, state = runtime
     enqueue(adapter, 'alpha')
     enqueue(adapter, 'beta')
@@ -446,10 +447,62 @@ def test_crashed_current_is_never_replayed(runtime):
     data = queue.read()
     data['current'] = data['waiting'].pop(0)
     queue.save(data)
+    if other_worker:
+        state.update(running=True, pid=777, profile='gamma')
     WorkerQueue(adapter).run()
     assert [p for p, _ in state['starts']] == ['beta']
-    assert state['reports'][0][0] == 'alpha'
-    assert queue.read()['history'][0]['status'] == 'interrupted'
+    assert [profile for profile, _ in state['reports']] == ['alpha']
+    assert [(item['profile'], item['status']) for item in queue.read()['history']] == [
+        ('alpha', 'interrupted'), ('beta', 'finished')]
+
+
+def test_queue_read_error_does_not_break_snapshot(runtime, monkeypatch):
+    adapter, _ = runtime
+    queue = adapter.worker_queue()
+    def unavailable():
+        raise PermissionError
+    monkeypatch.setattr(queue, 'read', unavailable)
+    snapshot = queue.snapshot()
+    assert snapshot['paused'] and snapshot['error']
+    with pytest.raises(PermissionError):
+        queue.run()
+
+
+def test_failed_claim_leaves_job_pending_until_restart(runtime, monkeypatch):
+    adapter, state = runtime
+    enqueue(adapter, 'alpha')
+    queue = adapter.worker_queue()
+    original = queue.path.read_bytes()
+    replace = os.replace
+    def disk_full(src, dst):
+        if Path(dst) == queue.path:
+            raise OSError('disk full')
+        return replace(src, dst)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'replace', disk_full)
+        with pytest.raises(OSError, match='disk full'):
+            queue.run()
+    assert not state['starts'] and queue.path.read_bytes() == original
+    WorkerQueue(adapter).run()
+    assert [p for p, _ in state['starts']] == ['alpha']
+
+
+def test_failed_pid_write_still_waits_for_launched_worker(runtime, monkeypatch, caplog):
+    adapter, state = runtime
+    enqueue(adapter, 'alpha')
+    enqueue(adapter, 'beta')
+    queue = adapter.worker_queue()
+    save = queue.save
+    def fail_pid_write(data):
+        if (data.get('current') or {}).get('pid') == 1000:
+            raise OSError('disk full')
+        save(data)
+    monkeypatch.setattr(queue, 'save', fail_pid_write)
+    queue.run()
+    assert not state['reports']
+    assert [p for p, _ in state['starts']] == ['alpha', 'beta']
+    assert [item['status'] for item in queue.read()['history']] == ['finished', 'finished']
+    assert 'PID' in caplog.text
 
 
 @pytest.mark.parametrize('bad', ['{broken', '{"waiting":[],"history":[],"current":{}}',

@@ -25,6 +25,7 @@ from urllib.parse import urlparse
 from yara_app.backups import BackupService
 from yara_app.delivery import read_send_guard, send_guard_seconds
 from yara_app.fileio import atomic_write_text, file_lock, read_json, read_text
+from yara_app.journal_writer import login_action
 from yara_app.native_login import (
     LOGIN_PENDING,
     browser_lease,
@@ -45,7 +46,7 @@ from yara_app.profile_settings import (
     profile_record,
     shared_message_lines,
 )
-from yara_app.run_results import outcome
+from yara_app.run_results import is_check_run, outcome
 from yara_app.runtime_paths import browser_profile_needs_recovery, extend_env_with_site_packages
 from yara_app.scheduler import WorkerScheduleService, schedule_enabled
 from yara_app.ttbot.models import (
@@ -368,6 +369,7 @@ class ProjectAdapter:
             "auth_debug": directory / AUTH_DEBUG_LOG_NAME,
             "worker_stdout": directory / WORKER_STDOUT_NAME,
             "launcher_log": self.launcher_log_path,
+            "installation": self.common_logs_dir / "install.log",
             "telegram_log": self.telegram_log_path,
             "app_shell_perf": self.app_shell_perf_log_path,
             "worker_scheduler": self.common_logs_dir / "worker_scheduler.log",
@@ -1127,8 +1129,8 @@ class ProjectAdapter:
     def begin_dedicated_login(self, bot_profile_key: str | None = None) -> dict[str, Any]:
         profile_root = self._bot_profile_root(bot_profile_key)
         browser_dir = profile_root / 'browser'
-        chrome = find_google_chrome()
-        with browser_lease(browser_dir):
+        with login_action(profile_root, 'открыть Chrome для входа', 'Начат вход через отдельный Chrome.'), browser_lease(browser_dir):
+            chrome = find_google_chrome()
             if self.get_worker_status().running:
                 raise RuntimeError('Остановите worker перед ручным входом.')
             active = browser_dir / 'user_data'
@@ -1159,7 +1161,7 @@ class ProjectAdapter:
 
         profile_root = self._bot_profile_root(bot_profile_key)
         browser_dir = profile_root / 'browser'
-        with browser_lease(browser_dir):
+        with login_action(profile_root, 'подтвердить вход через Chrome', '✅ Вход через Chrome подтверждён.'), browser_lease(browser_dir):
             if self.get_worker_status().running:
                 raise RuntimeError('Остановите worker перед проверкой входа.')
             pending = browser_dir / LOGIN_PENDING
@@ -1193,7 +1195,7 @@ class ProjectAdapter:
     def cancel_dedicated_login(self, bot_profile_key: str | None = None) -> dict[str, Any]:
         profile_root = self._bot_profile_root(bot_profile_key)
         browser_dir = profile_root / 'browser'
-        with browser_lease(browser_dir):
+        with login_action(profile_root, 'отменить вход через Chrome', 'Вход через Chrome отменён.'), browser_lease(browser_dir):
             pending = browser_dir / LOGIN_PENDING
             data = self._read_json(pending, {})
             target = browser_dir / 'user_data' if data.get('mode') == 'active' else browser_dir / 'dedicated_login' / 'user_data'
@@ -1212,8 +1214,9 @@ class ProjectAdapter:
             return {'bot_profile_key': profile_root.name, 'cancelled': True}
 
     def import_chrome_request(self, *, request_text: str, bot_profile_key: str | None = None) -> dict[str, Any]:
-        with browser_lease(self._bot_profile_root(bot_profile_key) / 'browser'):
-            return self._import_chrome_request(request_text=request_text, bot_profile_key=bot_profile_key)
+        root = self._bot_profile_root(bot_profile_key)
+        with login_action(root, 'перенести вход', '✅ Перенос входа завершён.'), browser_lease(root / 'browser'):
+            return self._import_chrome_request(request_text=request_text, bot_profile_key=root.name)
 
     def _import_chrome_request(self, *, request_text: str, bot_profile_key: str | None = None) -> dict[str, Any]:
         from yara_app.auth_flow import clear_auth_backoff, record_session_validation
@@ -1362,28 +1365,9 @@ class ProjectAdapter:
     def _auth_backup_files(self, profile_key: str) -> list[Path]:
         return self.backups.auth_backup_files(profile_key)
 
-    def _auth_backup_by_name(self, profile_key: str, name: str) -> Path | None:
-        return self.backups.auth_backup_by_name(profile_key, name)
-
     @staticmethod
     def _safe_zip_name(name: str) -> bool:
         return BackupService.safe_zip_name(name)
-
-    def _auth_restore_policy(self, profile_key: str, *, include_global: bool = False) -> dict[str, tuple[str, ...]]:
-        return self.backups.auth_restore_policy(profile_key, include_global=include_global)
-
-    def _classify_auth_backup_member(
-        self,
-        member_name: str,
-        profile_key: str,
-        *,
-        include_global: bool = False,
-    ) -> str:
-        return self.backups.classify_auth_backup_member(
-            member_name,
-            profile_key,
-            include_global=include_global,
-        )
 
     def validate_auth_backup(
         self,
@@ -1607,7 +1591,7 @@ class ProjectAdapter:
         from yara_app.profile_vault import browser_vault_status
         return browser_vault_status(browser_dir)
 
-    def queue_snapshot(self, profile_key: str | None = None) -> dict[str, Any]:
+    def queue_snapshot(self, profile_key: str | None = None, *, include_recipients: bool = False) -> dict[str, Any]:
         # Здесь считаем готовых адресатов одного профиля и время до следующей отправки.
         # Очерёдность запуска самих профилей показывает WorkerQueue.snapshot().
         profiles = self.get_profiles()
@@ -1635,9 +1619,17 @@ class ProjectAdapter:
         cooldown_count = 0
         unconfirmed_count = 0
         next_item: dict[str, Any] | None = None
+        recipients = []
         for target in targets:
             name = str(target.get("name") or target.get("url") or "")
             target_state = self.get_target_state(name, profile.key, cooldown_hours=cooldown_h)
+            if include_recipients:
+                recipients.append({
+                    'name': name, 'ready': bool(target_state.get('ready')),
+                    'unconfirmed': bool(target_state.get('delivery_unconfirmed')),
+                    'next_send_at': target_state.get('next_send_at'),
+                    'streak': target_state.get('streak_count'),
+                })
             if target_state.get("ready"):
                 ready_count += 1
                 continue
@@ -1658,6 +1650,7 @@ class ProjectAdapter:
         return {
             "profile_key": profile.key,
             "target_count": len(targets),
+            **({'recipients': recipients} if include_recipients else {}),
             "ready_count": ready_count,
             "cooldown_count": cooldown_count,
             "unconfirmed_count": unconfirmed_count,
@@ -2042,9 +2035,6 @@ class ProjectAdapter:
         normalized = self.normalize_message_pool_text(text)
         return self.save_message_pool_text_raw(normalized)
 
-    def _active_profile_artifacts_dir(self) -> Path:
-        return self._bot_profile_root() / 'artifacts'
-
     def get_profile_messages(self, profile_key: str) -> dict[str, Any]:
         record = profile_record(self._read_json(self.profiles_path, {}), profile_key)
         source, values = effective_messages(record, shared_message_lines(self.get_message_pool_text()))
@@ -2149,8 +2139,15 @@ class ProjectAdapter:
         if profile is None:
             raise ValueError('Выберите существующий профиль.')
         browser = self.browser_profile_live_status(profile_key)
-        queue = self.queue_snapshot(profile_key)
+        queue = self.queue_snapshot(profile_key, include_recipients=True)
         history = {} if compact else self.get_run_history_snapshot(profile_key)
+        try:
+            stamp = (self._bot_profile_root(profile_key) / 'artifacts' / 'run_history.jsonl').stat()
+            history_revision = f'{stamp.st_mtime_ns}:{stamp.st_size}'
+        except FileNotFoundError:
+            history_revision = 'empty'
+        except OSError:
+            history_revision = 'unavailable'
         state = self.get_control_state()
         revision, version = self._desktop_launch_context(profile, state)
         if compact:
@@ -2179,7 +2176,7 @@ class ProjectAdapter:
                 'worker_running': self.get_profile_worker_status(profile_key).running,
                 'targets': profile.raw.get('targets') or [], 'readiness': readiness,
                 'queue': queue, 'browser': browser, 'run': self.get_current_run_snapshot(profile_key),
-                'history': history, 'scheduled': profile.active,
+                'history': history, 'history_revision': history_revision, 'scheduled': profile.active,
                 'messages': messages, 'message_summary': message_summary}
 
     def get_current_run_snapshot(self, profile_key: str | None = None) -> dict[str, Any]:
@@ -2243,10 +2240,13 @@ class ProjectAdapter:
             if report.get('run_id') == run_id and isinstance(report.get('notification'), dict):
                 notification = report['notification']
 
+        result = {**summary, 'status': status, 'reason': reason, 'dry_run': run_state.get('dry_run', summary.get('dry_run'))}
+        dry_run = is_check_run(result, results)
         return {
             "profile_name": profile,
             "run_id": run_id,
-            "outcome": outcome({**summary, 'status': status, 'reason': reason}),
+            "dry_run": dry_run,
+            "outcome": outcome(result),
             "notification": notification,
             "artifacts_dir": str(artifacts_dir),
             "run_state_path": str(run_state_path),
@@ -2279,8 +2279,6 @@ class ProjectAdapter:
         profile = str(profile_key or self._active_profile_name() or "default")
         history_path = self._bot_profile_root(profile) / 'artifacts' / 'run_history.jsonl'
         limit = max(1, min(300, int(limit)))
-        if not history_path.exists():
-            return {'items': [], 'status': 'empty', 'message': 'Отправок пока нет.'}
         items: list[dict[str, Any]] = []
         try:
             file_size = history_path.stat().st_size
@@ -2288,6 +2286,8 @@ class ProjectAdapter:
                 start = max(0, file_size - RUN_HISTORY_READ_BYTES)
                 handle.seek(start)
                 raw = handle.read()
+        except FileNotFoundError:
+            return {'items': [], 'status': 'empty', 'message': 'Отправок пока нет.'}
         except OSError:
             return {'items': [], 'status': 'unavailable', 'message': 'Не удалось прочитать историю. Не повторяйте отправку без проверки чата.'}
         if start:
@@ -2455,9 +2455,6 @@ class ProjectAdapter:
 
     def _normalize_worker_schedule_status(self, status: dict[str, Any]) -> dict[str, Any]:
         return self.scheduler.normalize_status(status)
-
-    def _get_worker_schedule_status_schtasks(self) -> dict[str, Any] | None:
-        return self.scheduler._status_from_schtasks()
 
     def get_worker_schedule_status(self) -> dict[str, Any]:
         return self.scheduler.status()
@@ -2685,7 +2682,8 @@ class ProjectAdapter:
         cmd = [self._resolve_python_executable(prefer_windowless=hide_window), "-u", str(script_path), *(extra_args or [])]
 
         env = extend_env_with_site_packages(os.environ.copy())
-        env.setdefault("PYTHONIOENCODING", "utf-8")
+        # The journal always reads the redirected stream as UTF-8.
+        env["PYTHONIOENCODING"] = "utf-8"
         env.setdefault("PYTHONUTF8", "1")
         env.setdefault("TG_DISABLE_NOTIFICATIONS", "0")
         env.setdefault("WORK_BROWSER_HEADLESS", "1")
@@ -3138,7 +3136,7 @@ class ProjectAdapter:
             ("playwright", True, "Нужен для браузера TikTok и авторизации."),
             ("psutil", True, "Управляет процессами и очередью без вспышек cmd."),
             ("cryptography", True, "Шифрует профили и восстанавливает прежний ключ."),
-            ("requests", False, "Опционально: старый HTTP-клиент, рантайм умеет работать и без него."),
+            ("certifi", True, "Сертификаты для подключения к Telegram."),
         ]
         items: list[dict[str, Any]] = []
         for module_name, required, hint in modules:
@@ -3157,7 +3155,7 @@ class ProjectAdapter:
             },
             "modules": items,
             "commands": {
-                "runtime": "pip install playwright && playwright install",
+                "runtime": "python -m pip install -r requirements.txt && python -m playwright install chromium",
             },
         }
         self._dependency_report_cache = (time.time(), dict(report))
@@ -3193,9 +3191,12 @@ class ProjectAdapter:
     def app_metadata(self) -> dict[str, Any]:
         build_info = self._read_json(self.base_dir / "BUILD_INFO.json", {})
         package_info = self._read_json(self.base_dir / "package.json", {})
-        version = "2.2.0"
+        version = "2.3.0"
         if isinstance(package_info, dict):
             version = str(package_info.get("version") or version)
+        # A compatible source update leaves the native shell package untouched.
+        if isinstance(build_info, dict) and isinstance(build_info.get("version"), str):
+            version = build_info["version"].strip() or version
         return {
             "name": "TikTok Heart",
             "version": version,

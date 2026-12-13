@@ -158,6 +158,33 @@ def test_write_server_state_records_runtime_url(tmp_path: Path, monkeypatch) -> 
     assert isinstance(data["pid"], int)
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_desktop_commands_log_only_operation_and_status(tmp_path, monkeypatch, fail):
+    adapter = ProjectAdapter(tmp_path)
+    handler = object.__new__(server.AppShellHandler)
+    handler.adapter = adapter
+    handler.path = '/api/action'
+    body = json.dumps({'action': 'toggle_pause', 'private': 'private-marker'}).encode()
+    handler.headers = {'Content-Length': str(len(body))}
+    handler.rfile = io.BytesIO(body)
+    handler.wfile = io.BytesIO()
+    handler.send_response = lambda status: None
+    handler.send_header = lambda *args: None
+    handler.end_headers = lambda: None
+    monkeypatch.setattr(server, 'append_perf_log', lambda *args: None)
+    monkeypatch.setattr(adapter, 'get_control_state', lambda: {'paused': False})
+    def set_paused(value):
+        if fail:
+            raise ValueError('private-marker')
+        return {'paused': value}
+    monkeypatch.setattr(adapter, 'set_paused', set_paused)
+    handler.do_POST()
+    event = adapter.launcher_log_path.read_text(encoding='utf-8')
+    assert len(event.splitlines()) == 1
+    assert 'Изменение паузы' in event and 'private-marker' not in event
+    assert ('[ERROR]' if fail else '[INFO]') in event
+
+
 def test_read_live_server_url_requires_open_local_port(tmp_path: Path, monkeypatch) -> None:
     state_file = tmp_path / "control" / "app_shell_server.json"
     monkeypatch.setattr(server, "SERVER_STATE_FILE", state_file)
@@ -266,10 +293,26 @@ def test_project_adapter_live_status_is_lightweight(tmp_path: Path) -> None:
     assert "worker_lifecycle" not in live
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_schedule_handler_never_replaces_other_copy(tmp_path, monkeypatch, enabled):
+    adapter = ProjectAdapter(tmp_path)
+    monkeypatch.setattr(adapter, 'get_worker_schedule_status_cached',
+                        lambda max_age_seconds: {'other_installation': True} if max_age_seconds == 0 else {})
+    monkeypatch.setattr(adapter, 'register_worker_schedule', lambda **kw: pytest.fail('registration'))
+    monkeypatch.setattr(adapter, 'unregister_worker_schedule', lambda: pytest.fail('removal'))
+    handler = object.__new__(server.AppShellHandler)
+    handler.adapter = adapter
+    with pytest.raises(ValueError, match='другой папке'):
+        handler._handle_schedule({'enabled': enabled})
+
+
 def test_schedule_handler_keeps_startup_exception(monkeypatch) -> None:
     class FakeAdapter:
         def __init__(self) -> None:
             self.register_payload = None
+
+        def get_worker_schedule_status_cached(self, **kwargs):
+            return {"installed": False}
 
         def register_worker_schedule(self, **kwargs):
             self.register_payload = kwargs

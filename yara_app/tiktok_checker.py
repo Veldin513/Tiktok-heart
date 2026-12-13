@@ -3,16 +3,13 @@ from __future__ import annotations
 
 import atexit
 import json
-import logging
 import os
 import sys
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +25,7 @@ from yara_app.auth_flow import (
     safe_close_context,
     wait_for_authenticated_page,
 )
-from yara_app.config import TG_CHAT_IDS, TG_DISABLE_NOTIFICATIONS, TG_TOKEN, MessageSelector, get_cli_profile
+from yara_app.config import MessageSelector, get_cli_profile
 from yara_app.delivery import (
     DeliveryRejected,
     DeliveryUnconfirmed,
@@ -53,144 +50,6 @@ from yara_app.runtime_paths import (
 from yara_app.tiktok_messenger import open_chat_by_list, open_chat_by_profile, open_messages, send_message
 from yara_app.ttbot.models import ControlStore, InvalidSendTime, RunSummary, StateStore, Target, safe_name_key
 
-try:
-    import requests  # type: ignore
-except Exception:  # noqa: BLE001
-    requests = None
-
-logger = logging.getLogger(__name__)
-
-
-@dataclass
-class TelegramClient:
-    token: str
-    chat_ids: list[str]
-    enabled: bool = True
-
-    def __post_init__(self) -> None:
-        self.base_url = f'https://api.telegram.org/bot{self.token}' if self.token else ''
-        self.session = requests.Session() if requests is not None else None
-        if requests is None and self.enabled and self.token:
-            logger.info('requests не установлен; TelegramClient работает через urllib fallback.')
-
-    def _post(self, method: str, *, data: dict[str, Any] | None = None, json_payload: dict[str, Any] | None = None, files: dict[str, Any] | None = None, timeout: int = 20) -> dict[str, Any] | None:
-        if not self.enabled or not self.token:
-            return None
-        if self.session is not None:
-            try:
-                response = self.session.post(f'{self.base_url}/{method}', data=data, json=json_payload, files=files, timeout=timeout)
-                response.raise_for_status()
-                return response.json()
-            except Exception as exc:
-                logger.warning('Telegram API %s failed: %s', method, exc)
-                return None
-        if files:
-            logger.warning('Telegram API %s skipped: multipart upload requires requests, которого нет в окружении.', method)
-            return None
-        encoded: bytes | None = None
-        headers = {}
-        if json_payload is not None:
-            encoded = json.dumps(json_payload, ensure_ascii=False).encode('utf-8')
-            headers['Content-Type'] = 'application/json'
-        elif data is not None:
-            encoded = urllib.parse.urlencode({k: str(v) for k, v in data.items()}).encode('utf-8')
-            headers['Content-Type'] = 'application/x-www-form-urlencoded'
-        request = urllib.request.Request(f'{self.base_url}/{method}', data=encoded, headers=headers, method='POST')
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                return json.loads(response.read().decode('utf-8'))
-        except Exception as exc:
-            logger.warning('Telegram API %s failed: %s', method, exc)
-            return None
-
-    def _get(self, method: str, *, params: dict[str, Any] | None = None, timeout: int = 20) -> dict[str, Any] | None:
-        if not self.enabled or not self.token:
-            return None
-        if self.session is not None:
-            try:
-                response = self.session.get(f'{self.base_url}/{method}', params=params, timeout=timeout)
-                response.raise_for_status()
-                return response.json()
-            except Exception as exc:
-                logger.warning('Telegram API %s failed: %s', method, exc)
-                return None
-        query = urllib.parse.urlencode({k: str(v) for k, v in (params or {}).items()})
-        request = urllib.request.Request(f'{self.base_url}/{method}' + (f'?{query}' if query else ''), method='GET')
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                return json.loads(response.read().decode('utf-8'))
-        except Exception as exc:
-            logger.warning('Telegram API %s failed: %s', method, exc)
-            return None
-
-    def send_text(self, text: str, *, chat_ids: list[str] | None = None, reply_markup: dict[str, Any] | None = None) -> None:
-        if not self.enabled:
-            return
-        targets = chat_ids or self.chat_ids
-        for chat_id in targets:
-            payload: dict[str, Any] = {'chat_id': chat_id, 'text': text}
-            if reply_markup is not None:
-                payload['reply_markup'] = reply_markup
-            self._post('sendMessage', json_payload=payload)
-
-    def send_photo(self, photo_path: str | Path, caption: str | None = None) -> None:
-        if not self.enabled:
-            return
-        photo_path = Path(photo_path)
-        if not photo_path.exists():
-            return
-        for chat_id in self.chat_ids:
-            with photo_path.open('rb') as photo_file:
-                data = {'chat_id': chat_id}
-                if caption:
-                    data['caption'] = caption
-                self._post('sendPhoto', data=data, files={'photo': photo_file}, timeout=30)
-
-    def send_photo_with_keyboard(self, photo_path: str | Path, caption: str, keyboard: dict[str, Any]) -> list[tuple[str, int]]:
-        sent_messages: list[tuple[str, int]] = []
-        if not self.enabled:
-            return sent_messages
-        photo_path = Path(photo_path)
-        if not photo_path.exists():
-            return sent_messages
-        for chat_id in self.chat_ids:
-            with photo_path.open('rb') as photo_file:
-                response = self._post('sendPhoto', data={'chat_id': chat_id, 'caption': caption, 'reply_markup': json.dumps(keyboard, ensure_ascii=False)}, files={'photo': photo_file}, timeout=30)
-            if response and response.get('ok') and response.get('result'):
-                sent_messages.append((chat_id, response['result']['message_id']))
-        return sent_messages
-
-    def poll_updates(self, offset: int | None = None, timeout: int = 10) -> list[dict[str, Any]]:
-        if not self.enabled or not self.token:
-            return []
-        params: dict[str, Any] = {'timeout': timeout}
-        if offset is not None:
-            params['offset'] = offset
-        payload = self._get('getUpdates', params=params, timeout=timeout + 5)
-        if payload and payload.get('ok'):
-            return payload.get('result', [])
-        return []
-
-    def answer_callback(self, callback_query_id: str, text: str | None = None) -> None:
-        payload = {'callback_query_id': callback_query_id}
-        if text:
-            payload['text'] = text
-        self._post('answerCallbackQuery', json_payload=payload)
-
-    def clear_markup(self, chat_id: str, message_id: int) -> None:
-        self._post('editMessageReplyMarkup', json_payload={'chat_id': chat_id, 'message_id': message_id, 'reply_markup': {'inline_keyboard': []}})
-
-    def send_run_started(self, *, bot_name: str, profile_name: str, target_count: int, dry_run: bool = False) -> None:
-        tag = '🧪 DRY RUN\n' if dry_run else ''
-        self.send_text(f'{tag}🤖 {bot_name} ({profile_name}) запущен.\n🎯 Адресатов: {target_count}')
-
-    def send_run_finished(self, *, profile_name: str, success_count: int, skipped_count: int, failed_count: int, duration_text: str) -> None:
-        self.send_text(f'🏁 Завершено: {profile_name}\n✅ Успешно: {success_count}\n⏭ Пропущено: {skipped_count}\n❌ Ошибок: {failed_count}\n⏱ Длительность: {duration_text}')
-
-    def send_target_success(self, *, target_name: str, message: str, streak_count: int, is_new_day: bool) -> None:
-        status_text = 'Огонек вырос! 🔥' if is_new_day else 'Активность продлена.'
-        self.send_text(f'✅ Сообщение для {target_name} доставлено!\n💬 Текст: {message}\n{status_text}\n🔥 Всего дней: {streak_count}')
-
 control_store = ControlStore()
 state = control_store.load_state()
 # Профиль выбирается при старте процесса. Его папки, тексты и история должны
@@ -200,7 +59,6 @@ control_store.ensure_profile(ACTIVE_PROFILE)
 PATHS = build_profile_paths(ACTIVE_PROFILE)
 logger = configure_logging(PATHS)
 
-tg = TelegramClient(TG_TOKEN, TG_CHAT_IDS, enabled=not TG_DISABLE_NOTIFICATIONS)
 store = StateStore(PATHS.state_dir, state.cooldown_hours)
 run_lock = RunLock(PATHS.run_lock_file)
 message_selector = MessageSelector(control_store.load_messages(ACTIVE_PROFILE))
@@ -367,10 +225,6 @@ def wait_for_internet() -> bool:
 
 def save_run_summary(summary: RunSummary) -> None:
     atomic_write_text(PATHS.artifacts_dir / 'run_summary.json', json.dumps(redact_value(summary.to_dict()), ensure_ascii=False, indent=2))
-
-
-def send_start_message(targets: list[Target], *, dry_run: bool) -> None:
-    logger.info('Запуск для %s адресатов; итог Telegram будет отправлен после закрытия браузера', len(targets))
 
 
 def force_send_on_boot() -> bool:
@@ -571,7 +425,8 @@ def record_target_failure(summary: RunSummary, page, target: str, reason: str, e
 
 
 def process_target(page, target: Target, summary: RunSummary) -> None:
-    _write_run_state(status='running', current_target=target.name)
+    _write_run_state(status='running', current_target=target.name, total_targets=summary.total_targets,
+                     dry_run=summary.dry_run)
     logger.info('Начало обработки адресата: %s | profile=%s', target.name, target.profile_url)
     with timed_phase('target_cooldown_check', target=target.name):
         cooldown = store.get_cooldown_status(target.name)
@@ -859,21 +714,22 @@ def check_tiktok_streak() -> None:
     atexit.register(release_worker_run)
 
     runtime_state = control_store.load_state()
-    if runtime_state.paused:
-        logger.warning('Бот на паузе. Запуск для %s пропущен.', ACTIVE_PROFILE)
-        log_lifecycle('worker_skip_paused', profile=ACTIVE_PROFILE)
-        _write_run_state(status='paused')
-        run_lock.release()
-        return
-
     # The launcher clears the previous stop before spawning. A stop received
     # while Python imports the worker belongs to this run and must survive.
-    control_store.update_state(last_run_pid=os.getpid(), last_run_started_at=time.time())
-    if stop_or_pause_reason() == 'stop_requested':
+    if runtime_state.paused:
+        early_reason = 'paused'
+    else:
+        control_store.update_state(last_run_pid=os.getpid(), last_run_started_at=time.time())
+        early_reason = stop_or_pause_reason()
+    if early_reason:
         try:
-            log_lifecycle('worker_skip_stopped', profile=ACTIVE_PROFILE)
-            _write_run_state(status='stopped', reason='stop_requested', completed_at=time.time())
-            _append_run_history('run_stopped', reason='stop_requested')
+            status = 'paused' if early_reason == 'paused' else 'stopped'
+            if status == 'paused':
+                logger.warning('Бот на паузе. Запуск для %s пропущен.', ACTIVE_PROFILE)
+            log_lifecycle('worker_skip_' + status, profile=ACTIVE_PROFILE)
+            end = dict(status=status, reason=early_reason, dry_run=runtime_state.dry_run, completed_at=time.time())
+            _append_run_history('run_stopped', **end)
+            _write_run_state(**end)
         finally:
             release_worker_run()
         return
@@ -884,7 +740,7 @@ def check_tiktok_streak() -> None:
     notify_run_finished = True
     terminal_status = 'idle'
     terminal_reason = ''
-    _write_run_state(status='starting', total_targets=len(targets), current_target=None)
+    _write_run_state(status='starting', total_targets=len(targets), current_target=None, dry_run=summary.dry_run)
     _append_run_history('run_started', total_targets=len(targets), dry_run=runtime_state.dry_run)
     try:
         if not targets:
@@ -942,10 +798,11 @@ def check_tiktok_streak() -> None:
                     summary.add_result(target='__run__', success=False, skipped=True, reason=stop_reason)
                     _append_run_history('run_stopped', reason=stop_reason)
                     return
-                send_start_message(ready_targets, dry_run=runtime_state.dry_run)
+                logger.info('Запуск для %s адресатов. Итог Telegram будет отправлен после закрытия браузера', len(ready_targets))
                 log_lifecycle('dispatch_start', profile=ACTIVE_PROFILE, ready_targets=len(ready_targets), dry_run=runtime_state.dry_run)
                 logger.info('Переход к циклу рассылки. targets=%s', len(targets))
-                _write_run_state(status='running', current_target=None, total_targets=len(ready_targets))
+                _write_run_state(status='running', current_target=None, total_targets=summary.total_targets,
+                                 dry_run=summary.dry_run)
                 for target in ready_targets:
                     stop_reason = stop_or_pause_reason()
                     if stop_reason:

@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from yara_app.config import AUTH_BROWSER_HEADLESS, TIKTOK_BROWSER_CHANNEL, WORK_BROWSER_HEADLESS
+from yara_app.journal_writer import login_event
 from yara_app.native_login import LOGIN_PENDING, acquire_browser_lease, chrome_profile_running, uses_google_chrome
 
 logger = logging.getLogger(__name__)
@@ -78,6 +79,11 @@ def _launch_persistent_chromium(
 
 def record_session_validation(state_dir: Path, *, valid: bool | None, source: str, reason: str = '') -> None:
     """Store only validation metadata, never cookies or page contents."""
+    if source in {'worker', 'self_test'}:
+        origin = 'Самотест' if source == 'self_test' else 'Запуск'
+        outcome = ('✅ Вход подтверждён.' if valid else 'Войдите в TikTok заново.' if valid is False
+                   else 'Не удалось проверить вход. Состояние сессии неизвестно.')
+        login_event(state_dir.parent, f'{origin}. {outcome}', 'INFO' if valid else 'WARNING')
     temporary = None
     try:
         state_dir.mkdir(parents=True, exist_ok=True)

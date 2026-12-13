@@ -1,7 +1,9 @@
 $ErrorActionPreference = "SilentlyContinue"
 
-$process = Get-Process -Name "yara-control" -ErrorAction SilentlyContinue |
-    Where-Object { $_.MainWindowHandle -ne 0 -and $_.Responding } |
+$project = (Get-Item -LiteralPath $PSScriptRoot).Parent.Parent.FullName
+$process = Get-Process -Name "yara-control","TikTok Heart" -ErrorAction SilentlyContinue |
+    Where-Object { $_.MainWindowHandle -ne 0 -and $_.Responding -and $_.Path -and
+        $_.Path.StartsWith($project + '\', [StringComparison]::OrdinalIgnoreCase) } |
     Sort-Object StartTime |
     Select-Object -First 1
 

@@ -12,6 +12,14 @@ def write_json(path: Path, payload) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
 
 
+def test_dependency_report_tracks_runtime_packages(tmp_path: Path) -> None:
+    report = ProjectAdapter(tmp_path).dependency_report()
+    required = {item["module"] for item in report["modules"] if item["required"]}
+    assert {"certifi", "cryptography", "psutil", "playwright"} <= required
+    assert all(item["module"] != "requests" for item in report["modules"])
+    assert "requirements.txt" in report["commands"]["runtime"]
+
+
 def test_message_pool_normalization_and_stats(tmp_path: Path) -> None:
     (tmp_path / 'message_pool.txt').write_text('# comments\nhello\n\nhello\nworld\n', encoding='utf-8')
     adapter = ProjectAdapter(tmp_path)

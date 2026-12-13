@@ -78,21 +78,34 @@ fn stop_backend(child: &mut Child) {
 }
 
 fn project_root() -> PathBuf {
-    // start_app.vbs передаёт папку с Python-сервером. Путь ниже зафиксирован при сборке,
-    // поэтому после переноса проекта важно передать новый YARA_PROJECT_ROOT.
+    // A portable release can be moved without carrying the build machine's paths.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if dir.join("app_shell/server.py").is_file() {
+                return dir.to_path_buf();
+            }
+        }
+    }
     if let Ok(value) = std::env::var("YARA_PROJECT_ROOT") {
         let path = PathBuf::from(value);
         if path.join("app_shell").join("server.py").exists() {
             return path;
         }
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."))
+    std::env::current_exe().ok().and_then(|exe| {
+        let parent = exe.parent()?;
+        if parent.parent()?.file_name()? == "target" {
+            return parent.ancestors().nth(3).map(Path::to_path_buf);
+        }
+        Some(parent.to_path_buf())
+    }).unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn python_executable() -> PathBuf {
+    let runtime = project_root().join(".runtime/python.exe");
+    if runtime.is_file() {
+        return runtime;
+    }
     if let Ok(value) = std::env::var("YARA_PYTHON") {
         let path = PathBuf::from(value);
         if path.exists() {
@@ -173,6 +186,8 @@ fn start_backend() -> Result<(String, BackendProcess), String> {
         .arg(BACKEND_PORT)
         .arg("--desktop")
         .current_dir(&root)
+        .env("YARA_PROJECT_ROOT", &root)
+        .env("YARA_BASE_DIR", &root)
         .env("PYTHONUNBUFFERED", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

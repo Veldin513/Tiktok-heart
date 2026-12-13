@@ -129,3 +129,68 @@ def test_archived_checks_never_replace_current_profiles_or_offer_stale_actions()
         assert page.locator('#diagnostic-current').is_hidden()
         assert page.locator('[data-check-history][aria-current=true]').count() == 0
         assert not any(method == 'POST' for method, _, _ in calls)
+
+
+@pytest.mark.parametrize(('theme', 'width'), [('dark', 1280), ('light', 420)])
+def test_comparison_uses_only_previous_results_for_selected_profile(theme, width):
+    with desktop_page() as (page, calls, diag):
+        page.set_default_timeout(4000)
+        page.evaluate('theme => applyTheme(theme)', theme)
+        page.set_viewport_size({'width': width, 'height': 820})
+        login = {'key': 'login', 'title': 'Вход в TikTok', 'status': 'ok', 'state': 'Вход проверен'}
+        failed = {**login, 'status': 'error', 'state': 'Нужен вход', 'action': 'browser', 'blocking': True}
+        old = {'profile_key': 'alpha', 'checked_at': 100, 'report_id': 'old', 'checks': [login]}
+        previous = {**old, 'checked_at': 200, 'report_id': 'previous', 'self_test': {'ok': False},
+                    'checks': [failed, {'key': 'queue', 'title': 'Очередь', 'status': 'error'},
+                               {'key': 'runtime', 'status': 'ok', 'state': 'Готово'}]}
+        beta = {**old, 'profile_key': 'beta', 'checked_at': 250, 'report_id': 'beta'}
+        runtime = {'key': 'runtime', 'title': 'Установка', 'status': 'error', 'blocking': True,
+                   'action': 'services', 'state': 'Не хватает компонентов'}
+        report = {**old, 'checked_at': 300, 'report_id': 'latest', 'profiles': diag['profiles']['items'],
+                  'checks': [login, runtime], 'self_test': {'ok': True}}
+        history = [report, beta, previous, old]
+        page.route('**/api/checks/history**', lambda r: r.fulfill(json={'ok': True, 'data': history}))
+        page.route('**/api/checks?**', lambda r: r.fulfill(json={'ok': True, 'data': report}))
+        page.click('#open-checks')
+        box = page.locator('#diagnostic-comparison')
+        box.locator('summary').click()
+        assert box.inner_text().count('Устранено') == 2
+        assert 'Нужен вход → Вход проверен' in box.inner_text()
+        assert 'Самотест запуска' in box.inner_text() and 'Очередь' not in box.inner_text()
+        assert 'только общие пункты' in box.inner_text()
+        assert box.evaluate('el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth')
+        box.get_by_role('button', name='Что делать · Установка').click()
+        assert page.evaluate('document.activeElement.dataset.checkKey') == 'runtime'
+        page.click('[data-check-key="runtime"] button')
+        assert page.evaluate('document.activeElement.id') == 'diagnostic-dependencies'
+        page.locator('[data-check-history]').nth(1).click()
+        box.locator('summary').click()
+        assert 'Обнаружено' in box.inner_text() and 'Вход проверен → Нужен вход' in box.inner_text()
+        assert box.locator('[data-check-help]').count() == 0
+        assert page.locator('[data-check-action]').count() == 0
+        page.locator('[data-check-history]').last.click()
+        assert 'нет более ранней проверки' in box.inner_text()
+        assert not any(method == 'POST' for method, *_ in calls)
+
+
+def test_incomplete_check_or_profile_switch_cannot_claim_issue_is_fixed():
+    with desktop_page() as (page, calls, diag):
+        page.set_default_timeout(4000)
+        previous = {'profile_key': 'alpha', 'checked_at': 100, 'checks': [
+            {'key': 'login', 'status': 'error', 'state': '<b>Нужен вход</b>'}]}
+        current = {'profile_key': 'alpha', 'profiles': diag['profiles']['items'], 'kind': 'preview',
+                   'checked_at': 200, 'checks': [{'key': 'login', 'status': 'unknown', 'state': 'Нет данных'}]}
+        page.route('**/api/checks/history**', lambda r: r.fulfill(json={'ok': True, 'data': [previous]}))
+        page.route('**/api/checks?**', lambda r: r.fulfill(json={'ok': True, 'data': current}))
+        page.click('#open-checks')
+        box = page.locator('#diagnostic-comparison')
+        box.locator('summary').click()
+        assert 'Устранено' not in box.inner_text()
+        assert '<b>Нужен вход</b>' in box.inner_text() and not box.locator('b').count()
+        page.evaluate('report => renderAppChecks(report)', {**current, 'checks': []})
+        assert 'Нет общих пунктов' in box.inner_text()
+        current['profile_key'] = 'beta'
+        page.select_option('#diagnostic-profile', 'beta')
+        box.get_by_text('сохранить результат для сравнения', exact=False).wait_for()
+        assert 'Нужен вход' not in box.inner_text()
+        assert not any(method == 'POST' for method, *_ in calls)

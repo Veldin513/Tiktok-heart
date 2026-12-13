@@ -48,7 +48,7 @@ function Write-SchedulerLog {
 }
 
 function Resolve-Python {
-    $candidates = @()
+    $candidates = @((Join-Path $repoRoot ".runtime\python.exe"))
     if ($env:YARA_PYTHON) {
         $candidates += $env:YARA_PYTHON
     }

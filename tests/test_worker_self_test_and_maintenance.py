@@ -44,7 +44,13 @@ def test_run_maintenance_reports_browser_compact_skip_when_profile_missing(tmp_p
     assert any(item["name"] == "browser_compact" and not item["ok"] for item in result["actions"])
 
 
-def test_app_metadata_prefers_package_version(tmp_path: Path) -> None:
+def test_app_metadata_after_source_update(tmp_path: Path) -> None:
+    write_json(tmp_path / "package.json", {"version": "2.3.0"})
+    write_json(tmp_path / "BUILD_INFO.json", {"version": "2.3.1"})
+    assert ProjectAdapter(tmp_path).app_metadata()["version"] == "2.3.1"
+
+
+def test_app_metadata_falls_back_to_package_version(tmp_path: Path) -> None:
     write_json(tmp_path / "package.json", {"version": "2.0.0"})
     write_json(tmp_path / "BUILD_INFO.json", {"build": "test-build", "notes": ["note"]})
 

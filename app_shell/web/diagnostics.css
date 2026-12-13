@@ -23,6 +23,19 @@
 .diagnostic-toolbar[data-kind="ok"] #diagnostic-summary { color: var(--green); }
 #view-diagnostics .hint { line-height: 1.5; }
 #view-diagnostics .hint:empty { display: none; }
+#diagnostic-comparison { margin-top: 8px; overflow-wrap: anywhere; }
+#diagnostic-comparison summary { cursor: pointer; color: var(--blue); font-weight: 600; }
+#diagnostic-comparison ul { list-style: none; padding: 0; margin: 8px 0 0; }
+#diagnostic-comparison li {
+  display: flex;
+  gap: 2px 10px;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--line);
+  padding: 6px 0;
+  color: var(--ink);
+}
+#diagnostic-comparison li span { flex: 1 1 260px; }
+#diagnostic-comparison strong { min-width: 90px; }
 
 .diagnostic-body {
   display: grid;
@@ -41,6 +54,11 @@
 }
 .diagnostic-group h2 { padding-bottom: 5px; }
 .diagnostic-item { padding: 12px 0; font-size: 14px; }
+.diagnostic-item:focus {
+  outline: 2px solid var(--blue);
+  outline-offset: 5px;
+  border-radius: 4px;
+}
 .diagnostic-item + .diagnostic-item { border-top: 1px solid var(--line); }
 .diagnostic-item:last-child { padding-bottom: 0; }
 .diagnostic-item .hint { margin: 6px 0 0; }

@@ -184,7 +184,6 @@ def test_worker_report_follows_browser_close_and_lock_release(monkeypatch, tmp_p
             raise ValueError('Unexpected popup')
         summary.add_result(target=target.name, success=True, confirmation='server_ack')
     monkeypatch.setattr(checker, 'process_target', process)
-    monkeypatch.setattr(checker, 'send_start_message', lambda *_a, **_k: None)
     monkeypatch.setattr(checker, '_write_run_state', lambda **_k: None)
     monkeypatch.setattr(checker, '_append_run_history', lambda *_a, **_k: None)
     monkeypatch.setattr(checker, 'save_run_summary', lambda _s: None)

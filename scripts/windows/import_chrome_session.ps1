@@ -11,6 +11,9 @@ if (-not $BotProfileName) {
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = (Resolve-Path (Join-Path $scriptDir "..\..")).Path
 $python = $env:YARA_PYTHON
+if (Test-Path -LiteralPath (Join-Path $repoRoot '.runtime\python.exe')) {
+    $python = Join-Path $repoRoot '.runtime\python.exe'
+}
 if (-not $python -or -not (Test-Path -LiteralPath $python)) {
     $python = Join-Path $repoRoot '.venv\Scripts\python.exe'
 }

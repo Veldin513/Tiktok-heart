@@ -78,6 +78,24 @@ def test_ambiguous_local_date_uses_invariant_fallback(schtasks, monkeypatch):
     assert status["at_logon"] and status["every_12_hours"]
 
 
+@pytest.mark.parametrize('which', ['repeat', 'startup'])
+def test_schedule_of_another_copy_is_not_our_automation(tmp_path, which):
+    root = tmp_path / 'Чистая установка'
+    service = WorkerScheduleService(FakeAdapter(root))
+    own = root / 'scripts/windows/start_worker.vbs'
+    other = tmp_path / 'Старая папка/scripts/windows/start_worker.vbs'
+    def task(path):
+        return {'installed': True, 'enabled': True, 'action_arguments': f'"{path}" --boot-force'}
+
+    combined = {'installed': True, 'enabled': True, 'every_12_hours': True, 'next_run_time': '2030-10-10 12:00:00',
+                'tasks': {'repeat': task(own), 'startup': task(own)}}
+    assert service.normalize_status(combined)['enabled']
+    combined['tasks'][which] = task(other)
+    result = service.normalize_status(combined)
+    assert result['other_installation'] and not result['installed'] and not result['enabled']
+    assert not result.get('next_run_time') and not result['repeat_task_installed']
+
+
 def test_active_startup_supplies_state_and_action_if_repeat_disabled(tmp_path):
     service = WorkerScheduleService(FakeAdapter(tmp_path))
     repeat = {"installed": True, "enabled": False, "state": "Disabled", "action_arguments": "repeat"}

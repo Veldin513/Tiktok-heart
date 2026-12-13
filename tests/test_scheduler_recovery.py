@@ -15,6 +15,7 @@ import pytest
 
 from scripts import start_worker_once as starter
 from yara_app.project_adapter import ProjectAdapter, WorkerStatus
+from yara_app.telegram_setup import TelegramSetup
 from yara_app.ttbot.models import safe_name_key
 
 
@@ -132,6 +133,42 @@ def test_failed_time_adjustment_returns_failure_instead_of_success(runtime, monk
     monkeypatch.setattr(adapter.scheduler, 'reanchor_from_queue', denied)
     assert starter.main() == 3
     assert starts == []
+
+
+@pytest.mark.parametrize('fault', ['missing_runner', 'access_denied'])
+def test_queue_recovery_error_is_visible_and_keeps_cooldown_schedule(runtime, monkeypatch, capsys, fault):
+    adapter, starts, updates = runtime
+    monkeypatch.setattr(adapter, 'queue_snapshot', lambda key: {
+        'target_count': 1, 'ready_count': 0, 'cooldown_count': 1, 'next_send_in_s': 600,
+    })
+    def resume():
+        if fault == 'access_denied':
+            raise PermissionError('private path')
+        return False
+    monkeypatch.setattr(adapter, 'resume_worker_queue', resume)
+    monkeypatch.setattr(adapter.scheduler, 'reanchor_from_queue', lambda: updates.append(True) or {})
+    assert starter.start_scheduled(adapter, adapter.get_control_state()) == 3
+    stderr = capsys.readouterr().err
+    assert 'queue_resume_failed' in stderr and 'private path' not in stderr
+    assert not starts and updates == [True]
+
+
+def test_offline_notice_does_not_prevent_queue_resume_after_sleep(runtime, monkeypatch):
+    adapter, starts, updates = runtime
+    events = []
+    monkeypatch.delenv('TG_DISABLE_NOTIFICATIONS', raising=False)
+    monkeypatch.setattr(TelegramSetup, '_read', lambda _: {'token': 'test', 'admin_chat_ids': [1]})
+    def offline(_setup, method, _payload):
+        events.append(method)
+        raise ConnectionError
+    monkeypatch.setattr(TelegramSetup, '_call', offline)
+    monkeypatch.setattr(adapter, 'resume_worker_queue', lambda: events.append('resume') or True)
+    monkeypatch.setattr(adapter, 'queue_snapshot', lambda _: {
+        'target_count': 1, 'ready_count': 0, 'unconfirmed_count': 1,
+    })
+    assert starter.start_scheduled(adapter, adapter.get_control_state()) == 0
+    assert events == ['sendMessage', 'resume']
+    assert not starts and not updates
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='Windows Task Scheduler trigger definitions')

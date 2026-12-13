@@ -38,6 +38,17 @@ def receipt_counts(results: list[dict[str, Any]]) -> dict[str, int]:
     return {'confirmed_count': confirmed, 'unconfirmed_count': unconfirmed}
 
 
+def is_check_run(record: dict[str, Any], targets: list[dict[str, Any]]) -> bool:
+    """Keep the saved mode unless an actual delivery or a late check is recorded."""
+    if (_count(record.get('success_count')) or _count(record.get('confirmed_count'))
+            or any(t.get('success') is True for t in targets)):
+        return False
+    if record.get('dry_run') is True:
+        return True
+    return (record.get('status') == 'skipped' and not _count(record.get('unconfirmed_count'))
+            and (record.get('reason') == 'dry_run' or any(t.get('reason') == 'dry_run' for t in targets)))
+
+
 def outcome(record: dict[str, Any]) -> dict[str, Any]:
     raw = record.get('results')
     results = [r for r in raw if isinstance(r, dict)] if isinstance(raw, list) else []
@@ -79,6 +90,6 @@ def outcome(record: dict[str, Any]) -> dict[str, Any]:
     else:
         code = 'idle'
     label, kind = _VIEWS[code]
-    if record.get('dry_run') is True or reason == 'dry_run':
+    if is_check_run(record, results) or reason == 'dry_run':
         label = _CHECK_LABELS.get(code, label)
     return {'code': code, 'label': label, 'kind': kind, 'confirmed_count': confirmed}

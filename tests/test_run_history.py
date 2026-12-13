@@ -15,6 +15,67 @@ def write_json(path: Path, payload) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+@pytest.mark.parametrize(('initial', 'later', 'reason', 'check'), [
+    ('paused', None, 'paused', False),
+    ('paused', None, 'paused', True),
+    (None, 'paused', 'paused', True),
+    (None, 'stop_requested', 'stop_requested', True),
+])
+def test_early_stop_is_consistent_across_overview_and_journal(tmp_path, monkeypatch, initial, later, reason, check):
+    import yara_app.tiktok_checker as checker
+    from yara_app.run_activity import profile_activity
+
+    write_json(tmp_path / 'control/profiles.json', {'alpha': []})
+    write_json(tmp_path / 'control/control_state.json', {'active_profile': 'alpha'})
+    artifacts = tmp_path / 'profiles/alpha/artifacts'
+    artifacts.mkdir(parents=True)
+    state = SimpleNamespace(paused=initial == 'paused', stop_requested=False, dry_run=check, last_run_pid=None)
+    released = []
+
+    def update(**fields):
+        vars(state).update(fields)
+        if fields.get('last_run_pid') and later:
+            setattr(state, later, True)
+
+    monkeypatch.setattr(checker, 'ACTIVE_PROFILE', 'alpha')
+    monkeypatch.setattr(checker, 'RUN_ID', None)
+    monkeypatch.setattr(checker, 'RUN_STATE_FILE', artifacts / 'run_state.json')
+    monkeypatch.setattr(checker, 'RUN_HISTORY_FILE', artifacts / 'run_history.jsonl')
+    monkeypatch.setattr(checker, 'run_lock', SimpleNamespace(acquire=lambda: True, release=lambda: released.append(True)))
+    monkeypatch.setattr(checker.atexit, 'register', lambda *_a: None)
+    monkeypatch.setattr(checker, 'control_store', SimpleNamespace(load_state=lambda: state, update_state=update,
+                        load_profiles=lambda: pytest.fail('A stopped worker must not reach profile loading')))
+    monkeypatch.setattr(checker, 'log_lifecycle', lambda *_a, **_kw: None)
+    checker.check_tiktok_streak()
+    assert released == [True]
+    adapter = ProjectAdapter(tmp_path)
+    current = adapter.get_current_run_snapshot('alpha')
+    row, = profile_activity(adapter, 'alpha')['runs']
+    assert current['run_id'] == row['run_id']
+    assert current['reason'] == reason and current['completed_at']
+    assert current['outcome'] == row['outcome']
+    assert row['check'] is check and row['outcome']['code'] == 'stopped'
+    assert ('Проверка' in row['outcome']['label']) is check
+
+
+@pytest.mark.parametrize('sent', [False, True])
+def test_late_check_is_not_confused_with_mixed_delivery(tmp_path, sent):
+    results = [{'success': False, 'skipped': True, 'reason': 'dry_run'}]
+    if sent:
+        results.append({'success': True, 'confirmation': 'server_ack'})
+    write_json(tmp_path / 'profiles/alpha/artifacts/run_summary.json', {
+        'status': 'partial' if sent else 'skipped', 'dry_run': False,
+        'success_count': int(sent), 'skipped_count': 1, 'results': results,
+    })
+    current = ProjectAdapter(tmp_path).get_current_run_snapshot('alpha')
+    assert current['dry_run'] is (not sent)
+    if sent:
+        assert current['outcome']['code'] == 'partial'
+        assert current['outcome']['confirmed_count'] == 1
+    else:
+        assert current['outcome']['label'] == 'Проверка без отправки'
+
+
 def test_unknown_target_is_preserved_when_run_fails_offline(tmp_path, monkeypatch):
     import yara_app.tiktok_checker as checker
     from yara_app.notifications import report_text

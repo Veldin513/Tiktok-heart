@@ -322,3 +322,153 @@ def test_worker_exit_refreshes_visible_log_once_without_polling(journal, window)
     page.wait_for_function('!state.refreshInFlight')
     assert len(requests) == initial + 1 and not pending
     assert page.input_value('#log-profile') == 'beta'
+
+
+def test_log_pages_remain_stable_on_append_but_reset_on_replace_or_profile_switch(journal):
+    adapter, read = journal
+    path = adapter.log_files('alpha')['log']
+    content = [f'Событие {i} ' + 'ы' * 860 for i in range(89)]
+    raw = '\r\n\r\n'.join(content).encode('utf-8-sig')
+    path.write_bytes(raw)
+    query = 'name=log&lines=40&profile_key=alpha'
+    page = read(query)
+    assert [row['text'] for row in page['lines']] == content[-40:]
+    assert page['older'] and not page['reset']
+    with path.open('ab') as stream:
+        stream.write(b'\r\nextra\n')
+    mid = read(query + '&before=' + page['older'])
+    assert [row['text'] for row in mid['lines']] == content[-80:-40]
+    assert not mid['reset']
+    oldest = read(query + '&before=' + mid['older'])
+    assert [row['text'] for row in oldest['lines']] == content[:-80]
+    assert not oldest['older']
+    adapter.log_files('beta')['log'].write_bytes(raw)
+    assert read(query.replace('alpha', 'beta') + '&before=' + page['older'])['reset']
+    replacement = path.with_suffix('.next')
+    replacement.write_bytes(raw + b'\nnew file')
+    replacement.replace(path)
+    changed = read(query + '&before=' + page['older'])
+    assert changed['reset'] and changed['lines'][-1]['text'] == 'new file'
+    path.write_bytes(b'changed')
+    assert read(query + '&before=9999-invalid')['reset']
+
+
+@pytest.mark.parametrize('budget', [18, 19, 20, 33, 64])
+def test_byte_budget_does_not_drop_whole_records_or_split_utf8(journal, monkeypatch, budget):
+    adapter, read = journal
+    monkeypatch.setattr('app_shell.server.LOG_PAGE_BYTES', budget)
+    rows = [f'{index} привет' for index in range(20)]
+    adapter.log_files('alpha')['log'].write_bytes(('\r\n'.join(rows) + '\r\n').encode())
+    query = 'name=log&profile_key=alpha'
+    found = []
+    before = ''
+    for _ in range(24):
+        page = read(query + '&before=' + before)
+        assert not page['truncated'] and not page['reset']
+        found = [row['text'] for row in page['lines']] + found
+        before = page['older']
+        if not before:
+            break
+    assert found == rows
+
+
+def test_http_debug_output_omits_search_text(monkeypatch, capsys):
+    handler = object.__new__(AppShellHandler)
+    handler.path = '/api/logs?search=not-for-debug-output'
+    handler.client_address = ('127.0.0.1', 12345)
+    monkeypatch.setenv('APP_SHELL_HTTP_LOG', '1')
+    handler.log_message('%s', handler.path)
+    output = capsys.readouterr().out
+    assert '/api/logs' in output
+    assert 'not-for-debug-output' not in output
+
+
+def test_mask_before_counting_and_never_render_part_of_oversized_entry(journal, monkeypatch):
+    adapter, read = journal
+    log = adapter.log_files('alpha')['log']
+    log.write_bytes(b'[INFO] sessionid=fakeprivatevalue\n[INFO] password=fakeprivatevalue\n'
+                    b'[INFO] Authorization: Bearer fakeprivatevalue\n')
+    query = 'name=log&profile_key=alpha'
+    assert 'fakeprivatevalue' not in str(read(query))
+    result = read(query + '&search=fakeprivatevalue')
+    assert result['shown'] == result['counts']['all'] == 0
+    assert 'fakeprivatevalue' not in str(result)
+    monkeypatch.setattr('app_shell.server.LOG_PAGE_BYTES', 50)
+    log.write_bytes(b'first\nsessionid=' + b'fakeprivatevalue' * 8 + b'\nlast\n')
+    before = ''
+    rows, skipped = [], False
+    for _ in range(8):
+        part = read(query + '&before=' + before)
+        rows = [row['text'] for row in part['lines']] + rows
+        skipped |= part['truncated']
+        before = part['older']
+        if not before:
+            break
+    assert skipped and rows == ['first', 'last']
+
+
+@pytest.mark.parametrize(('theme', 'width'), [('dark', 420), ('light', 980), ('dark', 1280)])
+def test_install_log_navigation_and_context(journal, window, theme, width):
+    adapter, read = journal
+    page, calls, _ = window
+    install = adapter.log_files()['installation']
+    assert install == adapter.base_dir / 'logs/install.log'
+    install.write_bytes(('\r\n'.join(f'Шаг {i}' for i in range(101)) + '\r\n').encode('utf-8-sig'))
+    page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
+    page.evaluate('theme => { state.autoRefresh = false; applyTheme(theme); applyUiMode("advanced"); }', theme)
+    page.set_viewport_size({'width': width, 'height': 820})
+    page.click('[data-view="logs"]')
+    page.select_option('#log-source', 'installation')
+    page.fill('#log-lines', '40')
+    page.press('#log-lines', 'Tab')
+    page.wait_for_selector('#log-older:enabled')
+    assert page.is_disabled('#log-profile')
+    assert page.locator('.log-line').first.inner_text() == 'Шаг 100'
+    page.fill('#log-search', 'Шаг 55')
+    page.locator('#logs').get_by_text('Совпадений нет', exact=False).wait_for()
+    page.click('#log-older')
+    page.locator('.log-line').get_by_text('Шаг 55', exact=True).wait_for()
+    assert page.inner_text('.log-line mark') == 'Шаг 55'
+    page.click('#log-reset')
+    page.locator('.log-line').first.get_by_text('Шаг 60', exact=True).wait_for()
+    with install.open('ab') as stream:
+        stream.write(b'\r\nnew\n')
+    page.evaluate('loadLogs()')
+    assert page.locator('.log-line').first.inner_text() == 'Шаг 60'
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.click('#log-older')
+    page.locator('#log-page').get_by_text('Страница 3').wait_for()
+    assert page.is_disabled('#log-older')
+    page.click('#log-newer')
+    page.locator('#log-page').get_by_text('Страница 2').wait_for()
+    page.click('#log-newest')
+    page.locator('.log-line').first.get_by_text('new').wait_for()
+    page.click('#log-older')
+    page.locator('#log-page').get_by_text('Страница 2').wait_for()
+    page.select_option('#log-source', 'auth_debug')
+    page.locator('#logs').get_by_text('TikTok', exact=False).wait_for()
+    assert page.is_hidden('.log-pages')
+    assert page.input_value('#log-profile') == 'alpha'
+    assert not any(method == 'POST' for method, *_ in calls)
+
+
+def test_refresh_preserves_first_visible_row_even_when_page_size_stays_constant(journal, window):
+    adapter, read = journal
+    page, _, _ = window
+    page.evaluate('state.autoRefresh = false')
+    log = adapter.log_files('alpha')['log']
+    log.write_bytes(('\n'.join(f'[INFO] "row" {i}' for i in range(250)) + '\n').encode())
+    page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
+    page.evaluate('applyUiMode("advanced");activateView("logs", "log")')
+    page.wait_for_selector('.log-line')
+    page.eval_on_selector('#logs', 'el => el.scrollTop = 350')
+    top = 'el => [...el.children].find(n => n.getBoundingClientRect().bottom > el.getBoundingClientRect().top + 1).textContent'
+    anchor = page.eval_on_selector('#logs', top)
+    with log.open('ab') as stream:
+        stream.write(b'[INFO] "row" 250\n[INFO] "row" 251\n')
+    page.evaluate('loadLogs()')
+    assert page.locator('.log-line').first.inner_text() == '[INFO] "row" 251'
+    assert page.eval_on_selector('#logs', top) == anchor
+    same = page.locator('.log-line').first.element_handle()
+    page.evaluate('loadLogs()')
+    assert same.evaluate('el => el.isConnected')

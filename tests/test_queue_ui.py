@@ -25,7 +25,7 @@ def queue_page(monkeypatch):
         assert not any(method == 'POST' for method, *_ in calls)
 
 
-@pytest.mark.parametrize(('width', 'theme'), [(420, 'dark'), (980, 'light')])
+@pytest.mark.parametrize(('width', 'theme'), [(420, 'dark'), (980, 'light'), (1280, 'dark')])
 def test_long_names_fit_without_cutting_off_queue_actions(queue_page, width, theme):
     page, diag, queue = queue_page
     page.set_viewport_size({'width': width, 'height': 850})
@@ -39,6 +39,62 @@ def test_long_names_fit_without_cutting_off_queue_actions(queue_page, width, the
     assert buttons.evaluate_all('nodes => nodes.every(b => b.getBoundingClientRect().right <= innerWidth)')
     assert 'По расписанию' in page.locator('.profile-item').first.inner_text()
     assert 'Выбран для расписания' not in page.locator('.profile-item').first.inner_text()
+
+
+@pytest.mark.parametrize(('width', 'theme'), [(420, 'light'), (1280, 'dark')])
+def test_search_keeps_profile_and_draft_until_selection(queue_page, width, theme):
+    page, diag, _ = queue_page
+    page.set_viewport_size({'width': width, 'height': 850})
+    page.evaluate('theme => applyTheme(theme)', theme)
+    diag['profiles']['items'][1]['label'] = 'Рабочий'
+    page.evaluate('refresh({full:true})')
+    search = page.locator('#profile-search')
+    page.fill('#new-target-name', 'Первый')
+    search.fill('  РАБОЧ  ')
+    page.evaluate('refresh({full:true})')
+    assert page.locator('.profile-item:visible').count() == 1
+    assert page.inner_text('#target-profile-caption') == 'alpha'
+    assert page.input_value('#new-target-name') == 'Первый'
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    search.fill('BET')
+    page.click('[data-profile-select="beta"]')
+    assert page.inner_text('#target-profile-caption') == 'Рабочий'
+    assert page.input_value('#new-target-name') == ''
+    search.fill('нет совпадений')
+    assert page.inner_text('#profile-search-summary') == 'Профили не найдены'
+    page.click('#profile-search-clear')
+    assert page.locator('.profile-item:visible').count() == 3
+    assert search.evaluate('el => document.activeElement === el')
+    search.fill('beta')
+    page.click('[data-queue-profile="alpha"]')
+    assert search.input_value() == ''
+    assert page.inner_text('#target-profile-caption') == 'alpha'
+    assert page.input_value('#new-target-name') == 'Первый'
+
+
+def test_live_login_state_and_missing_profile_are_distinct(queue_page):
+    page, diag, queue = queue_page
+    diag['profile_login_confirmed'] = {'alpha': True, 'beta': False}
+    queue['waiting'][0]['created_at'] = 1_800_000_000
+    queue['awaiting_login'][0]['created_at'] = 'broken'
+    page.evaluate('refresh()')
+    login = page.locator('.profile-item .profile-login')
+    assert login.all_inner_texts() == ['Вход подтверждён', 'Вход не подтверждён', 'Нет данных о входе']
+    assert 'Ждут входа: 1' in page.inner_text('#worker-queue-status')
+    assert page.locator('#worker-queue-list time').get_attribute('datetime') == '2027-01-15T08:00:00.000Z'
+    queue['awaiting_login'][0]['can_resume'] = True
+    diag['profile_login_confirmed'] = {'gamma': True}
+    page.evaluate('refresh()')
+    assert login.first.inner_text() == 'Нет данных о входе'
+    assert login.last.inner_text() == 'Вход подтверждён'
+    assert 'Можно продолжить: 1' in page.inner_text('#worker-queue-status')
+    queue['awaiting_login'][0]['can_resume'] = False
+    diag['profiles']['items'].pop()
+    page.evaluate('refresh({full:true})')
+    stale = page.locator('#worker-queue-list .worker-queue-row').last
+    assert 'Профиль недоступен' in stale.inner_text()
+    assert stale.get_by_role('button', name='Войти в TikTok').is_disabled()
+    assert stale.get_by_role('button', name='Отменить').is_enabled()
 
 
 def test_streak_draft_survives_countdown_but_never_moves_to_another_target(queue_page):
