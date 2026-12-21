@@ -15,6 +15,15 @@ _registry = threading.Lock()
 _held = threading.local()
 
 
+def missing_file(path: Path) -> bool:
+    """Only a missing entry may be initialized. Access errors must propagate."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
 def read_text(path: Path, *, encoding: str = 'utf-8-sig') -> str:
     for attempt in range(40):
         try:

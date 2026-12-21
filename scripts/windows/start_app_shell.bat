@@ -1,19 +1,12 @@
 @echo off
-setlocal
-
-for %%I in ("%~dp0..\..") do set "ROOT=%%~fI\"
-
-cd /d "%ROOT%"
+setlocal EnableExtensions DisableDelayedExpansion
+cd /d "%~dp0..\.." || exit /b 1
 call "%~dp0python_env.bat"
-
-if defined PYW (
-  start "" "%PYW%" "%ROOT%app_shell\server.py" --open-browser
-) else if defined PY (
-  start "TikTok Heart" /min "%PY%" "%ROOT%app_shell\server.py" --open-browser
-) else (
-  echo Python executable was not found. Set YARA_PYTHON to a Python with project dependencies.
+if defined PYW set "PY=%PYW%"
+if not defined PY (
+  echo Python is missing. Run Install.bat first.
   pause
+  exit /b 1
 )
-
-endlocal
-exit /b 0
+start "TikTok Heart" /min "%PY%" "%CD%\app_shell\server.py" --open-browser
+exit /b %ERRORLEVEL%

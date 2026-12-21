@@ -115,6 +115,65 @@ def test_dedicated_login_remains_busy_on_return_to_profile(browser_page):
     assert page.locator('[data-login-method]').first.is_enabled()
 
 
+def test_manual_login_tracks_live_attempt_and_reloads_after_rejection(browser_page):
+    page, _, diag = browser_page
+    page.set_default_timeout(3500)
+    browser = diag['browser_profile']
+    browser.update(manual_login_pending=True, manual_login_revision='a' * 16)
+    page.evaluate('refresh({full:true})')
+    browser['manual_login_revision'] = 'b' * 16
+    page.evaluate('refresh()')
+    page.wait_for_function("state.selectedBrowserProfile?.manual_login_revision === 'b'.repeat(16)")
+    requests = []
+
+    def reject(route):
+        requests.append(route.request.post_data_json)
+        browser['manual_login_revision'] = 'c' * 16
+        route.fulfill(status=409, json={'ok': False, 'error': 'Начата другая попытка входа.'})
+
+    page.route('**/api/browser-profile?profile_key=alpha*', lambda route: route.fulfill(json={'ok': True, 'data': browser}))
+    page.route('**/api/dedicated-login/verify', reject)
+    page.click('#dedicated-login-verify')
+    page.wait_for_function("state.selectedBrowserProfile?.manual_login_revision === 'c'.repeat(16)")
+    assert requests == [{'bot_profile_key': 'alpha', 'revision': 'b' * 16}]
+    assert page.inner_text('#dedicated-login-result') == 'Начата другая попытка входа.'
+
+    pending = []
+    page.route('**/api/dedicated-login/cancel', lambda route: pending.append(route))
+    with page.expect_request('**/api/dedicated-login/cancel') as cancel:
+        page.click('#dedicated-login-cancel')
+    assert cancel.value.post_data_json == {'bot_profile_key': 'alpha', 'revision': 'c' * 16}
+    page.select_option('#bot-profile', 'beta')
+    pending[0].fulfill(status=409, json={'ok': False, 'error': 'Вход уже завершён.'})
+    page.wait_for_function("!state.dedicatedLoginPending.size && state.selectedBrowserProfile?.profile_key === 'beta'")
+    assert page.locator('#dedicated-login-actions').is_hidden()
+    assert not page.inner_text('#dedicated-login-result')
+
+
+def test_manual_login_without_revision_requires_refresh(browser_page):
+    page, calls, diag = browser_page
+    diag['browser_profile']['manual_login_pending'] = True
+    page.evaluate('refresh({full:true})')
+    assert page.locator('#dedicated-login-verify').is_disabled()
+    assert page.locator('#dedicated-login-cancel').is_disabled()
+    assert 'Обновите' in page.inner_text('#browser-auth-note')
+    assert not any(method == 'POST' for method, *_ in calls)
+
+
+def test_rejected_login_does_not_move_reader_away_from_profile_selection(browser_page):
+    page, _, _ = browser_page
+    page.set_viewport_size({'width': 640, 'height': 410})
+    pending = []
+    page.route('**/api/dedicated-login/open', lambda route: pending.append(route))
+    with page.expect_request('**/api/dedicated-login/open'):
+        page.click('#dedicated-login-open')
+    page.focus('#bot-profile')
+    page.evaluate('window.scrollTo(0, 0)')
+    pending[0].fulfill(status=409, json={'ok': False, 'error': 'Не удалось открыть окно Chrome.'})
+    page.wait_for_selector('#dedicated-login-result.error', timeout=4000)
+    assert page.evaluate('document.activeElement.id === "bot-profile" && window.scrollY === 0')
+
+
 def test_browser_actions_require_existing_explicit_profile(tmp_path):
     handler = object.__new__(AppShellHandler)
     handler.adapter = SimpleNamespace(

@@ -12,6 +12,7 @@ for %%P in (
   "%LOCALAPPDATA%\Programs\Python\Python314\python.exe"
   "%LOCALAPPDATA%\Python\pythoncore-3.13-64\python.exe"
   "%LOCALAPPDATA%\Programs\Python\Python313\python.exe"
+  "%LOCALAPPDATA%\Python\pythoncore-3.12-64\python.exe"
   "%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
   "%ProgramFiles%\Python314\python.exe"
   "%ProgramFiles%\Python313\python.exe"
@@ -21,9 +22,8 @@ for %%P in (
 )
 
 if not defined PY (
-  for /f "delims=" %%P in ('where python.exe 2^>nul') do (
-    echo %%P | findstr /i "\\WindowsApps\\" >nul
-    if errorlevel 1 if not defined PY set "PY=%%P"
+  for /f "delims=" %%P in ('where python.exe 2^>nul ^| findstr /i /v "\\WindowsApps\\"') do (
+    if not defined PY set "PY=%%P"
   )
 )
 

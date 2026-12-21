@@ -84,3 +84,67 @@ def test_long_text_wraps_and_latest_toast_waits_for_confirmation():
         notice.wait_for(state='visible', timeout=2000)
         assert notice.get_attribute('role') == 'status'
         assert notice.inner_text() == 'New'
+
+
+@pytest.mark.parametrize('theme', ['dark', 'light'])
+def test_restart_prompt_keeps_warning_and_both_choices_visible_at_high_zoom(theme):
+    with desktop_page() as (page, calls, diag):
+        page.set_default_timeout(3000)
+        page.emulate_media(reduced_motion='reduce')
+        page.evaluate('theme => applyTheme(theme)', theme)
+        diag['state']['dry_run'] = False
+        diag['profiles']['items'][0]['launch_revision'] = 'test-alpha'
+        page.evaluate('refresh({full:true})')
+        page.keyboard.press('Control+Shift+r')
+        page.locator('#confirm-dialog').wait_for()
+        assert 'Возможна отправка' in page.inner_text('#confirm-message')
+        for width, height in [(490, 340), (360, 290), (640, 410)]:
+            page.set_viewport_size(dict(width=width, height=height))
+            _assert_dialog_fits(page)
+            assert page.evaluate('document.activeElement.value') == 'cancel'
+        page.keyboard.press('Escape')
+        assert not any(method == 'POST' for method, *_ in calls)
+
+
+def _assert_dialog_fits(page):
+    assert page.locator('#confirm-dialog').evaluate("""dialog => {
+        const box = dialog.getBoundingClientRect();
+        return dialog.scrollWidth <= dialog.clientWidth && dialog.scrollHeight <= dialog.clientHeight + 1 &&
+            [...dialog.querySelectorAll('h2, p, button')].every(el => {
+                const r = el.getBoundingClientRect();
+                return r.top >= box.top && r.bottom <= box.bottom && r.height >= (el.matches('h2') ? 18 : 28)
+                    && r.left >= box.left && r.right <= box.right && el.scrollWidth <= el.clientWidth + 1;
+            });
+    }""")
+
+
+def test_overflowing_confirmation_can_be_read_from_keyboard_and_next_prompt_starts_at_top():
+    with desktop_page() as (page, calls, _):
+        page.set_default_timeout(2500)
+        page.emulate_media(reduced_motion='reduce')
+        page.set_viewport_size(dict(width=320, height=290))
+        page.add_style_tag(content='html { scrollbar-gutter: stable; }')
+        for _ in range(2):
+            page.evaluate("""() => {
+                window.answer = confirmAction({title: 'Восстановить список всех профилей?',
+                    message: 'Копия ' + 'очень длинное имя '.repeat(24) + 'Проверьте права перед снятием паузы.',
+                    confirmLabel: 'Восстановить профили'});
+            }""")
+            _assert_dialog_fits(page)
+            warning = page.locator('#confirm-message')
+            assert warning.evaluate('el => el.scrollTop === 0 && el.scrollHeight > el.clientHeight')
+            page.keyboard.press('PageDown')
+            page.wait_for_function('document.querySelector("#confirm-message").scrollTop > 0')
+            page.keyboard.press('PageUp')
+            assert warning.evaluate('el => el.scrollTop === 0')
+            page.keyboard.press('End')
+            assert warning.evaluate('el => el.scrollHeight - el.clientHeight - el.scrollTop < 1')
+            page.keyboard.press('Home')
+            assert warning.evaluate('el => el.scrollTop === 0')
+            assert page.evaluate('document.activeElement.value') == 'cancel'
+            page.keyboard.press('Tab')
+            assert page.evaluate('document.activeElement.id') == 'confirm-accept'
+            page.keyboard.press('End')
+            page.keyboard.press('Escape')
+            assert page.evaluate('answer') is False
+        assert not any(method == 'POST' for method, *_ in calls)

@@ -96,6 +96,27 @@ def test_schedule_of_another_copy_is_not_our_automation(tmp_path, which):
     assert not result.get('next_run_time') and not result['repeat_task_installed']
 
 
+@pytest.mark.parametrize(('exe', 'args'), [
+    ('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "{root}/scripts/windows/start_worker.ps1"'),
+    ('wscript.exe', '//B //nologo "{root}/scripts/windows/start_worker.vbs" --boot-force'),
+    ('pythonw.exe', '-B "{root}/scripts/start_worker_once.py"'),
+    ('{root}/scripts/windows/start_worker.bat', ''),
+])
+def test_restored_installation_detects_prefixed_and_direct_launchers(tmp_path, exe, args):
+    root = tmp_path / 'Восстановленная установка'
+    service = WorkerScheduleService(FakeAdapter(root))
+
+    def installed(folder):
+        return service.normalize_status({
+            'installed': True, 'enabled': True, 'every_12_hours': True, 'repeat_task_installed': True,
+            'action_execute': exe.format(root=folder), 'action_arguments': args.format(root=folder),
+        })
+
+    assert installed(root)['installed']
+    stale = installed(tmp_path / 'Старая установка')
+    assert stale.get('other_installation') and not stale['repeat_task_installed']
+
+
 def test_active_startup_supplies_state_and_action_if_repeat_disabled(tmp_path):
     service = WorkerScheduleService(FakeAdapter(tmp_path))
     repeat = {"installed": True, "enabled": False, "state": "Disabled", "action_arguments": "repeat"}
@@ -156,6 +177,14 @@ def test_schedule_disabled_does_not_get_recreated(tmp_path, monkeypatch):
     monkeypatch.setattr(service, 'status_cached', lambda **_kwargs: {'enabled': False})
     assert service.reanchor_from_queue() == {'updated': False, 'reason': 'repeat_disabled'}
     assert service.adapter.calls == []
+
+
+@pytest.mark.parametrize("max_age", [0, 60])
+def test_clock_rollback_never_reuses_previous_installation_status(tmp_path, monkeypatch, max_age):
+    service = WorkerScheduleService(FakeAdapter(tmp_path))
+    service._status_cache = (time.time() + 300, {'installed': True, 'enabled': True})
+    monkeypatch.setattr(service, 'status', lambda: {'installed': False, 'other_installation': True})
+    assert service.status_cached(max_age_seconds=max_age).get('other_installation')
 
 
 def test_schedule_service_marks_stale_next_run(tmp_path: Path, monkeypatch) -> None:
@@ -239,6 +268,7 @@ def test_incomplete_fast_query_checks_both_tasks_with_fallback(tmp_path, monkeyp
 
     def powershell(command):
         assert service.startup_task_name in command
+        assert "Get-ScheduledTaskInfo -TaskPath '\\'" in command
         return SimpleNamespace(stdout=json.dumps({"repeat": repeat, "startup": startup}))
 
     monkeypatch.setattr(service.adapter, "_run_powershell_command", powershell, raising=False)

@@ -10,9 +10,9 @@ if ([string]::IsNullOrWhiteSpace($StartupTaskName)) {
 }
 
 foreach ($name in @($TaskName, $StartupTaskName)) {
-    $existing = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+    $existing = Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue
     if ($existing) {
-        Unregister-ScheduledTask -TaskName $name -Confirm:$false
+        Unregister-ScheduledTask -TaskPath '\' -TaskName $name -Confirm:$false
         Write-Host "Removed scheduled task: $name"
     }
     else {

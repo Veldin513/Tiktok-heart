@@ -3,7 +3,7 @@ import json
 import pytest
 
 from app_shell.server import AppShellHandler
-from yara_app.project_adapter import ProjectAdapter, WorkerStatus
+from yara_app.project_adapter import ProjectAdapter, WorkerBusyError, WorkerStatus
 from yara_app.ttbot import models
 
 
@@ -184,6 +184,9 @@ def test_desktop_start_rechecks_profile(tmp_path, monkeypatch, change):
     with pytest.raises(ValueError, match='изменились'):
         adapter.start_displayed_profile('second', preview['launch_revision'])
     current = adapter.get_profile_overview('second', compact=True)
+    with pytest.raises(ValueError, match='Вход не подтверждён'):
+        adapter.start_displayed_profile('second', current['launch_revision'])
+    monkeypatch.setattr(adapter, 'profile_login_confirmed', lambda key: key == 'second')
     assert adapter.start_displayed_profile('second', current['launch_revision']) == 'second'
 
 
@@ -191,6 +194,6 @@ def test_cannot_switch_check_to_live_run_in_progress(tmp_path, monkeypatch):
     adapter = make_adapter(tmp_path, monkeypatch)
     adapter.set_dry_run(True)
     monkeypatch.setattr(adapter, 'get_worker_status', lambda: WorkerStatus(True, 12))
-    with pytest.raises(ValueError, match='режима'):
+    with pytest.raises(WorkerBusyError, match='режима'):
         adapter.set_dry_run(False)
     assert adapter.get_control_state()['dry_run'] is True

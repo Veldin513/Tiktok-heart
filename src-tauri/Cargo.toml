@@ -1,13 +1,12 @@
 [package]
 name = "yara-control"
-version = "2.3.0"
+version = "2.4.0"
 description = "TikTok Heart desktop shell"
 authors = ["Yara"]
 edition = "2021"
 
 [lib]
 name = "yara_control_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2.5.1", features = [] }
@@ -16,3 +15,6 @@ tauri-build = { version = "2.5.1", features = [] }
 anyhow = "1.0.95"
 tauri = { version = "2.10.3", features = [] }
 url = "2.5.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

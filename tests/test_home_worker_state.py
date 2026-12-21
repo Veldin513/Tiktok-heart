@@ -98,3 +98,19 @@ def test_login_hold_is_not_an_empty_queue_or_a_resume_action(home):
     page.evaluate('refresh()')
     assert start.is_enabled() and start.inner_text() == 'Продолжить'
     assert page.inner_text('#home-queue-status') == 'Можно продолжить: 2'
+
+
+@pytest.mark.parametrize(('theme', 'width'), [('light', 420), ('dark', 1280)])
+def test_recovery_pause_is_explained_on_home_and_queue(home, theme, width):
+    page, diag = home
+    page.set_viewport_size({'width': width, 'height': 820})
+    diag['state'].update(settings_recovered_at=True, paused=True, dry_run=True)
+    diag['worker_queue'].update(paused=True)
+    page.evaluate('theme => {applyTheme(theme); return refresh({full:true})}', theme)
+    assert 'Настройки запуска сброшены' in page.inner_text('#queue-value')
+    assert 'профиль расписания' in page.inner_text('#queue-meta')
+    assert page.is_disabled('#launch-selected')
+    page.click('[data-view="profiles"]')
+    assert 'настройки не найдены' in page.inner_text('#worker-queue-status')
+    assert page.inner_text('#worker-queue-pause') == 'Снять паузу'
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')

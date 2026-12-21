@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from yara_app.desktop_diagnostics import DesktopDiagnostics, summarize_log
 from yara_app.project_adapter import ProjectAdapter
 
 
@@ -26,7 +27,7 @@ def _healthy_browser() -> dict[str, object]:
 ])
 def test_health_does_not_mark_cookie_file_as_valid_login(tmp_path, change):
     browser = {**_healthy_browser(), **change}
-    health = ProjectAdapter(tmp_path)._build_health(
+    health = DesktopDiagnostics(ProjectAdapter(tmp_path)).build_health(
         False, False, True, {'unique_count': 12}, [object()], {}, {'issues': []}, browser, {'installed': True},
     )
     assert health['status'] == 'critical'
@@ -36,7 +37,7 @@ def test_health_does_not_mark_cookie_file_as_valid_login(tmp_path, change):
 
 def test_existing_cookies_without_validation_are_unknown(tmp_path):
     browser = {**_healthy_browser(), 'session_validation': {'valid': None}}
-    health = ProjectAdapter(tmp_path)._build_health(
+    health = DesktopDiagnostics(ProjectAdapter(tmp_path)).build_health(
         False, False, True, {'unique_count': 12}, [object()], {}, {'issues': []}, browser, {'installed': True},
     )
     assert health['status'] == 'ok'
@@ -46,7 +47,7 @@ def test_existing_cookies_without_validation_are_unknown(tmp_path):
 @pytest.mark.parametrize('worker_running', [False, True])
 def test_optional_telegram_does_not_change_readiness_score(tmp_path, worker_running):
     adapter = ProjectAdapter(tmp_path)
-    reports = [adapter._build_health(
+    reports = [DesktopDiagnostics(adapter).build_health(
         worker_running, False, telegram_ready, {'unique_count': 12}, [object()], {},
         {'issues': []}, _healthy_browser(), {'installed': True},
     ) for telegram_ready in (False, True)]
@@ -60,7 +61,7 @@ def test_optional_telegram_does_not_change_readiness_score(tmp_path, worker_runn
 def test_missing_metadata_alone_does_not_block_working_profile(tmp_path, valid):
     browser = {**_healthy_browser(), 'local_state_exists': False, 'preferences_exists': False,
                'session_validation': {'valid': valid}}
-    health = ProjectAdapter(tmp_path)._build_health(
+    health = DesktopDiagnostics(ProjectAdapter(tmp_path)).build_health(
         False, False, True, {'unique_count': 12}, [object()], {}, {'issues': []}, browser, {'installed': True},
     )
     assert health['status'] == 'ok'
@@ -84,10 +85,51 @@ def test_live_and_full_browser_status_preserve_validation_marker(tmp_path):
         assert data['session_validation']['valid'] is False
 
 
+def test_live_browser_status_matches_details_without_inspecting_backups(tmp_path, monkeypatch):
+    adapter = ProjectAdapter(tmp_path)
+    browser = tmp_path / 'profiles' / 'alpha' / 'browser'
+    (browser / 'user_data' / 'Default').mkdir(parents=True)
+    (browser / 'user_data_backup_1').mkdir()
+    archive = tmp_path / 'backups' / 'auth' / 'auth_backup_alpha_20260101_120000.zip'
+    archive.parent.mkdir(parents=True)
+    archive.write_bytes(b'local sample')
+    monkeypatch.setattr(adapter, 'validate_auth_backup', lambda *args, **kwargs: {'ok': True})
+    full = adapter.browser_profile_summary('alpha')
+    assert full['backup_count'] == full['auth_backup_count'] == 1
+    assert full['auth_backup_bytes'] == archive.stat().st_size
+    assert full['latest_auth_backups'][0]['name'] == archive.name
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('A quick status refresh must not measure folders or validate archives')
+
+    monkeypatch.setattr(adapter, '_dir_size_bytes', unexpected)
+    monkeypatch.setattr(adapter, 'validate_auth_backup', unexpected)
+    monkeypatch.setattr(adapter.backups, 'revision', unexpected)
+    original_open = Path.open
+    original_iterdir = Path.iterdir
+    listings = []
+
+    def checked_open(path, *args, **kwargs):
+        assert path != archive
+        return original_open(path, *args, **kwargs)
+
+    def checked_iterdir(path):
+        listings.append(path)
+        return original_iterdir(path)
+
+    monkeypatch.setattr(Path, 'open', checked_open)
+    monkeypatch.setattr(Path, 'iterdir', checked_iterdir)
+    live = adapter.browser_profile_live_status('alpha')
+    assert listings.count(browser) == listings.count(archive.parent) == 1
+    assert live == {key: full[key] for key in live}
+    assert live['backup_count'] == live['auth_backup_count'] == 1
+    assert not {'size_bytes', 'latest_backups', 'latest_auth_backups'} & live.keys()
+
+
 def test_log_zero_success_count_cannot_hide_a_later_error(tmp_path):
     path = tmp_path / 'worker.log'
     path.write_text('INFO success_count=1\nERROR auth failed\nINFO success_count=0\n', encoding='utf-8')
-    summary = ProjectAdapter(tmp_path)._log_summary(path)
+    summary = summarize_log(ProjectAdapter(tmp_path).tail_file(path, lines=200))
     assert summary['successes'] == 1
     assert summary['latest_result'] == 'error'
 
@@ -109,7 +151,7 @@ def _flatten_text(value: object) -> list[str]:
 
 
 def test_health_marks_dry_run_without_treating_scheduled_worker_as_broken(tmp_path: Path) -> None:
-    health = ProjectAdapter(tmp_path)._build_health(
+    health = DesktopDiagnostics(ProjectAdapter(tmp_path)).build_health(
         worker_running=False,
         telegram_running=False,
         telegram_ready=True,
@@ -129,7 +171,7 @@ def test_health_marks_dry_run_without_treating_scheduled_worker_as_broken(tmp_pa
 
 
 def test_health_text_is_not_mojibake(tmp_path: Path) -> None:
-    health = ProjectAdapter(tmp_path)._build_health(
+    health = DesktopDiagnostics(ProjectAdapter(tmp_path)).build_health(
         worker_running=False,
         telegram_running=False,
         telegram_ready=True,
@@ -155,7 +197,7 @@ def test_health_reports_reinstall_damaged_browser_profile_as_critical(tmp_path: 
     browser = _healthy_browser()
     browser["needs_recovery"] = True
 
-    health = ProjectAdapter(tmp_path)._build_health(
+    health = DesktopDiagnostics(ProjectAdapter(tmp_path)).build_health(
         worker_running=False,
         telegram_running=False,
         telegram_ready=True,
@@ -174,10 +216,10 @@ def test_health_reports_reinstall_damaged_browser_profile_as_critical(tmp_path: 
 
 def test_schedule_normalization_marks_past_next_run(tmp_path: Path, monkeypatch) -> None:
     adapter = ProjectAdapter(tmp_path)
-    now = adapter._parse_schedule_timestamp("2026-07-20 12:00:00")
+    now = adapter.scheduler.parse_timestamp("2026-07-20 12:00:00")
     monkeypatch.setattr("yara_app.scheduler.time.time", lambda: now)
 
-    status = adapter._normalize_worker_schedule_status(
+    status = adapter.scheduler.normalize_status(
         {
             "installed": True,
             "enabled": True,
@@ -191,7 +233,7 @@ def test_schedule_normalization_marks_past_next_run(tmp_path: Path, monkeypatch)
 
 
 def test_health_warns_when_schedule_next_run_is_stale(tmp_path: Path) -> None:
-    health = ProjectAdapter(tmp_path)._build_health(
+    health = DesktopDiagnostics(ProjectAdapter(tmp_path)).build_health(
         worker_running=False,
         telegram_running=False,
         telegram_ready=True,
@@ -211,3 +253,20 @@ def test_health_warns_when_schedule_next_run_is_stale(tmp_path: Path) -> None:
 
     assert health["status"] == "warning"
     assert any(item["key"] == "schedule" and item["severity"] == "warning" for item in health["signals"])
+
+
+@pytest.mark.parametrize(('flags', 'action'), [
+    ({'manual_login_pending': True}, 'Я вошёл — проверить'),
+    ({'needs_recovery': True}, 'Открыть TikTok'),
+    ({'auth_backoff_left': 5}, 'Открыть TikTok'),
+])
+def test_browser_health_shows_existing_login_action(tmp_path, flags, action):
+    health = DesktopDiagnostics(ProjectAdapter(tmp_path)).build_health(
+        False, False, True, {'unique_count': 12}, [object()], {}, {'issues': []},
+        {**_healthy_browser(), **flags}, {'installed': True},
+    )
+    text = ' '.join(health['recommendations'])
+    assert action in text and 'импортируй' not in text.lower()
+    if flags.get('auth_backoff_left'):
+        signal = next(item for item in health['signals'] if item['key'] == 'auth_backoff')
+        assert '1 мин' in signal['details']

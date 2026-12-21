@@ -1,6 +1,10 @@
 # TikTok Heart
 
-**Windows 10/11 x64** · Распакуйте ZIP и откройте **Install.bat**. При следующем запуске используйте **start_app.vbs**. [Подробная инструкция](INSTALL.md).
+**[Скачать TikTok Heart для Windows 10/11 x64](https://github.com/Veldin513/Tiktok-heart/releases/latest)**
+
+Выберите **Windows**, если на компьютере есть интернет для установки. В **Offline** уже входят Python и Chromium. При переходе с 2.3.0 или 2.3.1 используйте [обновление из полного архива](INSTALL.md#ручная-установка-готовой-сборки-windows).
+
+Распакуйте ZIP и откройте **Install.bat**. При следующем запуске используйте **start_app.vbs**. [Подробная инструкция](INSTALL.md).
 
 **Setup guide: [INSTALL.md](INSTALL.md).**
 
@@ -22,7 +26,7 @@ TikTok Heart is a Windows desktop control app for a local TikTok worker. It keep
 - Windows Task Scheduler integration for startup and 12-hour runs.
 - Optional Telegram control bot.
 - Persistent queue for profile runs: one profile at a time, duplicate requests combined, scoped cancellation in Telegram and desktop controls. No periodic queue polling.
-- Encrypted browser profiles and managed auth backups, with a stable user-scoped Windows key and offline recovery file plus phrase. See [SECURITY.md](SECURITY.md).
+- Automatic machine-bound encryption of session data and managed login backups. Older user-scoped installations retain a recovery path. See [SECURITY.md](SECURITY.md).
 - Authorization backups for the selected profile.
 - Public-safe source backups that exclude private runtime data.
 - Diagnostics, logs, launch readiness checks, and maintenance tools.
@@ -43,15 +47,20 @@ See [CHANGELOG.md](CHANGELOG.md) for release details.
 ### Project Layout
 
 ```text
+Source and tests
 app_shell/          Local web UI and HTTP API used by the desktop shell
-yara_app/           Python runtime, worker adapter, diagnostics, Telegram control
+docs/               Readiness plan and verification notes
+scripts/            Build, recovery and verification tools
 scripts/windows/    Windows helper scripts for startup, scheduling, Chrome import
 src-tauri/          Tauri desktop wrapper
 tests/              Python test suite
-control/            Local runtime config, ignored except example files
-profiles/           Local browser/session data, ignored
+yara_app/           Python runtime, worker adapter, diagnostics, Telegram control
+
+Local data and builds
 backups/            Local private backups, ignored
+control/            Local runtime config, ignored except example files
 logs/               Runtime logs, ignored
+profiles/           Local browser/session data, ignored
 release/            Local build output, ignored
 ```
 
@@ -104,7 +113,7 @@ Telegram setup is available in **Advanced mode → Management**: open BotFather,
 
 Administrators can manage all profiles. Approved users get personal profiles with their Telegram nickname and ID, and can configure their own recipient, streak, login and worker. Worker reports use a one-shot Telegram connection; the interactive bot only needs to stay running while you use its buttons.
 
-Telegram has button-based user and role management with confirmation, profile setup instructions, Cancel and Home buttons. Enable interactive controls in the desktop app, then send `/start` to open the current menu. Login opens Chrome on the computer running the app. Automatic reports still arrive when interactive controls are off.
+Telegram has button-based user and role management with confirmation, profile setup instructions, Cancel and Home buttons. Enable interactive controls in the desktop app, then send `/start` to open the current menu. For manual login, choose the separate Chrome window on the computer running the app. Automatic reports still arrive when interactive controls are off.
 
 ### Browser Authorization
 
@@ -137,11 +146,13 @@ After updating an existing installation, the scheduled tasks continue using the 
 
 ### Tests
 
+Run development checks from the source checkout. The Windows ZIP includes the runtime and recovery scripts. Build, test and source-scanning tools stay in the repository.
+
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 .\.venv\Scripts\python.exe -m pytest
 .\.venv\Scripts\python.exe -m ruff check .
-node --check app_shell\web\app.js
+npm.cmd run check:js
 ```
 
 ### Build
@@ -168,7 +179,7 @@ Never commit:
 - `src-tauri/target/`
 - browser files such as `Cookies`, `Login Data`, `Local Storage`, `IndexedDB`
 
-Before publishing:
+Before publishing from a Git checkout:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\security_scan.py
@@ -189,13 +200,15 @@ If a token was ever pushed to GitHub, rotate it and rewrite Git history or recre
 
 ## Русский
 
-В разделе «Профили» доступны создание профиля и добавление адресата по имени из чатов и ссылке / @username. Оттуда можно перейти к переносу входа для выбранного профиля. При потере авторизации worker останавливается до нового подтверждённого импорта из Chrome, сохраняя профиль.
+TikTok Heart помогает поддерживать серии в TikTok. Приложение для Windows хранит профили на компьютере, показывает результаты отправок и запускает задания по расписанию. Управление через Telegram можно включить отдельно.
 
-### Что это
+### С чего начать
 
-TikTok Heart - Windows-приложение для локального TikTok worker. Оно хранит Chromium-сессию, запускает проверки по расписанию, показывает диагностику, управляет профилями, сообщениями, логами и может дополнительно управляться через Telegram-бота.
-
-В репозитории должен храниться только код. Реальные cookies, авторизации браузера, Telegram-токены, локальное состояние, логи, backup и сборки не должны попадать в Git.
+1. Распакуйте архив и откройте `Install.bat`. При следующем запуске используйте `start_app.vbs`.
+2. В разделе **«Профили и очередь»** выберите профиль. Добавьте адресата по имени из списка чатов и ссылке на профиль TikTok или по @username.
+3. Нажмите **«Войти в TikTok»**. Убедитесь, что выбран нужный профиль. При необходимости откройте отдельное окно Chrome и после входа подтвердите его в приложении.
+4. В **«Сообщениях»** выберите общий набор или свой профиль. Для пробного запуска включите **«Проверка без отправки»** на главной. Этот режим действует для всех профилей, включая запуски по расписанию.
+5. Нажмите **«Запустить проверку»**. В разделе **«Журнал» → «Запуски»** проверьте результат и время. [Подробная инструкция](INSTALL.md).
 
 ### Возможности
 
@@ -204,7 +217,7 @@ TikTok Heart - Windows-приложение для локального TikTok w
 - Импорт авторизации TikTok из Google Chrome.
 - Профили, адресаты, пул сообщений, cooldown и streak-состояние.
 - Очередь запусков профилей с сохранением и отменой ожидания в приложении и Telegram. Если перед запуском нужен вход, заявка сохраняется отдельно и не задерживает другие профили. После входа её можно продолжить кнопкой запуска. Следующий профиль запускается после завершения предыдущего, без частых фоновых проверок.
-- Шифрование браузерных профилей и управляемых копий входа. Постоянный личный ключ, файл восстановления и секретная фраза: [защита и ограничения](SECURITY.md).
+- Автоматическое шифрование данных входа на этом ПК. Перед переносом на другой компьютер прочитайте [об ограничениях и восстановлении](SECURITY.md).
 - Управление worker: запуск, остановка, перезапуск, пауза, сброс флагов, self-test.
 - Автозапуск Windows и запуск каждые 12 часов через Task Scheduler.
 - Опциональный Telegram-бот для управления.
@@ -215,7 +228,7 @@ TikTok Heart - Windows-приложение для локального TikTok w
 ### Что нового в 2.3
 
 - На главной видны последние запуски выбранного профиля и паузы у адресатов. Время окончания паузы может отличаться от времени автозапуска.
-- В разделе «Журнал» на вкладке «Запуски» можно искать по имени адресата, дате и результату. Раскройте строку для подробностей.
+- «Журнал» открывается на ленте последних событий. Раскройте запуск, чтобы увидеть получателей и этапы. «Запуски» позволяют искать по дате, адресату и результату. В «Событиях» доступны сводка, технические строки и другие источники.
 - В «Профилях и очереди» появились поиск по профилям, состояние входа и переход из очереди к адресатам. Диагностика сравнивает проверки одного профиля и подсказывает, что делать.
 - В разделе «Управление» можно вручную [проверить обновления и вернуться к предыдущей версии](INSTALL.md#12-как-обновить-приложение).
 
@@ -235,15 +248,20 @@ TikTok Heart - Windows-приложение для локального TikTok w
 ### Структура проекта
 
 ```text
+Исходники и тесты
 app_shell/          Локальный web UI и HTTP API
-yara_app/           Python runtime, worker, диагностика, Telegram control
+docs/               План готовности и результаты проверок
+scripts/            Сборка, восстановление и проверки
 scripts/windows/    Windows-скрипты запуска, расписания и импорта Chrome
 src-tauri/          Desktop-обертка Tauri
 tests/              Тесты
-control/            Локальные настройки, в Git только example-файлы
-profiles/           Локальные browser/session данные, игнорируются
+yara_app/           Python runtime, worker, диагностика, Telegram control
+
+Локальные данные и сборки
 backups/            Приватные backup, игнорируются
+control/            Локальные настройки, в Git только example-файлы
 logs/               Логи, игнорируются
+profiles/           Локальные browser/session данные, игнорируются
 release/            Локальные сборки, игнорируются
 ```
 
@@ -308,7 +326,7 @@ Telegram можно также настроить через `control/telegram_b
 - сжать профиль;
 - создать или удалить backup авторизации выбранного профиля.
 
-Откройте **Браузер** → **По QR-коду** или **По логину и паролю**. Отсканируйте QR в TikTok на телефоне либо введите логин/почту и пароль. Если понадобится код подтверждения, появится поле для него. Эти же способы доступны в Telegram: **Мой профиль → Войти**. Пароль и код в файлы не записываются. Если TikTok потребует проверку картинкой, используйте **Войти в окне TikTok**. [Пошаговая инструкция](INSTALL.md).
+Откройте **Браузер** → **По QR-коду** или **По логину и паролю**. Отсканируйте QR в TikTok на телефоне либо введите логин/почту и пароль. Если понадобится код подтверждения, появится поле для него. Эти же способы доступны в Telegram: **Мой профиль → Войти**. Пароль и код в файлы не записываются. Для ручной проверки в блоке **В отдельном окне Chrome** нажмите **Открыть TikTok**. После входа закройте это окно и нажмите **Я вошёл — проверить**. [Пошаговая инструкция](INSTALL.md).
 
 Backup авторизации может содержать cookies, browser session, Telegram config, адресатов и локальное состояние. Его нельзя публиковать.
 
@@ -329,11 +347,13 @@ scripts\windows\unregister_worker_schedule.bat
 
 ### Проверки
 
+Проверки выполняйте из папки с исходниками. ZIP для Windows содержит скрипты запуска и восстановления. Инструменты сборки, тестирования и проверки исходников остаются в репозитории.
+
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 .\.venv\Scripts\python.exe -m pytest
 .\.venv\Scripts\python.exe -m ruff check .
-node --check app_shell\web\app.js
+npm.cmd run check:js
 ```
 
 ### Сборка
@@ -360,7 +380,7 @@ npm.cmd run build -- --no-bundle
 - `src-tauri/target/`
 - browser-файлы `Cookies`, `Login Data`, `Local Storage`, `IndexedDB`
 
-Перед публикацией:
+Перед публикацией из локального репозитория Git выполните проверки.
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\security_scan.py
@@ -370,6 +390,8 @@ git status --ignored
 Если токен уже попадал в GitHub, его нужно перевыпустить и переписать историю Git или пересоздать репозиторий.
 
 ### Частые проблемы
+
+Если на главной написано «Настройки запуска сброшены», приложение приостановило работу после потери настроек. [Проверьте профиль расписания и режим перед снятием паузы](INSTALL.md#13-если-что-то-не-получилось).
 
 - Приложение не открывается: проверь [раздел решения проблем](INSTALL.md#13-если-что-то-не-получилось), затем попробуй `.\start_app.bat` и диагностическую web-оболочку.
 - Слетела авторизация: во вкладке «Браузер» открой отдельный Chrome, войди вручную, закрой окно и проверь вход.

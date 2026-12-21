@@ -33,7 +33,8 @@ def test_message_pool_normalization_and_stats(tmp_path: Path) -> None:
     assert normalized == '# comments\nhello\nworld\n'
 
 
-def test_diagnostics_explains_json_statuses(tmp_path: Path) -> None:
+def test_diagnostics_explains_json_statuses(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'local'))
     write_json(tmp_path / 'control' / 'profiles.json', {'alpha': []})
     write_json(tmp_path / 'control' / 'control_state.json', {'active_profile': 'alpha'})
     write_json(tmp_path / 'control' / 'telegram_bot_v2.json', {'token': 'abc'})
@@ -86,3 +87,75 @@ def test_reset_runtime_flags_preserves_dry_run(tmp_path: Path) -> None:
     assert state['dry_run'] is True
     assert state['paused'] is False
     assert state['stop_requested'] is False
+
+
+def test_desktop_report_reads_shared_inputs_once_per_refresh(tmp_path, monkeypatch):
+    from collections import Counter
+
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'local'))
+    write_json(tmp_path / 'control/profiles.json', {'alpha': []})
+    write_json(tmp_path / 'control/control_state.json', {'active_profile': 'alpha'})
+    adapter = ProjectAdapter(tmp_path)
+    adapter.ensure_runtime_files()
+    monkeypatch.setattr(adapter, 'get_worker_schedule_status_cached', lambda: {})
+    monkeypatch.setattr(adapter, 'list_google_chrome_profiles', lambda: [])
+    calls = Counter()
+
+    def tracked(name, method):
+        def count(*args, **kwargs):
+            calls[name, args[0] if args else None] += 1
+            return method(*args, **kwargs)
+        return count
+
+    for name in ('_safe_json_check', 'tail_file', 'get_current_run_snapshot'):
+        monkeypatch.setattr(adapter, name, tracked(name, getattr(adapter, name)))
+    old = '[ERROR] previous failure'
+    start = '01.01.2026 10:00:00 [INFO] #abf00021 · Старт процесса · PID 1'
+    adapter.worker_stdout_path.write_text(old + '\n' + start + '\n', encoding='utf8')
+    report = adapter.diagnostics()
+    assert report['health']['log_summary']['worker']['errors'] == 0
+    assert report['recent_worker_stdout'] == [old, start]
+    assert calls['get_current_run_snapshot', None] == 1
+    for path in (adapter.profiles_path, adapter.control_state_path, adapter.telegram_config_path):
+        assert calls['_safe_json_check', path] == 1
+    for path in (adapter.worker_stdout_path, adapter.launcher_log_path, adapter.telegram_log_path):
+        assert calls['tail_file', path] == 1
+    adapter.worker_stdout_path.write_text('[ERROR] new error', encoding='utf8')
+    current = adapter.diagnostics()
+    assert current['recent_worker_stdout'] == ['[ERROR] new error']
+    assert current['health']['log_summary']['worker']['errors'] == 1
+
+
+def test_log_tail_reads_only_needed_suffix_on_utf8_boundary(tmp_path, monkeypatch):
+    import io
+
+    adapter = ProjectAdapter(tmp_path)
+    path = tmp_path / 'worker.log'
+    text = 'данные🦊' * 10000
+    raw = ('old\r\n' * 40000 + text + '\r\n\r\nпоследняя').encode()
+
+    class Counter(io.BytesIO):
+        bytes_read = 0
+
+        def read(self, n=-1):
+            chunk = super().read(n)
+            self.bytes_read += len(chunk)
+            return chunk
+
+    stream = Counter(raw)
+    monkeypatch.setattr(Path, 'open', lambda *_args, **_kwargs: stream)
+    assert adapter.tail_file(path, lines=3) == [text, '', 'последняя']
+    assert stream.bytes_read < len(raw) // 2
+
+
+def test_tail_skips_partial_records_at_byte_limit(tmp_path, monkeypatch):
+    adapter = ProjectAdapter(tmp_path)
+    path = tmp_path / 'worker.log'
+    suffix = 'проверка\r\nготово'.encode()
+    monkeypatch.setattr('yara_app.desktop_diagnostics.LOG_PAGE_BYTES', len(suffix))
+    path.write_bytes(b'old\n' + suffix)
+    assert adapter.tail_file(path) == ['проверка', 'готово']
+    path.write_bytes(b'old' + suffix)
+    assert adapter.tail_file(path) == ['готово']
+    path.write_bytes(b'x' * 40000 + b'[ERROR]')
+    assert adapter.tail_file(path) == []

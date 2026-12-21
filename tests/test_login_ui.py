@@ -147,7 +147,20 @@ def test_profile_buttons_start_and_queue_exact_profiles_in_simple_mode(login_ser
             page.locator('[data-view="profiles"]').click()
             alpha = page.locator('.profile-item[data-profile-key="alpha"]')
             beta = page.locator('.profile-item[data-profile-key="beta"]')
-            alpha.get_by_role('button', name='Запустить', exact=True).click()
+            # A newly created profile cannot start until it has a local login.
+            from yara_app.auth_flow import record_session_validation
+
+            alpha.locator('.profile-run-status').get_by_text('Нужен вход', exact=True).wait_for(timeout=4000)
+            assert not alpha.locator('[data-profile-action="start"]').count()
+            assert not running['starts']
+            for key in ('alpha', 'beta'):
+                root = adapter._bot_profile_root(key)
+                marker = root / 'browser/user_data/Default/Network/Cookies'
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.touch()
+                record_session_validation(root / 'state', valid=True, source='test')
+            page.evaluate('refresh({full:true, fresh:true})')
+            alpha.get_by_role('button', name='Запустить', exact=True).click(timeout=5000)
             alpha.locator('.profile-run-status').get_by_text('Выполняется', exact=True).wait_for()
             beta.get_by_role('button', name='В очередь', exact=True).click()
             beta.locator('.profile-run-status').get_by_text('В очереди · №1', exact=True).wait_for()

@@ -4,6 +4,7 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -25,31 +26,53 @@ from yara_app.auth_flow import (
     safe_close_context,
     wait_for_authenticated_page,
 )
-from yara_app.config import MessageSelector, get_cli_profile
+from yara_app.config import BASE_DIR, MessageSelector, get_cli_profile
 from yara_app.delivery import (
     DeliveryRejected,
     DeliveryUnconfirmed,
     SendNotAttempted,
     SendReceipt,
     attach_delivery_tracker,
+    guard_deadline,
     read_send_guard,
     send_guard_seconds,
 )
 from yara_app.fileio import atomic_write_text
+from yara_app.log_events import log_worker_detail
 from yara_app.notifications import notify_worker_result
-from yara_app.project_adapter import ProjectAdapter
+from yara_app.profile_keys import ProtectionError
+from yara_app.project_adapter import WORKER_STDOUT_NAME, ProjectAdapter
 from yara_app.redaction import redact_secrets, redact_value
-from yara_app.run_results import receipt_counts
+from yara_app.run_history import append_run_event
+from yara_app.run_results import (
+    SAVE_WARNINGS,
+    TARGET_FAILURES,
+    attempt_reason,
+    checked_chats,
+    is_check_run,
+    receipt_counts,
+)
 from yara_app.runtime_paths import (
     RunLock,
-    browser_profile_needs_recovery,
     build_profile_paths,
     configure_logging,
     format_duration,
+    worker_detail_logger,
 )
-from yara_app.tiktok_messenger import open_chat_by_list, open_chat_by_profile, open_messages, send_message
+from yara_app.tiktok_messenger import (
+    InboxUnavailable,
+    goto_inbox,
+    open_chat_by_list,
+    open_chat_by_profile,
+    open_messages,
+    require_inbox_available,
+    send_message,
+    watch_chat_updates,
+)
 from yara_app.ttbot.models import ControlStore, InvalidSendTime, RunSummary, StateStore, Target, safe_name_key
 
+# Resolve interrupted restores before creating missing browser or state folders.
+auth_coord_adapter = ProjectAdapter(BASE_DIR)
 control_store = ControlStore()
 state = control_store.load_state()
 # Профиль выбирается при старте процесса. Его папки, тексты и история должны
@@ -58,15 +81,13 @@ ACTIVE_PROFILE = get_cli_profile() or state.active_profile
 control_store.ensure_profile(ACTIVE_PROFILE)
 PATHS = build_profile_paths(ACTIVE_PROFILE)
 logger = configure_logging(PATHS)
+detail_logger = worker_detail_logger(PATHS.logs_dir / WORKER_STDOUT_NAME)
 
 store = StateStore(PATHS.state_dir, state.cooldown_hours)
 run_lock = RunLock(PATHS.run_lock_file)
 message_selector = MessageSelector(control_store.load_messages(ACTIVE_PROFILE))
-auth_coord_adapter = ProjectAdapter()
 RUN_STATE_FILE = PATHS.artifacts_dir / 'run_state.json'
 RUN_HISTORY_FILE = PATHS.artifacts_dir / 'run_history.jsonl'
-RUN_HISTORY_MAX_BYTES = 1_500_000
-RUN_HISTORY_KEEP_BYTES = 500_000
 RUN_ID = uuid.uuid4().hex
 AUTH_BACKOFF_FILE = PATHS.state_dir / 'auth_backoff.json'
 TARGET_GUARD_DIR = PATHS.state_dir / 'target_send_guards'
@@ -80,105 +101,49 @@ CAPTCHA_SELECTORS = (
 )
 
 
-def _suspend_control_bot_for_auth() -> bool:
-    try:
-        status = auth_coord_adapter.get_telegram_bot_status()
-    except Exception as exc:  # noqa: BLE001
-        logger.warning('Не удалось проверить Telegram control bot перед авторизацией: %s', exc)
-        return False
-    if not status.running:
-        return False
-    logger.warning('Временная остановка Telegram control bot на время авторизации, чтобы избежать Telegram 409 Conflict.')
-    try:
-        auth_coord_adapter.stop_telegram_bot(timeout=8.0)
-        return True
-    except Exception as exc:  # noqa: BLE001
-        logger.error('Не удалось временно остановить Telegram control bot перед авторизацией: %s', exc)
-        return False
-
-
-def _resume_control_bot_after_auth(was_suspended: bool) -> None:
-    if not was_suspended:
-        return
-    try:
-        ready, reason = auth_coord_adapter.telegram_bot_ready()
-        if not ready:
-            logger.warning('Telegram control bot не был перезапущен после авторизации: %s', reason)
-            return
-        auth_coord_adapter.start_telegram_bot()
-        logger.info('Telegram control bot перезапущен после авторизации.')
-    except Exception as exc:  # noqa: BLE001
-        logger.error('Не удалось перезапустить Telegram control bot после авторизации: %s', exc)
-
-
 def _write_run_state(**data) -> None:
     payload = {
         'profile_name': ACTIVE_PROFILE,
         'run_id': RUN_ID,
         'pid': os.getpid(),
-        'timestamp': time.time(),
+        'timestamp': data.get('completed_at') or time.time(),
         **data,
     }
     atomic_write_text(RUN_STATE_FILE, json.dumps(redact_value(payload), ensure_ascii=False, indent=2))
 
 
-def trim_run_history(path: Path, *, max_bytes: int = RUN_HISTORY_MAX_BYTES, keep_bytes: int = RUN_HISTORY_KEEP_BYTES) -> None:
-    """Keep history bounded without splitting a JSONL record in half."""
-    try:
-        if path.stat().st_size <= max_bytes:
-            return
-        with path.open('rb') as handle:
-            handle.seek(-min(keep_bytes, path.stat().st_size), os.SEEK_END)
-            payload = handle.read()
-        separator = payload.find(b'\n')
-        if separator < 0:
-            return
-        payload = payload[separator + 1:]
-        temporary = path.with_suffix(f'{path.suffix}.tmp')
-        temporary.write_bytes(payload)
-        temporary.replace(path)
-    except OSError as exc:
-        logger.warning('Не удалось сократить run history: %s', exc)
-
-
 def _append_run_history(event: str, **data: Any) -> None:
+    stamp = data.get('timestamp') or data.get('completed_at') or time.time()
     payload = {
-        'timestamp': time.time(),
-        'time': time.strftime('%Y-%m-%d %H:%M:%S'),
+        'timestamp': stamp,
+        'time': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(stamp)),
         'profile_name': ACTIVE_PROFILE,
         'run_id': RUN_ID,
         'event': event,
         **data,
     }
     try:
-        RUN_HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with RUN_HISTORY_FILE.open('a', encoding='utf-8') as handle:
-            handle.write(json.dumps(redact_value(payload), ensure_ascii=False, separators=(',', ':')) + '\n')
-        trim_run_history(RUN_HISTORY_FILE)
+        append_run_event(RUN_HISTORY_FILE, payload)
     except Exception as exc:
-        logger.warning('Не удалось записать run history: %s', exc)
+        logger.warning('Не удалось записать историю запуска: %s', exc)
+    _write_technical_event(event, data)
 
-def _compact_payload(data: dict[str, Any]) -> str:
-    parts = []
-    for key, value in data.items():
-        if value is None:
-            continue
-        text = str(value)
-        if len(text) > 120:
-            text = text[:117] + '...'
-        parts.append(f'{key}={text}')
-    return ' '.join(parts)
+
+def _write_technical_event(event: str, data: dict) -> None:
+    try:
+        log_worker_detail(detail_logger, RUN_ID, event, data)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        logger.warning('Не удалось записать технический этап запуска.')
 
 
 def log_lifecycle(stage: str, **data: Any) -> None:
-    logger.info('[lifecycle] %s %s', stage, _compact_payload(data))
     _append_run_history('lifecycle', stage=stage, **data)
 
 
 @contextmanager
 def timed_phase(phase: str, **data: Any):
+    _write_technical_event('phase_start', {'phase': phase, **data})
     started = time.perf_counter()
-    logger.info('[phase:%s] start %s', phase, _compact_payload(data))
     ok = False
     error = ''
     try:
@@ -192,7 +157,6 @@ def timed_phase(phase: str, **data: Any):
         payload = {**data, 'elapsed_ms': elapsed_ms, 'ok': ok}
         if error:
             payload['error'] = error[:300]
-        logger.info('[phase:%s] finish %sms ok=%s', phase, elapsed_ms, ok)
         _append_run_history('phase_timing', phase=phase, **payload)
 
 
@@ -217,8 +181,13 @@ def wait_for_internet() -> bool:
             response.close()
             return True
         except OSError:
+            if stop_or_pause_reason():
+                return False
             if attempt < 4:
-                time.sleep(3)
+                for _ in range(6):
+                    time.sleep(0.5)
+                    if stop_or_pause_reason():
+                        return False
     logger.error('Не удалось подключиться к TikTok. Проверьте сеть.')
     return False
 
@@ -246,17 +215,17 @@ def ready_targets_for_run(targets: list[Target], summary: RunSummary) -> list[Ta
     for target in targets:
         guard = read_send_guard(target_guard_path(target.name))
         if guard and guard['status'] == 'unconfirmed':
-            summary.add_result(target=target.name, success=False, skipped=True, reason='delivery_unconfirmed')
-            _append_run_history('target_result', target=target.name, success=False, skipped=True, reason='delivery_unconfirmed')
+            summary.add_result(target=target.name, success=False, skipped=True, reason='previous_unconfirmed')
+            _append_run_history('target_result', target=target.name, success=False, skipped=True, reason='previous_unconfirmed')
             continue
         try:
             cooldown = store.get_cooldown_status(target.name)
         except InvalidSendTime as exc:
-            summary.add_result(target=target.name, success=False, skipped=True, reason='delivery_unconfirmed', error=str(exc))
+            summary.add_result(target=target.name, success=False, skipped=True, reason='previous_unconfirmed', error=str(exc))
             _append_run_history('target_result', target=target.name, success=False, skipped=True,
-                                reason='delivery_unconfirmed', error=str(exc))
+                                reason='previous_unconfirmed', error=str(exc))
             continue
-        if (cooldown.allowed or bypass_reason) and guard and time.time() - guard['started_at'] < TARGET_SEND_GUARD_SECONDS:
+        if (cooldown.allowed or bypass_reason) and guard and time.time() < guard_deadline(guard, TARGET_SEND_GUARD_SECONDS):
             summary.add_result(target=target.name, success=False, skipped=True, reason='recent_guard')
             _append_run_history('target_result', target=target.name, success=False, skipped=True, reason='recent_guard')
             continue
@@ -264,7 +233,6 @@ def ready_targets_for_run(targets: list[Target], summary: RunSummary) -> list[Ta
             ready.append(target)
             continue
         if bypass_reason:
-            logger.info('[%s] Cooldown preflight bypassed: %s. Left %s.', target.name, bypass_reason, format_duration(cooldown.seconds_left))
             _append_run_history(
                 'target_cooldown_bypass',
                 target=target.name,
@@ -276,7 +244,7 @@ def ready_targets_for_run(targets: list[Target], summary: RunSummary) -> list[Ta
             continue
         passed_text = 'unknown' if cooldown.hours_passed is None else format_duration(int(cooldown.hours_passed * 3600))
         left_text = format_duration(cooldown.seconds_left)
-        logger.info('[%s] Cooldown preflight: passed %s, left %s. Browser start skipped.', target.name, passed_text, left_text)
+        logger.info('[%s] Пауза между отправками. Прошло %s, осталось %s.', target.name, passed_text, left_text)
         summary.add_result(target=target.name, success=False, skipped=True, reason='cooldown')
         _append_run_history(
             'target_result',
@@ -325,7 +293,8 @@ def acquire_target_send_guard(target_name: str) -> tuple[bool, dict[str, Any]]:
                 return False, {'path': str(path), 'reason': 'delivery_unconfirmed'}
             started_at = float(existing.get('started_at') or 0)
             age = now - started_at if started_at else TARGET_SEND_GUARD_SECONDS + 1
-            if age >= TARGET_SEND_GUARD_SECONDS:
+            deadline = guard_deadline(existing, TARGET_SEND_GUARD_SECONDS)
+            if now >= deadline:
                 try:
                     path.unlink()
                 except FileNotFoundError:
@@ -338,24 +307,31 @@ def acquire_target_send_guard(target_name: str) -> tuple[bool, dict[str, Any]]:
                 'path': str(path),
                 'reason': 'recent_guard',
                 'age_seconds': round(age, 1),
-                'left_seconds': max(0, int(TARGET_SEND_GUARD_SECONDS - age)),
+                'left_seconds': max(0, int(deadline - now)),
                 'pid': existing.get('pid'),
             }
     return False, {'path': str(path), 'reason': 'guard_create_failed'}
 
 
+def _clear_unused_guard(target_name: str) -> None:
+    try:
+        target_guard_path(target_name).unlink(missing_ok=True)
+    except OSError:
+        # Keep the actual cancellation/rejection reason and fail closed on retry.
+        logger.warning('[%s] Не удалось снять временную отметку. Повтор заблокирован до проверки чата.', target_name)
+
+
 def mark_target_guard_sent(target_name: str) -> None:
     path = target_guard_path(target_name)
     try:
-        payload = json.loads(path.read_text(encoding='utf-8-sig')) if path.exists() else {}
-    except Exception:
-        payload = {}
+        payload = json.loads(path.read_text(encoding='utf-8-sig'))
+    except FileNotFoundError:
+        # Keep the short repeat block even when the initial file was removed.
+        payload = {'status': 'unconfirmed', 'target': target_name, 'profile_name': ACTIVE_PROFILE}
+    if not isinstance(payload, dict) or payload.get('status') != 'unconfirmed':
+        raise ValueError('Изменилась отметка отправки.')
     payload.update({'sent_at': time.time(), 'status': 'sent'})
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
-    except Exception as exc:
-        logger.warning('Failed to mark target send guard for %s: %s', target_name, exc)
+    atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 def stop_requested() -> bool:
@@ -417,6 +393,9 @@ def capture_notice(page, reason: str) -> Path | None:
 
 
 def record_target_failure(summary: RunSummary, page, target: str, reason: str, error: str) -> None:
+    message = TARGET_FAILURES.get(reason, TARGET_FAILURES['target_error'])
+    log = logger.warning if reason in {'delivery_unconfirmed', 'send_failed'} else logger.error
+    log('[%s] %s', target, message)
     detail = redact_secrets(str(error))[:1500]
     screenshot = capture_notice(page, reason)
     summary.add_result(target=target, success=False, reason=reason, error=detail, screenshot_path=screenshot)
@@ -424,16 +403,36 @@ def record_target_failure(summary: RunSummary, page, target: str, reason: str, e
                         screenshot_path=str(screenshot) if screenshot else None)
 
 
+class _SubmissionCancelled(SendNotAttempted):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _check_submission() -> None:
+    state = control_store.load_state()
+    for flag in ('stop_requested', 'paused', 'dry_run'):
+        if getattr(state, flag, False):
+            raise _SubmissionCancelled(flag)
+
+
+def _skip_before_send(summary: RunSummary, target: str, reason: str) -> None:
+    if reason == 'dry_run':
+        logger.info('[%s] Проверка без отправки завершена.', target)
+    summary.add_result(target=target, success=False, skipped=True, reason=reason)
+    _append_run_history('target_result', target=target, success=False, skipped=True, reason=reason)
+
+
 def process_target(page, target: Target, summary: RunSummary) -> None:
     _write_run_state(status='running', current_target=target.name, total_targets=summary.total_targets,
                      dry_run=summary.dry_run)
-    logger.info('Начало обработки адресата: %s | profile=%s', target.name, target.profile_url)
+    logger.info('Проверяем чат с %s.', target.name)
     with timed_phase('target_cooldown_check', target=target.name):
         cooldown = store.get_cooldown_status(target.name)
     if not cooldown.allowed:
         bypass_reason = cooldown_bypass_reason()
         if bypass_reason:
-            logger.info('[%s] Cooldown bypassed: %s. Left %s.', target.name, bypass_reason, format_duration(cooldown.seconds_left))
+            logger.info('[%s] Запуск без ожидания конца паузы. Осталось %s.', target.name, format_duration(cooldown.seconds_left))
             _append_run_history('target_cooldown_bypass', target=target.name, reason=bypass_reason, seconds_left=cooldown.seconds_left)
         else:
             passed_text = 'неизвестно' if cooldown.hours_passed is None else format_duration(int(cooldown.hours_passed * 3600))
@@ -443,9 +442,14 @@ def process_target(page, target: Target, summary: RunSummary) -> None:
             _append_run_history('target_result', target=target.name, success=False, skipped=True, reason='cooldown', seconds_left=cooldown.seconds_left)
             return
 
-    logger.info('--- Обработка: %s ---', target.name)
+    with watch_chat_updates(page) as check_updates:
+        _process_ready_target(page, target, summary, check_updates)
+
+
+def _process_ready_target(page, target: Target, summary: RunSummary, check_updates) -> None:
     with timed_phase('target_open_messages', target=target.name):
         open_messages(page)
+    check_updates()
     require_work_session(page)
     # Prefer the DM list, but verify its unique account handle when configured.
     # A duplicate/unknown name falls back to the configured public profile.
@@ -454,60 +458,78 @@ def process_target(page, target: Target, summary: RunSummary) -> None:
             chat_opened = (open_chat_by_list(page, target.name, target.profile_url) if target.profile_url
                            else open_chat_by_list(page, target.name))
         if not chat_opened and target.profile_url:
+            check_updates()
             with timed_phase('target_open_chat', target=target.name, method='profile'):
                 chat_opened = open_chat_by_profile(page, target.profile_url)
     except SendNotAttempted as exc:
-        logger.warning('Чат недоступен: %s', exc)
+        check_updates()
         record_target_failure(summary, page, target.name, getattr(exc, 'reason', 'chat_blocked'), str(exc))
         return
-    except (AuthSessionUnavailable, AuthCheckInconclusive):
+    except (AuthSessionUnavailable, AuthCheckInconclusive, InboxUnavailable):
         raise
     except Exception as exc:
+        check_updates()
         record_target_failure(summary, page, target.name, 'chat_not_confirmed', str(exc))
         return
+    check_updates()
     if not chat_opened:
-        logger.warning('Не удалось подтвердить чат адресата. Отправка пропущена.')
         record_target_failure(summary, page, target.name, 'chat_not_confirmed', 'Не удалось подтвердить чат адресата. Отправка не начиналась.')
         return
 
     require_work_session(page)
+    check_updates(wait=True)
     runtime_state = control_store.load_state()
     # Открытие чата занимает время. За это время пользователь мог нажать «Стоп».
     for flag in ('stop_requested', 'paused'):
         if getattr(runtime_state, flag, False):
-            summary.add_result(target=target.name, success=False, skipped=True, reason=flag)
-            _append_run_history('target_result', target=target.name, success=False, skipped=True, reason=flag)
+            _skip_before_send(summary, target.name, flag)
             return
     message = message_selector.next()
     if summary.dry_run or runtime_state.dry_run:
-        logger.info('DRY RUN: сообщение для %s не отправляется.', target.name)
+        logger.info('[%s] Проверка без отправки завершена.', target.name)
         summary.add_result(target=target.name, success=False, skipped=True, reason='dry_run', message=message, streak_count=store.get_streak_count(target.name))
         _append_run_history('target_result', target=target.name, success=False, skipped=True, dry_run=True, reason='dry_run')
         return
 
     guard_ok, guard = acquire_target_send_guard(target.name)
     if not guard_ok:
-        reason = 'delivery_unconfirmed' if guard.get('reason') == 'delivery_unconfirmed' else 'recent_guard'
-        logger.warning('[%s] Send skipped by target guard: %s', target.name, reason)
+        reason = 'previous_unconfirmed' if guard.get('reason') == 'delivery_unconfirmed' else 'recent_guard'
+        logger.warning('[%s] Повтор заблокирован. Проверьте предыдущую отправку.', target.name)
         summary.add_result(target=target.name, success=False, skipped=True, reason=reason)
         _append_run_history('target_result', target=target.name, success=False, skipped=True, reason=reason, guard=guard)
         return
 
+    def before_submit():
+        require_inbox_available(page)
+        check_updates(wait=True)
+        _check_submission()
+
     try:
         with timed_phase('target_send_message', target=target.name):
-            receipt = send_message(page, message)
+            receipt = send_message(page, message, before_submit)
             if not isinstance(receipt, SendReceipt):
                 raise DeliveryUnconfirmed('Нет подтверждения сервера TikTok.')
+    except InboxUnavailable:
+        _clear_unused_guard(target.name)
+        raise
+    except _SubmissionCancelled as exc:
+        _clear_unused_guard(target.name)
+        _skip_before_send(summary, target.name, exc.reason)
+        return
     except (DeliveryUnconfirmed, DeliveryRejected, SendNotAttempted) as exc:
         reason = 'send_not_attempted' if isinstance(exc, SendNotAttempted) else ('send_rejected' if isinstance(exc, DeliveryRejected) else 'delivery_unconfirmed')
         if reason == 'delivery_unconfirmed':
             path = target_guard_path(target.name)
-            payload = json.loads(path.read_text(encoding='utf-8'))
-            payload.update({'status': 'unconfirmed', 'updated_at': time.time()})
-            atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
+            # The initial guard is already durable. A failed refresh must not hide an uncertain send.
+            try:
+                payload = json.loads(path.read_text(encoding='utf-8'))
+                if isinstance(payload, dict):
+                    payload.update({'status': 'unconfirmed', 'updated_at': time.time()})
+                    atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
+            except (OSError, ValueError):
+                logger.warning('Не удалось обновить отметку отправки. Проверьте чат перед повтором.')
         else:
-            target_guard_path(target.name).unlink(missing_ok=True)
-        logger.warning('Отправка не подтверждена: %s', exc)
+            _clear_unused_guard(target.name)
         record_target_failure(summary, page, target.name, reason, str(exc))
         if explicitly_logged_out(page):
             mark_session_import_required('session_lost_during_send')
@@ -516,37 +538,39 @@ def process_target(page, target: Target, summary: RunSummary) -> None:
     except (AuthSessionUnavailable, AuthCheckInconclusive):
         raise
     except Exception as exc:
-        logger.error('Не удалось отправить сообщение для %s: %s', target.name, exc)
         record_target_failure(summary, page, target.name, 'send_failed', str(exc))
         return
 
-    # Сначала записываем время отправки, затем меняем unconfirmed на sent.
-    # Если диск недоступен, сохраняем защиту от повтора до ручной проверки.
+    # A local write failure cannot undo the server's receipt. Keep the
+    # initial block until the timestamp is durable, then report once.
+    reason = None
+    streak = None
     with timed_phase('target_save_state', target=target.name):
         try:
             store.mark_sent_now(target.name)
         except OSError:
-            # The initial uncertain guard survives crashes and storage errors.
-            summary.add_result(target=target.name, success=True, message=message,
-                               confirmation='server_ack', reason='local_state_write_failed')
-            _append_run_history('target_result', target=target.name, success=True, confirmation='server_ack',
-                                server_message_id=receipt.server_message_id, reason='local_state_write_failed')
-            logger.exception('TikTok подтвердил сообщение, но локальное состояние не записано. Повтор заблокирован.')
-            return
-        mark_target_guard_sent(target.name)
-        try:
-            streak = store.update_streak_stats(target.name)
-        except Exception:
-            summary.add_result(target=target.name, success=True, message=message,
-                               confirmation='server_ack', reason='streak_write_failed')
-            _append_run_history('target_result', target=target.name, success=True, confirmation='server_ack',
-                                server_message_id=receipt.server_message_id, reason='streak_write_failed')
-            logger.exception('TikTok accepted the message; streak storage failed')
-            return
-    logger.info('✅ TikTok подтвердил приём сообщения. Текущий огонек: %s', streak.current_count)
-    summary.add_result(target=target.name, success=True, message=message, streak_count=streak.current_count, confirmation='server_ack')
-    _append_run_history('target_result', target=target.name, success=True, streak_count=streak.current_count, is_new_day=streak.is_new_day,
-                        confirmation='server_ack', server_message_id=receipt.server_message_id, transport=receipt.transport)
+            reason = 'local_state_write_failed'
+        else:
+            try:
+                mark_target_guard_sent(target.name)
+            except (OSError, ValueError, RecursionError):
+                reason = 'guard_write_failed'
+            try:
+                streak = store.update_streak_stats(target.name)
+            except Exception:
+                reason = 'guard_and_streak_write_failed' if reason else 'streak_write_failed'
+
+    result = {'target': target.name, 'success': True, 'confirmation': 'server_ack'}
+    if streak:
+        result['streak_count'] = streak.current_count
+    if reason:
+        result['reason'] = reason
+        logger.warning('[%s] TikTok принял сообщение. %s', target.name, SAVE_WARNINGS[reason])
+    else:
+        logger.info('[%s] ✅ TikTok принял сообщение. Дней в серии: %s.', target.name, streak.current_count)
+    summary.add_result(**result, message=message)
+    _append_run_history('target_result', **result, is_new_day=streak.is_new_day if streak else None,
+                        server_message_id=receipt.server_message_id, transport=receipt.transport)
     time.sleep(1.5)
 
 
@@ -567,6 +591,7 @@ def mark_session_import_required(reason: str) -> None:
 
 
 def require_work_session(page) -> None:
+    require_inbox_available(page)
     if explicitly_logged_out(page) or detect_captcha(page, timeout_ms=700).get('found'):
         mark_session_import_required('session_lost_during_run')
         raise AuthSessionUnavailable('Сессия потеряна. Выполните ручной вход через раздел «Браузер».')
@@ -583,9 +608,6 @@ def open_logged_in_work_browser(playwright):
     if auth_backoff_seconds_left(AUTH_BACKOFF_FILE) > 0:
         logger.warning('Пауза авторизации активна; браузер не открывается.')
         return False, None, None
-    if browser_profile_needs_recovery(PATHS.user_data_dir):
-        mark_session_import_required('profile_key_unreadable')
-        return False, None, None
     context = None
     page = None
     keep = False
@@ -595,10 +617,7 @@ def open_logged_in_work_browser(playwright):
         page = context.pages[0] if context.pages else context.new_page()
         attach_delivery_tracker(page)
         with timed_phase('work_browser_goto_messages'):
-            response = page.goto('https://www.tiktok.com/messages', wait_until='domcontentloaded', timeout=60000)
-        if response is not None and response.status >= 400:
-            logger.warning('TikTok недоступен (HTTP %s); повторный вход не выполняется.', response.status)
-            return False, None, None
+            goto_inbox(page, timeout=60000)
         if detect_captcha(page, timeout_ms=700).get('found'):
             mark_session_import_required('verification_required')
             return False, None, None
@@ -658,7 +677,7 @@ def run_browser_self_test() -> dict[str, Any]:
                     result['opened_browser'] = True
                 page = context.pages[0] if context.pages else context.new_page()
                 with local_phase('goto_messages'):
-                    page.goto('https://www.tiktok.com/messages', wait_until='domcontentloaded', timeout=60000)
+                    goto_inbox(page, timeout=60000)
                     result['url'] = getattr(page, 'url', '') or ''
                 with local_phase('captcha_probe'):
                     result['captcha'] = detect_captcha(page, timeout_ms=700)
@@ -704,8 +723,11 @@ def release_worker_run() -> None:
 
 def check_tiktok_streak() -> None:
     global RUN_ID
-    RUN_ID = uuid.uuid4().hex
-    logger.info('=== Запуск TikTok (%s) ===', ACTIVE_PROFILE)
+    # The dispatcher persists this ID before spawning, even if it can't save the PID later.
+    queued = next((arg.split('=', 1)[1] for arg in sys.argv[2:]
+                   if re.fullmatch(r'--queue-run-id=[0-9a-f]{32}', arg)), None)
+    RUN_ID = queued or uuid.uuid4().hex
+    logger.info('Запуск для профиля %s.', ACTIVE_PROFILE)
     log_lifecycle('worker_start', profile=ACTIVE_PROFILE, pid=os.getpid())
     if not run_lock.acquire():
         logger.warning('Профиль %s уже запущен. Пропускаю этот старт.', ACTIVE_PROFILE)
@@ -725,7 +747,9 @@ def check_tiktok_streak() -> None:
         try:
             status = 'paused' if early_reason == 'paused' else 'stopped'
             if status == 'paused':
-                logger.warning('Бот на паузе. Запуск для %s пропущен.', ACTIVE_PROFILE)
+                logger.info('Отправка на паузе. Запуск для %s пропущен.', ACTIVE_PROFILE)
+            else:
+                logger.info('Запуск остановлен до начала отправки.')
             log_lifecycle('worker_skip_' + status, profile=ACTIVE_PROFILE)
             end = dict(status=status, reason=early_reason, dry_run=runtime_state.dry_run, completed_at=time.time())
             _append_run_history('run_stopped', **end)
@@ -755,16 +779,28 @@ def check_tiktok_streak() -> None:
         if not ready_targets:
             terminal_status = 'skipped'
             skipped_reasons = {item.reason for item in summary.results}
-            terminal_reason = next((reason for reason in ('delivery_unconfirmed', 'recent_guard')
+            terminal_reason = next((reason for reason in ('previous_unconfirmed', 'delivery_unconfirmed', 'recent_guard')
                                     if reason in skipped_reasons), 'cooldown')
             notify_run_finished = terminal_reason != 'cooldown'
-            logger.info('No ready targets for %s. Browser and auth check skipped.', ACTIVE_PROFILE)
-            log_lifecycle('worker_skip_all_cooldown', profile=ACTIVE_PROFILE, target_count=len(targets))
+            if terminal_reason in {'previous_unconfirmed', 'delivery_unconfirmed'}:
+                logger.warning('Запуск пропущен. Проверьте предыдущую отправку в чате TikTok.')
+                log_lifecycle('worker_skip_unconfirmed', profile=ACTIVE_PROFILE, target_count=len(targets))
+            else:
+                if len(targets) > 1 or terminal_reason == 'recent_guard':
+                    logger.info('Все адресаты на паузе. Браузер не открывался.')
+                log_lifecycle('worker_skip_all_cooldown', profile=ACTIVE_PROFILE, target_count=len(targets))
             _append_run_history('run_skipped', reason=terminal_reason,
                                 cooldown_count=sum(item.reason == 'cooldown' for item in summary.results))
             return
         with timed_phase('internet_check'):
             online = wait_for_internet()
+        stop_reason = stop_or_pause_reason()
+        if stop_reason:
+            terminal_status = 'stopped'
+            terminal_reason = stop_reason
+            logger.info('Запуск остановлен во время проверки связи.')
+            _append_run_history('run_stopped', reason=stop_reason)
+            return
         if not online:
             terminal_status = 'failed'
             terminal_reason = 'offline'
@@ -781,26 +817,24 @@ def check_tiktok_streak() -> None:
                 _append_run_history('run_failed', reason='auth_failed')
                 return
             try:
-                logger.info('Рабочий Chromium готов; продолжаем рассылку.')
                 if work_context is None or work_page is None:
                     with timed_phase('work_browser_launch_reopen'):
                         work_context = init_work_browser(playwright, PATHS.user_data_dir)
                     work_page = work_context.pages[0] if work_context.pages else work_context.new_page()
                     with timed_phase('work_browser_goto_messages_reopen'):
-                        work_page.goto('https://www.tiktok.com/messages', wait_until='domcontentloaded', timeout=60000)
+                        goto_inbox(work_page, timeout=60000)
                     with timed_phase('work_browser_captcha_check_reopen'):
                         require_work_session(work_page)
                 stop_reason = stop_or_pause_reason()
                 if stop_reason:
                     terminal_status = 'stopped'
                     terminal_reason = stop_reason
-                    logger.warning('Получен %s перед началом рассылки. Запуск остановлен.', stop_reason)
+                    logger.info('Запуск остановлен до начала отправки.')
                     summary.add_result(target='__run__', success=False, skipped=True, reason=stop_reason)
                     _append_run_history('run_stopped', reason=stop_reason)
                     return
-                logger.info('Запуск для %s адресатов. Итог Telegram будет отправлен после закрытия браузера', len(ready_targets))
+                logger.info('Адресатов для проверки: %s.', len(ready_targets))
                 log_lifecycle('dispatch_start', profile=ACTIVE_PROFILE, ready_targets=len(ready_targets), dry_run=runtime_state.dry_run)
-                logger.info('Переход к циклу рассылки. targets=%s', len(targets))
                 _write_run_state(status='running', current_target=None, total_targets=summary.total_targets,
                                  dry_run=summary.dry_run)
                 for target in ready_targets:
@@ -808,21 +842,36 @@ def check_tiktok_streak() -> None:
                     if stop_reason:
                         terminal_status = 'stopped'
                         terminal_reason = stop_reason
-                        logger.warning('Получен %s. Останавливаю цикл перед следующим адресатом.', stop_reason)
+                        logger.info('Запуск остановлен перед следующим адресатом.')
                         summary.add_result(target='__run__', success=False, skipped=True, reason=stop_reason)
                         _append_run_history('run_stopped', reason=stop_reason)
                         break
                     try:
                         process_target(work_page, target, summary)
-                    except (AuthSessionUnavailable, AuthCheckInconclusive):
+                        if summary.results and summary.results[-1].reason in {'stop_requested', 'paused'}:
+                            terminal_status = 'stopped'
+                            terminal_reason = summary.results[-1].reason
+                            logger.info('Запуск остановлен до отправки сообщения.')
+                            _append_run_history('run_stopped', reason=terminal_reason)
+                            break
+                    except (AuthSessionUnavailable, AuthCheckInconclusive, InboxUnavailable):
                         raise
                     except Exception as exc:
-                        logger.exception('Ошибка адресата %s', target.name)
                         record_target_failure(summary, work_page, target.name, 'target_error', str(exc))
-                logger.info('Выход из check_tiktok_streak(). success_count=%s, targets=%s', summary.success_count, len(targets))
             finally:
-                logger.info('Закрытие браузера.')
                 safe_close_context(work_context, work_page)
+    except ProtectionError:
+        terminal_status = 'failed'
+        terminal_reason = 'session_unavailable'
+        logger.error('Windows не открыла сохранённый сеанс. Файлы оставлены на месте. Проверьте доступ в диагностике.')
+        summary.add_result(target='__run__', success=False, reason=terminal_reason)
+        _append_run_history('run_failed', reason=terminal_reason)
+    except InboxUnavailable as exc:
+        terminal_status = 'failed'
+        terminal_reason = 'inbox_unavailable'
+        summary.add_result(target='__run__', success=False, reason=terminal_reason, error=str(exc))
+        _append_run_history('run_failed', reason=terminal_reason)
+        logger.error('%s', exc)
     except AuthCheckInconclusive as exc:
         terminal_status = 'failed'
         terminal_reason = 'auth_check_inconclusive'
@@ -846,31 +895,47 @@ def check_tiktok_streak() -> None:
     finally:
         summary.duration_seconds = time.time() - run_start
         terminal_status = final_run_status(summary, terminal_status)
-        completed_at = time.time()
+        # Freeze the same time, reason and effective mode for all consumers.
+        summary.status = terminal_status
+        summary.completed_at = time.time()
+        summary_data = summary.to_dict()
+        terminal_reason = terminal_reason or attempt_reason(summary_data, summary_data['results'])
+        summary.reason = summary_data['reason'] = terminal_reason
+        summary.dry_run = summary_data['dry_run'] = is_check_run(summary_data, summary_data['results'])
         try:
-            save_run_summary(summary)
-            summary_data = summary.to_dict()
-            _write_run_state(
-                status=terminal_status,
-                reason=terminal_reason or None,
-                completed_at=completed_at,
-                current_target=None,
-                total_targets=summary.total_targets,
-                summary=summary_data,
-            )
+            try:
+                save_run_summary(summary)
+            except OSError:
+                logger.warning('Не удалось сохранить отдельный файл итога запуска.')
+            try:
+                _write_run_state(
+                    status=terminal_status,
+                    reason=terminal_reason or None,
+                    dry_run=summary.dry_run,
+                    completed_at=summary.completed_at,
+                    current_target=None,
+                    total_targets=summary.total_targets,
+                    summary=summary_data,
+                )
+            except OSError:
+                logger.warning('Не удалось обновить состояние запуска. Проверьте итог в истории.')
             _append_run_history(
                 'run_finished',
                 status=terminal_status,
                 dry_run=summary.dry_run,
-                reason=terminal_reason or next((r.reason for r in summary.results
-                                                if r.reason in {'delivery_unconfirmed', 'send_failed'}), None),
+                reason=terminal_reason or None,
+                timestamp=summary.completed_at,
                 success_count=summary.success_count,
                 skipped_count=summary.skipped_count,
                 failed_count=summary.failed_count,
                 total_targets=summary.total_targets,
+                checked_count=checked_chats(summary_data['results']),
                 **receipt_counts(summary_data['results']),
                 duration_seconds=round(summary.duration_seconds, 2),
             )
+            if summary.total_targets > 1 and (summary.success_count or summary.failed_count):
+                logger.info('Итог запуска. Принято: %s, пропущено: %s, ошибок: %s.',
+                            summary.success_count, summary.skipped_count, summary.failed_count)
             log_lifecycle(
                 'worker_finish',
                 profile=ACTIVE_PROFILE,
@@ -889,8 +954,8 @@ def check_tiktok_streak() -> None:
             finally:
                 try:
                     if notify_run_finished:
-                        notification = notify_worker_result(auth_coord_adapter, summary.to_dict(), status=terminal_status,
-                                                            reason=terminal_reason, dry_run=runtime_state.dry_run)
+                        notification = notify_worker_result(auth_coord_adapter, summary_data, status=terminal_status,
+                                                            reason=terminal_reason, dry_run=summary.dry_run)
                         # A next worker may already own run_state.json after lock
                         # release. Keep the report in a per-attempt file instead.
                         try:

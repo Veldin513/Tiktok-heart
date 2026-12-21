@@ -194,3 +194,54 @@ def test_incomplete_check_or_profile_switch_cannot_claim_issue_is_fixed():
         box.get_by_text('сохранить результат для сравнения', exact=False).wait_for()
         assert 'Нужен вход' not in box.inner_text()
         assert not any(method == 'POST' for method, *_ in calls)
+
+
+@pytest.mark.parametrize(('theme', 'width'), [('light', 360), ('dark', 820)])
+def test_unavailable_preview_and_history_recover_independently(theme, width):
+    with desktop_page() as (page, calls, diag):
+        page.set_default_timeout(4000)
+        page.set_viewport_size({'width': width, 'height': 540})
+        page.evaluate('theme => applyTheme(theme)', theme)
+        report = {'profile_key': 'beta', 'profiles': diag['profiles']['items'],
+                  'summary': 'Приложение проверено', 'kind': 'preview', 'checked_at': 2000, 'checks': []}
+        history = []
+        preview = []
+        page.route('**/api/checks/history**', lambda route: history.append(route))
+        page.route('**/api/checks?profile_key=beta**', lambda route: preview.append(route))
+        page.select_option('#launch-profile', 'beta')
+        with page.expect_request('**/api/checks/history**'), page.expect_request('**/api/checks?profile_key=beta**'):
+            page.click('[data-view="diagnostics"]')
+        assert 'Загружаем' in page.inner_text('#diagnostic-history')
+        assert page.is_disabled('#diagnostic-copy')
+        history[0].abort('connectionreset')
+        preview[0].abort('connectionreset')
+        page.locator('#diagnostic-retry-history').wait_for()
+        page.locator('#diagnostic-current').wait_for()
+        assert 'доступны' not in page.inner_text('#diagnostic-meta')
+        assert 'скопировать' not in page.inner_text('#diagnostic-history')
+        assert 'связи' in page.inner_text('#diagnostic-summary')
+        assert 'Повторить' in page.inner_text('#diagnostic-current')
+        with page.expect_request('**/api/checks?profile_key=beta**'):
+            page.click('#diagnostic-current')
+        preview[1].fulfill(json={'ok': True, 'data': report})
+        page.locator('#diagnostic-copy:enabled').wait_for()
+        assert page.input_value('#diagnostic-profile') == 'beta'
+        assert page.is_hidden('#diagnostic-comparison')
+        assert len(history) == 1
+        with page.expect_request('**/api/checks/history**'):
+            page.focus('#diagnostic-retry-history')
+            page.keyboard.press('Enter')
+        assert 'Загружаем' in page.inner_text('#diagnostic-history')
+        assert page.is_enabled('#diagnostic-copy')
+        assert page.inner_text('#diagnostic-summary') == report['summary']
+        archive = [dict(report, checked_at=1000, summary='Проверка beta')]
+        history[1].fulfill(json={'ok': True, 'data': archive})
+        page.locator('[data-check-history]').wait_for()
+        assert page.is_hidden('#diagnostic-retry-history')
+        assert page.locator('[data-check-history]').evaluate('el => el === document.activeElement')
+        assert page.is_visible('#diagnostic-comparison')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        page.click('[data-check-history]')
+        assert 'Вернуться' in page.inner_text('#diagnostic-current')
+        assert len(preview) == len(history) == 2
+        assert not any(method == 'POST' for method, _, _ in calls)

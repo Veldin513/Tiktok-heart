@@ -34,6 +34,7 @@ def desktop(tmp_path, monkeypatch):
 
     service = SimpleNamespace(
         UpdateError=type("UpdateError", (ValueError,), {}),
+        restart_required=lambda root: False,
         update_status=lambda root: invoke("status", root),
         check_update=lambda root: invoke("check", root),
         install_update=install,
@@ -88,7 +89,7 @@ def test_invalid_update_rejected_before_service(desktop, operation, payload):
 
 
 @pytest.mark.parametrize("busy", ["worker", "telegram_bot", "waiting", "current", "awaiting_login",
-                                   "login", "chrome", "closing", "bad_queue"])
+                                   "login", "cancelling_login", "starting_dispatcher", "chrome", "closing", "bad_queue"])
 def test_busy_desktop_does_not_replace_files(desktop, tmp_path, monkeypatch, busy):
     d = desktop
     queue = d.adapter.worker_queue()
@@ -98,8 +99,17 @@ def test_busy_desktop_does_not_replace_files(desktop, tmp_path, monkeypatch, bus
         pending = tmp_path / "profiles" / "demo" / "browser" / server.LOGIN_PENDING
         pending.parent.mkdir(parents=True, exist_ok=True)
         pending.touch()
-    elif busy == "login":
-        d.handler._login_service = SimpleNamespace(engine=SimpleNamespace(current=lambda _: True))
+    elif busy in ("login", "cancelling_login"):
+        from yara_app.interactive_login import LoginSession
+        engine = d.handler._login().engine
+        session = LoginSession("test", "demo", 0, "qr")
+        engine.sessions[session.id] = session
+        if busy == "cancelling_login":
+            session.stop.set()
+            assert engine.current(0) is None
+    elif busy == "starting_dispatcher":
+        monkeypatch.setattr(d.adapter, "_iter_python_script_pids",
+                            lambda path: [42] if path.name == "worker_queue_runner.py" else [])
     elif busy == "closing":
         d.handler._closing = True
     elif busy == "bad_queue":
@@ -177,6 +187,66 @@ def test_active_post_prevents_install(desktop):
     assert not d.calls
 
 
+@pytest.mark.parametrize("operation", ["install", "rollback"])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_failure_requires_restart_only_if_replacement_started(desktop, monkeypatch, operation, interrupted):
+    d = desktop
+    actions = []
+
+    def fail(root, token, **kwargs):
+        d.service.restart_required = lambda root: interrupted
+        raise d.service.UpdateError("Прервано.")
+
+    def action(handler, payload):
+        actions.append(payload["action"])
+        handler._send_json({"ok": True})
+
+    monkeypatch.setattr(d.handler, "_handle_action", action)
+    setattr(d.service, operation + "_update", fail)
+    code, body = d.post("/api/updates/" + operation, {"token": "confirmed"})
+    assert code == 400
+    assert bool(body.get("restart_required")) is interrupted
+    assert d.post("/api/action", {"action": "start_worker"})[0] == (409 if interrupted else 200)
+    status = d.post("/api/updates/status")[1]["data"]
+    assert status["restart_required"] is interrupted
+    if interrupted:
+        assert not status["install_token"] and not status["rollback_token"]
+        assert d.post("/api/updates/check")[0] == 409
+        assert d.post("/api/action", {"action": "set_pause", "paused": False})[0] == 409
+        assert d.post("/api/action", {"action": "stop_all"})[0] == 200
+        assert d.post("/api/action", {"action": "set_pause", "paused": True})[0] == 200
+        assert actions == ["stop_all", "set_pause"]
+
+
+def test_status_still_explains_restart_if_versions_cannot_be_read(desktop):
+    d = desktop
+
+    def unreadable(root):
+        raise d.service.UpdateError("Не удалось прочитать данные установки.")
+
+    d.service.update_status = unreadable
+    assert d.post("/api/updates/status")[0] == 400
+    assert d.post("/api/updates/rollback", {"token": "confirmed"})[0] == 200
+    status, body = d.post("/api/updates/status")
+    assert status == 200 and body["data"]["restart_required"]
+    assert "перезапустите" in body["data"]["message"]
+    assert not body["data"]["install_token"] and not body["data"]["rollback_token"]
+
+
+def test_dispatcher_started_during_download_blocks_write_without_forcing_restart(desktop, monkeypatch):
+    d = desktop
+
+    def install(root, token, *, before_write):
+        monkeypatch.setattr(d.adapter, "_iter_python_script_pids",
+                            lambda path: [42] if path.name == "worker_queue_runner.py" else [])
+        with before_write():
+            pytest.fail("The dispatcher was already running")
+
+    d.service.install_update = install
+    assert d.post("/api/updates/install", {"token": "confirmed"})[0] == 400
+    assert d.post("/api/updates/check")[0] == 200
+
+
 @pytest.mark.parametrize("origin, content_type, status", [
     ("https://example.invalid", "application/json", 403),
     ("http://127.0.0.1:5000", "text/plain", 415),
@@ -193,3 +263,86 @@ def test_update_requests_share_origin_and_json_checks(origin, content_type, stat
     handler.send_error = lambda code, *args: errors.append(int(code))
     assert handler.parse_request() == (status == 200)
     assert errors == ([] if status == 200 else [status])
+
+
+def test_scheduled_worker_can_be_stopped_while_update_is_downloading(desktop, monkeypatch):
+    d = desktop
+    actions = []
+    replies = []
+    running = False
+
+    def stop():
+        nonlocal running
+        actions.append('stop')
+        running = False
+        return {}
+
+    def pause(enabled, **kwargs):
+        actions.append('pause')
+        return {'paused': enabled}
+
+    def emergency_controls():
+        for payload in [{'action': 'stop_all'}, {'action': 'set_pause', 'paused': True},
+                        {'action': 'set_pause', 'paused': False}, {'action': 'start_worker'}]:
+            replies.append(d.post('/api/action', payload)[0])
+        replies.append(d.post('/api/updates/rollback', {'token': 'other'})[0])
+
+    def install(root, token, *, before_write):
+        nonlocal running
+        running = True
+        thread = threading.Thread(target=emergency_controls)
+        thread.start()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+        assert replies == [200, 200, 409, 409, 409]
+        assert actions == ['stop', 'pause']
+        with before_write():
+            assert not running
+            assert d.post('/api/action', {'action': 'start_worker'})[0] == 409
+        return {'restart_required': True}
+
+    monkeypatch.setattr(d.adapter, 'get_worker_status', lambda: SimpleNamespace(running=running))
+    monkeypatch.setattr(d.adapter, 'stop_all', stop)
+    monkeypatch.setattr(d.adapter, 'set_paused', pause)
+    d.service.install_update = install
+    assert d.post('/api/updates/install', {'token': 'confirmed'})[0] == 200
+    assert replies == [200, 200, 409, 409, 409]
+    assert actions == ['stop', 'pause']
+    assert d.handler._active_posts == 0 and not d.handler._updating
+
+
+def test_window_closing_during_download_does_not_begin_replacement(desktop):
+    d = desktop
+    committed = []
+
+    def install(root, token, *, before_write):
+        if not d.handler._process_action_lock.acquire(timeout=0.2):
+            raise d.service.UpdateError('Закрытие заблокировано загрузкой.')
+        try:
+            d.handler._closing = True
+        finally:
+            d.handler._process_action_lock.release()
+        with before_write():
+            committed.append(token)
+        return {'restart_required': True}
+
+    d.service.install_update = install
+    status, body = d.post('/api/updates/install', {'token': 'confirmed'})
+    assert status == 400 and 'закрывается' in body['error']
+    assert not committed and not d.handler._restart_required
+
+
+@pytest.mark.parametrize("endpoint", ["live?startup=1", "diagnostics?fresh=1"])
+def test_restart_state_survives_view_reload_without_changing_cached_data(desktop, endpoint):
+    handler = object.__new__(desktop.handler)
+    handler.path = "/api/" + endpoint
+    cached = {"state": {}}
+    handler._get_live_status = handler._get_diagnostics = lambda **kwargs: cached
+    replies = []
+    handler._send_json = replies.append
+    handler.do_GET()
+    assert not replies[-1]["data"].get("update_restart_required")
+    assert desktop.post("/api/updates/install", {"token": "confirmed"})[0] == 200
+    handler.do_GET()
+    assert replies[-1]["data"]["update_restart_required"]
+    assert cached == {"state": {}}

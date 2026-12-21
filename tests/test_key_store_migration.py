@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import os
 
 import pytest
+from legacy_profiles import legacy_key_record
 
 from yara_app.profile_keys import KeyStore, ProtectionError
 
@@ -13,7 +15,7 @@ def legacy_key(tmp_path, monkeypatch):
     monkeypatch.setenv('HEART_KEYS_DIR', str(legacy))
     monkeypatch.setattr('yara_app.profile_keys.SCRYPT_N', 1024)
     old = KeyStore()
-    identity = old.ensure()
+    identity = legacy_key_record()
     original, _ = old.load(identity)
     blob = old._path(identity).read_bytes()
     monkeypatch.delenv('HEART_KEYS_DIR')
@@ -38,7 +40,7 @@ def test_legacy_migration_keeps_exact_key_blob_and_active_choice(legacy_key):
     assert store.load(identity)[0] == original
     assert store._path(identity).read_bytes() == blob
     assert (legacy / (identity + '.dpapi')).read_bytes() == blob
-    assert store.ensure() == identity
+    assert json.loads((store.folder / 'active.json').read_text())['key_id'] == identity
     assert KeyStore().load(identity)[0] == original
 
 
@@ -55,12 +57,12 @@ def test_migration_never_replaces_existing_unreadable_key(legacy_key):
 
 @pytest.mark.skipif(os.name != 'nt', reason='Windows DPAPI')
 def test_broken_legacy_active_never_generates_replacement(legacy_key):
-    legacy, _identity, _original, _blob = legacy_key
+    legacy, identity, original, _blob = legacy_key
     (legacy / 'active.json').write_text('{bad', encoding='utf-8')
     store = KeyStore()
-    with pytest.raises(ProtectionError):
-        store.ensure()
-    assert not list(store.folder.glob('*.dpapi'))
+    assert store.load(identity)[0] == original
+    assert list(store.folder.glob('*.dpapi')) == [store._path(identity)]
+    assert (legacy / 'active.json').read_text() == '{bad'
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='Windows DPAPI')

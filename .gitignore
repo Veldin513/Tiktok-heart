@@ -1,8 +1,6 @@
 # Python
 __pycache__/
 *.py[cod]
-*.pyo
-*.pyd
 *$py.class
 .pytest_cache/
 .mypy_cache/
@@ -10,6 +8,8 @@ __pycache__/
 .venv/
 .runtime/
 .heart-setup-*/
+.heart-python-*.tar.gz
+.heart-previous-*/
 venv/
 .env
 .env.*
@@ -23,7 +23,6 @@ playwright-report/
 
 # Rust / Tauri
 target/
-src-tauri/target/
 src-tauri/gen/
 
 # IDE / OS

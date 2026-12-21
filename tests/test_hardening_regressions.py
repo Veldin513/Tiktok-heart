@@ -15,6 +15,7 @@ import psutil
 import pytest
 
 from app_shell.server import AppShellHandler, ThreadingHTTPServer
+from yara_app.backups import BackupService
 from yara_app.fileio import atomic_write_text, file_lock, read_json
 from yara_app.paths import profile_directory
 from yara_app.processes import run_bounded
@@ -218,8 +219,8 @@ def test_telegram_corrupted_offset_is_not_reset_and_old_token_offset_is_not_reus
 
 @pytest.mark.parametrize('member', ['profiles/main/state/..\\..\\evil.py',
                                   'profiles/main/state/file:stream', '../escape'])
-def test_backup_rejects_windows_traversal_and_ads(tmp_path, member):
-    assert ProjectAdapter(tmp_path)._safe_zip_name(member) is False
+def test_backup_rejects_windows_traversal_and_ads(member):
+    assert BackupService.safe_zip_name(member) is False
 
 
 def test_restore_rolls_back_already_replaced_directories(tmp_path, monkeypatch):
@@ -233,13 +234,16 @@ def test_restore_rolls_back_already_replaced_directories(tmp_path, monkeypatch):
     browser.write_text('current-browser')
     state.write_text('current-state')
     rename = Path.rename
+    before_failure = []
     def fail_once(path, target):
-        if path.name == 'state' and 'new' in path.parts:
+        if target == state and 'new' in path.parts:
+            before_failure.append(browser.read_text())
             raise PermissionError('simulated disk error')
         return rename(path, target)
     monkeypatch.setattr(Path, 'rename', fail_once)
     with pytest.raises(RuntimeError):
         adapter.restore_auth_backup('main', backup['name'])
+    assert before_failure == ['backup']
     assert browser.read_text() == 'current-browser' and state.read_text() == 'current-state'
 
 

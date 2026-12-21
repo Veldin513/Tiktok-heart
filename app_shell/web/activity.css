@@ -1,4 +1,4 @@
-.history-heading { flex-wrap: wrap; gap: 6px 12px; }
+.history-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; }
 #view-overview .history-heading h2 { margin-right: auto; }
 #view-overview .home-side:has(.home-availability:not([hidden])) { gap: 12px; }
 #view-overview .home-side:has(.home-availability:not([hidden])) .panel { padding-block: 15px; }
@@ -53,7 +53,7 @@ button.prior-run:is(:hover, :focus-visible) strong { text-decoration: underline;
   gap: 4px;
   width: fit-content;
   max-width: 100%;
-  margin-bottom: 12px;
+  flex: none;
   border: 1px solid var(--line);
   padding: 4px;
   border-radius: 12px;
@@ -74,10 +74,8 @@ button.prior-run:is(:hover, :focus-visible) strong { text-decoration: underline;
   background: var(--blue-soft);
   color: var(--blue);
 }
-.run-filters { display: grid; grid-template-columns: 1.2fr 160px 1fr 1fr; gap: 12px; }
-.run-filters label { font-size: 13px; min-width: 0; color: var(--muted); }
-.run-filters :is(input, select) { display: block; min-width: 0; width: 100%; margin-top: 6px; height: 40px; }
-.run-info { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; margin: 16px 0; }
+.run-info { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; margin: 10px 0; }
+.run-info .hint { margin: 0; }
 .run-entry { border-top: 1px solid var(--line); }
 .run-entry summary {
   grid-template-columns: 14px minmax(120px, 0.5fr) 1.5fr auto;
@@ -98,7 +96,7 @@ button.prior-run:is(:hover, :focus-visible) strong { text-decoration: underline;
 .run-entry[open] summary::before { transform: rotate(45deg); }
 .run-entry summary:hover { background: var(--blue-soft); }
 .run-body { background: var(--surface-soft); border-radius: 10px; padding: 14px 18px; margin: 0 0 14px 26px; }
-.run-body p { margin: 8px 0; font-size: 14px; }
+.run-body p { margin: 8px 0; font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; }
 .run-target { grid-template-columns: 1fr 2fr; margin-top: 8px; padding-bottom: 0; }
 .run-target span { text-align: right; }
 @media (prefers-reduced-motion: no-preference) {
@@ -106,7 +104,6 @@ button.prior-run:is(:hover, :focus-visible) strong { text-decoration: underline;
   .activity-tabs button { transition: color 140ms ease, background 140ms ease; }
 }
 @media (max-width: 1080px) {
-  .run-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .availability-row { gap: 6px; }
 }
 @media (max-width: 870px) {
@@ -122,9 +119,11 @@ button.prior-run:is(:hover, :focus-visible) strong { text-decoration: underline;
   #view-overview :is(.home-service + .home-service, .home-stop) { padding-top: 7px; }
 }
 @media (max-width: 600px) {
-  .run-filters { grid-template-columns: minmax(0, 1fr); }
+  .activity-tabs button { font-size: 13px; padding: 7px 12px; }
   .run-entry summary { grid-template-columns: 12px minmax(0, 1fr) auto; gap: 6px; }
   .run-entry summary time { grid-column: 2 / -1; }
   .run-entry summary strong { grid-column: 2; }
   .run-body { margin-left: 0; padding: 12px; }
+  .run-target { grid-template-columns: minmax(0, 1fr); }
+  .run-target span { text-align: left; }
 }

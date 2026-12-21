@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import socket
@@ -10,7 +9,7 @@ import threading
 import time
 import webbrowser
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, is_dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -35,60 +34,98 @@ SECURITY_HEADERS = {
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+
+def _watch_desktop(server: ThreadingHTTPServer) -> None:
+    # Only the owning Tauri process holds the write end. No timer or public shutdown route.
+    try:
+        sys.stdin.buffer.read(1)
+    finally:
+        server.shutdown()
+
+
+def _interactive_startup() -> bool:
+    return "--desktop" in sys.argv or (os.name == "nt" and "--open-browser" in sys.argv)
+
+
+def _show_recovery_error(message: str, *, profile=False) -> None:
+    """A read-only screen while the normal backend cannot start safely."""
+    from html import escape
+
+    title = 'Не удалось восстановить профиль' if profile else 'Не удалось завершить обновление'
+    help_text = ('Закройте отдельный Chrome и перезапустите приложение. Если ошибка повторится, '
+                 'сохраните папки backups, profiles и control. Не удаляйте временные файлы восстановления.'
+                 if profile else 'Закройте окно и запустите приложение ещё раз. Если ошибка повторится, '
+                 'сохраните папку приложения и следуйте разделу «Ручная установка» в INSTALL.md. '
+                 'Не удаляйте профили и резервные копии.')
+
+    if "--desktop" not in sys.argv and os.name == "nt" and "--open-browser" in sys.argv:
+        # Browser mode has no parent listening for a URL or holding stdin open.
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, f"{message}\n\n{help_text}", f"TikTok Heart · {title}", 0x10)
+        return
+
+    body = f"""<!doctype html><html lang="ru"><meta charset="utf-8">
+    <meta name="color-scheme" content="light dark"><title>TikTok Heart</title>
+    <style>body{{font:17px/1.6 "Segoe UI",sans-serif;margin:12vh auto;padding:24px;max-width:620px}}
+    h1{{font-size:28px}}small{{opacity:.8}}</style>
+    <small>TikTok Heart · Восстановление</small><h1>{title}</h1>
+    <p>{escape(message)}</p><p>{help_text}</p></html>""".encode()
+
+    class RecoveryPage(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/":
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), RecoveryPage) as server:
+        threading.Thread(target=_watch_desktop, args=(server,), daemon=True).start()
+        print(f"TikTok Heart Desktop: http://127.0.0.1:{server.server_port}/", flush=True)
+        server.serve_forever()
+
+
+if __name__ == "__main__" and any(
+    (PROJECT_ROOT / "release" / "source_updates" / name).exists() for name in ("installing.json", "rolling_back.json")
+):
+    from yara_app.source_updates import recover_entrypoint
+    recover_entrypoint(PROJECT_ROOT, __file__, on_error=_show_recovery_error if _interactive_startup() else None)
+
+from yara_app.desktop_operations import desktop_event, desktop_operation  # noqa: E402
 from yara_app.fileio import file_lock  # noqa: E402
+from yara_app.journal_reader import read_journal  # noqa: E402
+from yara_app.journal_watch import wait_for_change  # noqa: E402
 from yara_app.journal_writer import append_event  # noqa: E402
 from yara_app.local_login import LocalLogin  # noqa: E402
-from yara_app.log_events import classify_log_line  # noqa: E402
 from yara_app.native_login import LOGIN_PENDING  # noqa: E402
-from yara_app.project_adapter import ProjectAdapter  # noqa: E402
+from yara_app.project_adapter import (  # noqa: E402
+    DamagedSettings,
+    PartialStopError,
+    ProjectAdapter,
+    QueueControlError,
+    StaleWorkerError,
+    WorkerBusyError,
+)
 from yara_app.redaction import redact_secrets, redact_value  # noqa: E402
+from yara_app.restore_transaction import RestorePending  # noqa: E402
 from yara_app.scheduler import OTHER_INSTALLATION, schedule_enabled  # noqa: E402
 from yara_app.single_instance import SingleInstanceGuard  # noqa: E402
 from yara_app.telegram_setup import TelegramSetup  # noqa: E402
 
-LOG_LABELS = {
-    "worker_stdout": "Запуск отправки",
-    "log": "События отправки",
-    "auth_debug": "Вход в TikTok",
-    "worker_scheduler": "Планировщик Windows",
-    "worker_queue": "Очередь",
-    "launcher_log": "Приложение",
-    "installation": "Установка",
-    "telegram_log": "Бот Telegram",
-    "app_shell_perf": "Быстродействие",
-}
-PROFILE_LOGS = {"worker_stdout", "log", "auth_debug"}
-LOG_FILTERS = {"all", "errors", "warnings", "success", "important"}
-LOG_PAGE_BYTES = 2 * 1024 * 1024
-_LOG_CURSOR_KEY = os.urandom(16)
 UPDATE_READ = {"/api/updates/status", "/api/updates/check"}
 UPDATE_WRITE = {"/api/updates/install", "/api/updates/rollback"}
 
 # Keep only names of desktop operations, never the request fields or exception text.
-DESKTOP_OPERATIONS = {
-    "/api/schedule": "Настройка расписания",
-    "/api/profile-action": "Управление профилем",
-    "/api/message-pool": "Изменение общего набора сообщений",
-    "/api/profile-messages": "Настройка сообщений профиля",
-    "/api/target-action": "Изменение адресатов",
-    "/api/protection/enable": "Включение защиты",
-    "/api/protection/restore": "Восстановление профилей",
-    "/api/telegram/settings": "Настройка Telegram",
-    "/api/updates/check": "Проверка обновлений",
-    "/api/updates/install": "Установка обновления",
-    "/api/updates/rollback": "Восстановление предыдущей версии",
-}
-DESKTOP_ACTIONS = {
-    "start_all": "Запуск служб", "restart_all": "Перезапуск служб", "stop_all": "Общая остановка",
-    "start_worker": "Запрос запуска", "stop_worker": "Остановка отправки",
-    "restart_worker": "Перезапуск отправки", "start_telegram": "Запуск бота Telegram",
-    "stop_telegram": "Остановка бота Telegram", "clear_telegram_lock": "Снятие блокировки бота",
-    "reset_runtime_flags": "Сброс паузы и остановки", "toggle_pause": "Изменение паузы",
-    "toggle_dry_run": "Переключение режима проверки",
-}
 
 
 def json_ready(value: Any) -> Any:
+    if type(value) in (str, int, float, bool) or value is None:
+        return value
     if is_dataclass(value):
         return json_ready(asdict(value))
     if isinstance(value, Path):
@@ -201,121 +238,17 @@ def int_query(params: dict[str, list[str]], name: str, default: int, minimum: in
     return max(minimum, min(maximum, value))
 
 
-def normalize_log_filter(value: str) -> str:
-    mode = str(value or "all").strip().lower()
-    aliases = {
-        "error": "errors",
-        "warning": "warnings",
-        "successes": "success",
-        "ok": "success",
-        "critical": "important",
-    }
-    mode = aliases.get(mode, mode)
-    return mode if mode in LOG_FILTERS else "all"
-
-
-def journal_filters(line: str, kind: str) -> set[str]:
-    categories = {"all"}
-    severity = {"error": "errors", "warning": "warnings", "success": "success"}.get(kind)
-    if severity:
-        categories.update((severity, "important"))
-    elif any(token in line for token in ("auth", "login", "captcha", "409")):
-        categories.add("important")
-    return categories
-
-
-@dataclass
-class JournalPage:
-    lines: list[str]
-    modified_at: float | None
-    older: str = ""
-    truncated: bool = False
-    reset: bool = False
-
-
-def _journal_cursor(path: Path, stream, stat: os.stat_result, end: int) -> str:
-    """Allow appends but invalidate a page on rotation, rewrites or source changes."""
-    digest = hashlib.blake2b(key=_LOG_CURSOR_KEY, digest_size=16)
-    digest.update(os.fsencode(path))
-    digest.update(f":{stat.st_dev}:{stat.st_ino}:{end}:".encode())
-    stream.seek(max(0, end - 128))
-    digest.update(stream.read(min(end, 128)))
-    return f"{end}-{digest.hexdigest()}"
-
-
-def journal_page(path: Path, limit: int, before: str = "") -> JournalPage:
-    """Read backwards, bounding the byte budget and never showing partial lines."""
-    try:
-        with path.open("rb") as stream:
-            stat = os.fstat(stream.fileno())
-            end = stat.st_size
-            reset = False
-            partial = False
-            if before:
-                try:
-                    pos = int(before.partition("-")[0])
-                except ValueError:
-                    pos = 0
-                if 0 < pos <= end and before == _journal_cursor(path, stream, stat, pos):
-                    end = pos
-                    stream.seek(end - 1)
-                    partial = stream.read(1) != b"\n"
-                else:
-                    reset = True
-            page = JournalPage([], stat.st_mtime, reset=reset)
-            start = max(0, end - LOG_PAGE_BYTES)
-            aligned = False
-            if start:
-                stream.seek(start - 1)
-                aligned = stream.read(1) == b"\n"
-            offset = end
-            pending = b""
-            while offset > start:
-                size = min(offset - start, 65536)
-                offset -= size
-                stream.seek(offset)
-                block = stream.read(size)
-                if len(block) != size:
-                    raise ValueError("Файл журнала изменился. Обновите записи.")
-                data = block + pending
-                stop = len(data)
-                while stop:
-                    sep = data.rfind(b"\n", 0, stop)
-                    if sep < 0 and offset and (offset != start or not aligned):
-                        break
-                    boundary = offset + stop + 1  # byte after this record's newline
-                    raw = data[sep + 1:stop]
-                    stop = max(sep, 0)
-                    if partial:
-                        partial = False
-                        page.truncated = True
-                        continue
-                    line = raw.decode("utf-8-sig", errors="replace").rstrip("\r")
-                    if not line.strip():
-                        continue
-                    if len(page.lines) == limit:
-                        page.older = _journal_cursor(path, stream, stat, boundary)
-                        page.lines.reverse()
-                        return page
-                    # Searching and counting must never reveal the hidden part of a secret.
-                    page.lines.append(redact_secrets(line))
-                pending = data[:stop]
-            if start:
-                # Retry the first incomplete record in full on the next page.
-                # Only a single record larger than the entire budget is skipped.
-                boundary = start if aligned else start + len(pending) + 1
-                if boundary >= end:
-                    boundary = start
-                    page.truncated = True
-                page.older = _journal_cursor(path, stream, stat, boundary)
-            page.lines.reverse()
-            return page
-    except FileNotFoundError:
-        return JournalPage([], None, reset=bool(before))
+_JOURNAL_ROUTES = {"/api/logs", "/api/log-watch", "/api/journal-feed"}
 
 
 class AppShellHandler(BaseHTTPRequestHandler):
-    adapter = ProjectAdapter(PROJECT_ROOT)
+    try:
+        adapter = ProjectAdapter(PROJECT_ROOT if __name__ == "__main__" else os.getenv("YARA_BASE_DIR") or PROJECT_ROOT)
+    except RestorePending as exc:
+        if __name__ == "__main__" and _interactive_startup():
+            _show_recovery_error(str(exc), profile=True)
+            raise SystemExit(0) from None
+        raise
     _diagnostics_cache: dict[str, Any] | None = None
     _diagnostics_cache_at = 0.0
     _diagnostics_cache_ttl = 5.0
@@ -330,6 +263,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
     _restart_required = False
     _closing = False
     _diagnostic_run_lock = threading.Lock()
+    _telegram_test_lock = threading.Lock()
     _login_lock = threading.Lock()
     _login_service = None
 
@@ -374,34 +308,58 @@ class AppShellHandler(BaseHTTPRequestHandler):
         if os.getenv("APP_SHELL_HTTP_LOG") != "1":
             return
         timestamp = time.strftime("%H:%M:%S")
-        message = "/api/logs" if getattr(self, "path", "").startswith("/api/logs?") else fmt % args
+        route = urlparse(getattr(self, "path", "")).path
+        message = route if route in _JOURNAL_ROUTES else fmt % args
         print(f"[{timestamp}] {self.address_string()} {message}")
 
     def _send_json(self, payload: Any, status: int = 200, *, recovery_phrase: bool = False) -> None:
+        ready = json_ready(payload)
+        receipt = getattr(self, '_launch_receipt', None)
+        if receipt is not None and ready.get('ok'):
+            data = ready.get('data') or {}
+            worker = data.get('worker') or data
+            if worker.get('queued'):
+                receipt.update(status='queued', queue_position=worker.get('queue_position'))
+            elif worker.get('running') is True:
+                receipt.update(status='running')
         operation = getattr(self, "_desktop_operation", None)
         if operation:
             self._desktop_operation = None
-            failed = status >= 400 or (isinstance(payload, dict) and payload.get("ok") is False)
-            end = f"отказ (код {status})" if failed else "команда обработана"
-            append_event(self.adapter.launcher_log_path, f"{operation} — {end}.", "ERROR" if failed else "INFO")
-        safe = redact_value(json_ready(payload))
+            if event := desktop_event(operation, ready, status):
+                append_event(self.adapter.launcher_log_path, *event)
+        safe = redact_value(ready)
         if recovery_phrase:
             # Only the explicit, origin-checked local recovery POST may reveal
             # this field. Diagnostics and ordinary JSON keep redacting it.
             safe['data']['phrase'] = payload['data']['phrase']
-        body = json.dumps(safe, ensure_ascii=False, indent=2).encode("utf-8")
+        body = json.dumps(safe, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self._send_security_headers()
         self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
         try:
+            self.end_headers()
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionError):
+        except OSError:
+            # A cancelled live subscription may disconnect before the headers.
             self.close_connection = True
 
     def _send_error_json(self, exc: Exception, status: int = 500) -> None:
+        if isinstance(exc, DamagedSettings):
+            self._send_json({"ok": False, "error": str(exc), "type": "DamagedSettings",
+                             "settings_file": exc.settings_file, "settings_revision": exc.revision,
+                             "copies": self.adapter.backups.profile_recovery_choices()
+                             if exc.settings_file == "profiles" else []}, HTTPStatus.CONFLICT)
+            return
+        if isinstance(exc, (WorkerBusyError, StaleWorkerError, QueueControlError)):
+            status = HTTPStatus.CONFLICT
+        if isinstance(exc, PartialStopError):
+            self._desktop_operation = None  # The adapter logged the failed steps together.
+        if self._restart_required and urlparse(self.path).path in UPDATE_WRITE:
+            self._send_json({"ok": False, "restart_required": True, "type": type(exc).__name__,
+                             "error": "Файлы приложения могли измениться. Перезапустите приложение."}, status)
+            return
         self._send_json({"ok": False, "error": redact_secrets(str(exc)), "type": type(exc).__name__}, status)
 
     def _send_security_headers(self) -> None:
@@ -426,12 +384,15 @@ class AppShellHandler(BaseHTTPRequestHandler):
         self.__class__._diagnostics_cache_at = now
         return data
 
-    def _get_live_status(self, *, fresh: bool = False) -> Any:
+    def _get_live_status(self, *, fresh: bool = False, startup: bool = False) -> Any:
         now = time.time()
         cached = self.__class__._live_cache
         cache_age = now - self.__class__._live_cache_at
-        if not fresh and cached is not None and cache_age < self.__class__._live_cache_ttl:
+        if not startup and not fresh and cached is not None and cache_age < self.__class__._live_cache_ttl:
             return cached
+        if startup and not fresh:
+            # Never serve a partial snapshot to regular refreshes.
+            return self.adapter.live_status(defer_schedule=True)
         data = self.adapter.live_status()
         self.__class__._live_cache = data
         self.__class__._live_cache_at = now
@@ -467,6 +428,12 @@ class AppShellHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_desktop_status(self, data: dict) -> None:
+        # The update may have finished after this snapshot was cached.
+        if self._restart_required:
+            data = {**data, "update_restart_required": True}
+        self._send_json({"ok": True, "data": data})
+
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         started = time.perf_counter()
@@ -479,7 +446,12 @@ class AppShellHandler(BaseHTTPRequestHandler):
                 # Проверки конкретного профиля и их история находятся в /api/checks.
                 if parsed.path == "/api/diagnostics":
                     query = parse_qs(parsed.query)
-                    self._send_json({"ok": True, "data": self._get_diagnostics(fresh=query.get("fresh") == ["1"])})
+                    data = self._get_diagnostics(fresh=query.get("fresh") == ["1"])
+                    if globals().get("RECOVERY_NOTICE"):
+                        data = {**data, "recovery_notice": globals()["RECOVERY_NOTICE"]}
+                    if notice := getattr(self.adapter, "restore_notice", ""):
+                        data = {**data, "profile_restore_notice": notice}
+                    self._send_desktop_status(data)
                     return
                 if parsed.path in {'/api/checks', '/api/checks/history'}:
                     from yara_app.diagnostic_service import DiagnosticService
@@ -491,7 +463,8 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     return
                 if parsed.path == "/api/live":
                     query = parse_qs(parsed.query)
-                    self._send_json({"ok": True, "data": self._get_live_status(fresh=query.get("fresh") == ["1"])})
+                    data = self._get_live_status(fresh=query.get("fresh") == ["1"], startup=query.get("startup") == ["1"])
+                    self._send_desktop_status(data)
                     return
                 if parsed.path == '/api/worker-exit':
                     query = parse_qs(parsed.query)
@@ -547,10 +520,15 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     return
                 if parsed.path == '/api/protection':
                     from yara_app.profile_keys import ProfileProtection
-                    self._send_json({'ok': True, 'data': ProfileProtection(self.adapter.base_dir).status()})
+                    protection = ProfileProtection(self.adapter.base_dir)
+                    if protection.path.exists() and protection.config().get('version') == 2:
+                        status = {'enabled': True, 'automatic': True}
+                    else:
+                        status = protection.status()
+                    self._send_json({'ok': True, 'data': status})
                     return
                 if parsed.path.startswith('/api/protection/'):
-                    self._send_json({'ok': False, 'error': 'Используйте кнопки в разделе «Защита».'}, status=405)
+                    self._send_json({'ok': False, 'error': 'Для восстановления используйте раздел «Браузер».'}, status=405)
                     return
                 if parsed.path == "/api/schedule":
                     self._send_json({"ok": True, "data": self.adapter.get_worker_schedule_status()})
@@ -560,6 +538,21 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     return
                 if parsed.path == "/api/logs":
                     self._handle_get_logs(parsed.query)
+                    return
+                if parsed.path == "/api/log-watch":
+                    query = parse_qs(parsed.query)
+                    revision = query.get("revision", [""])[0]
+                    if not revision:
+                        raise ValueError("Сначала обновите журнал.")
+                    data = wait_for_change(self.adapter, query.get("name", [""])[0],
+                                           query.get("profile_key", [None])[0], revision, self.connection)
+                    self._send_json({"ok": True, "data": data})
+                    return
+                if parsed.path == "/api/journal-feed":
+                    from yara_app.journal_feed import journal_feed
+
+                    profile = parse_qs(parsed.query).get("profile_key", [""])[0]
+                    self._send_json({"ok": True, "data": journal_feed(self.adapter, profile)})
                     return
                 if parsed.path == "/api/diagnostics-text":
                     diag = self._get_diagnostics(fresh=True)
@@ -573,8 +566,22 @@ class AppShellHandler(BaseHTTPRequestHandler):
                 return
             self._send_static(parsed.path)
         finally:
-            if parsed.path != '/api/worker-exit':
+            # Reading a slow performance log must not append to the same file
+            # or wake the subscription that just triggered this request.
+            if parsed.path != '/api/worker-exit' and parsed.path not in _JOURNAL_ROUTES:
                 append_perf_log("GET", parsed.path, (time.perf_counter() - started) * 1000)
+
+    @staticmethod
+    def _allowed_before_restart(path: str, payload: dict[str, Any]) -> bool:
+        # A scheduled process can start after replacement, while this window is
+        # still open. Keep stop and pause available, without allowing a resume.
+        action = str(payload.get("action") or "").strip()
+        if path == "/api/action":
+            return (action in {"stop_all", "stop_worker", "stop_telegram"}
+                    or (action == "set_pause" and payload.get("paused") is True))
+        if path == "/api/profile-action":
+            return action in {"stop", "cancel_queue"}
+        return path in {"/api/updates/status", "/api/worker-queue/cancel", "/api/launch-result"}
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
@@ -585,19 +592,21 @@ class AppShellHandler(BaseHTTPRequestHandler):
         try:
             try:
                 payload = read_json_body(self)
-                self._desktop_operation = (DESKTOP_ACTIONS.get(str(payload.get("action") or "").strip())
-                                           if parsed.path == "/api/action" else DESKTOP_OPERATIONS.get(parsed.path))
-                # Admit ordinary requests concurrently, but keep the entire source
-                # replacement exclusive, including login, queue and schedule actions.
+                self._desktop_operation = desktop_operation(parsed.path, payload)
+                # The Windows scheduler can start a worker during the download.
+                # Keep stop and pause available, without admitting starts or edits.
+                permitted = self._allowed_before_restart(parsed.path, payload)
+                emergency = permitted and parsed.path in {"/api/action", "/api/profile-action", "/api/worker-queue/cancel"}
                 with cls._update_gate:
-                    if cls._restart_required and parsed.path != "/api/updates/status":
+                    if cls._restart_required and not permitted:
                         conflict = "Для продолжения перезапустите приложение."
-                    elif cls._updating or (updating and cls._active_posts):
+                    elif (cls._updating and not emergency) or (updating and cls._active_posts):
                         conflict = "Дождитесь завершения текущей операции."
                     else:
                         conflict = None
                         cls._active_posts += 1
-                        cls._updating = updating
+                        if updating:
+                            cls._updating = True
                         registered = True
                 if conflict:
                     self._send_json({"ok": False, "error": conflict}, status=HTTPStatus.CONFLICT)
@@ -606,6 +615,16 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     self._handle_update(parsed.path, payload)
                     return
                 self._clear_diagnostics_cache()
+                if parsed.path in {'/api/recover-controls', '/api/recover-profiles'}:
+                    token = str(payload.get('copy') or '') if parsed.path == '/api/recover-profiles' else None
+                    try:
+                        self.adapter.recover_damaged_settings(str(payload.get('revision') or ''), profile_copy=token)
+                    except OSError:
+                        raise ValueError('Не удалось сохранить файлы. Проверьте доступ к папке приложения и место на диске.') from None
+                    finally:
+                        self._clear_diagnostics_cache()
+                    self._send_json({'ok': True, 'data': {'recovered': True}})
+                    return
                 if parsed.path in {'/api/checks/run', '/api/checks/self-test'}:
                     from yara_app.diagnostic_service import DiagnosticService
                     if not self._diagnostic_run_lock.acquire(blocking=False):
@@ -620,19 +639,17 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     return
                 if parsed.path.startswith('/api/protection/'):
                     from yara_app.profile_keys import ProfileProtection
-                    from yara_app.profile_vault import enable_protection
                     protection = ProfileProtection(self.adapter.base_dir)
-                    if parsed.path == '/api/protection/enable':
-                        result = enable_protection(self.adapter)
-                    elif parsed.path == '/api/protection/recovery':
+                    if (parsed.path not in {'/api/protection/recovery', '/api/protection/restore'}
+                            or not protection.path.exists() or protection.config().get('version') != 1):
+                        self._send_json({'ok': False, 'error': 'Нет прежней настройки шифрования.'}, status=404)
+                        return
+                    if parsed.path == '/api/protection/recovery':
                         self._send_json({'ok': True, 'data': protection.recovery()}, recovery_phrase=True)
                         return
-                    elif parsed.path == '/api/protection/restore':
-                        if self.adapter.get_worker_status().running or self.adapter.get_telegram_bot_status().running:
-                            raise ValueError('Сначала остановите отправку и управление Telegram.')
-                        result = protection.restore(payload.get('package') or {}, str(payload.get('phrase') or ''))
-                    else:
-                        raise ValueError('Неизвестное действие защиты.')
+                    if self.adapter.get_worker_status().running or self.adapter.get_telegram_bot_status().running:
+                        raise ValueError('Сначала остановите отправку и управление Telegram.')
+                    result = protection.restore(payload.get('package') or {}, str(payload.get('phrase') or ''))
                     self._send_json({'ok': True, 'data': result})
                     return
                 if parsed.path.startswith('/api/login/'):
@@ -659,7 +676,14 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     elif parsed.path == '/api/telegram/chats':
                         result = setup.discover_chats(token)
                     elif parsed.path == '/api/telegram/test':
-                        result = setup.test_notification()
+                        if not self._telegram_test_lock.acquire(blocking=False):
+                            self._send_json({'ok': False, 'error': 'Тест уже отправляется. Дождитесь итога в журнале.'},
+                                            status=409)
+                            return
+                        try:
+                            result = setup.test_notification(str(payload.get('revision') or ''))
+                        finally:
+                            self._telegram_test_lock.release()
                     elif parsed.path == '/api/telegram/botfather':
                         webbrowser.open('https://t.me/BotFather')
                         result = {'opened': True}
@@ -667,14 +691,17 @@ class AppShellHandler(BaseHTTPRequestHandler):
                         raise ValueError('Неизвестная операция Telegram.')
                     self._send_json({'ok': True, 'data': result})
                     return
-                if parsed.path in {"/api/action", "/api/profile-action"}:
+                if parsed.path in {"/api/action", "/api/profile-action", "/api/launch-result"}:
                     with self._process_action_lock:
                         try:
+                            if not self._admit_launch(parsed.path, payload):
+                                return
                             if parsed.path == "/api/action":
                                 self._handle_action(payload)
                             else:
                                 self._handle_profile_action(payload)
                         finally:
+                            self._launch_receipt = None
                             # A refresh during a long stop can cache a process that has since exited.
                             self._clear_diagnostics_cache()
                     return
@@ -702,9 +729,13 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     revision = str(payload.get('revision') or '')
                     if not revision:
                         raise ValueError('Сначала загрузите сообщения профиля.')
+                    shared = payload.get('use_shared') is True
+                    pool_revision = str(payload.get('shared_revision') or '')
+                    if shared and not pool_revision:
+                        raise ValueError('Сначала проверьте общий набор и подтвердите переход заново.')
                     result = self.adapter.save_profile_messages(str(payload.get('profile_key') or ''),
-                        str(payload.get('text') or ''), use_shared=payload.get('use_shared') is True,
-                        expected_revision=revision)
+                        str(payload.get('text') or ''), use_shared=shared,
+                        expected_revision=revision, expected_shared_revision=pool_revision if shared else None)
                     self._send_json({'ok': True, 'data': result})
                     return
                 if parsed.path == "/api/target-action":
@@ -730,9 +761,9 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     if parsed.path.endswith("/open"):
                         result = self.adapter.begin_dedicated_login(profile_key)
                     elif parsed.path.endswith("/verify"):
-                        result = self.adapter.finish_dedicated_login(profile_key)
+                        result = self.adapter.finish_dedicated_login(profile_key, expected_revision=payload.get("revision") or "")
                     else:
-                        result = self.adapter.cancel_dedicated_login(profile_key)
+                        result = self.adapter.cancel_dedicated_login(profile_key, expected_revision=payload.get("revision") or "")
                     self._clear_diagnostics_cache()
                     self._send_json({"ok": True, "data": result})
                     return
@@ -776,7 +807,8 @@ class AppShellHandler(BaseHTTPRequestHandler):
             if registered:
                 with cls._update_gate:
                     cls._active_posts -= 1
-                    cls._updating = False
+                    if updating:
+                        cls._updating = False
             append_perf_log("POST", parsed.path, (time.perf_counter() - started) * 1000)
 
     def _handle_update(self, path: str, payload: dict[str, Any]) -> None:
@@ -792,27 +824,39 @@ class AppShellHandler(BaseHTTPRequestHandler):
             raise ValueError("Некорректный запрос обновления.")
         try:
             if path == "/api/updates/status":
-                result = source_updates.update_status(PROJECT_ROOT)
+                try:
+                    result = source_updates.update_status(PROJECT_ROOT)
+                except (source_updates.UpdateError, OSError):
+                    if not self._restart_required:
+                        raise
+                    result = {}
                 if self._restart_required:
                     result = {**result, "restart_required": True, "install_token": "", "rollback_token": "",
                               "message": "Для продолжения перезапустите приложение."}
             elif path == "/api/updates/check":
                 result = source_updates.check_update(PROJECT_ROOT)
             else:
-                # Shutdown waits for accepted changes. Do not retain launch locks
-                # while downloading, as a scheduled start can arrive meanwhile.
-                with self._process_action_lock:
-                    if self._closing:
-                        raise ValueError("Приложение закрывается.")
+                # The download can outlive the window. Only the two local
+                # checks and replacement must serialize with stop and shutdown.
+                if path == "/api/updates/install":
+                    with self._idle_for_update():
+                        pass  # Reject busy installations before beginning a download.
+                try:
                     if path == "/api/updates/install":
-                        with self._idle_for_update():
-                            pass  # Reject busy installations before beginning a download.
                         result = source_updates.install_update(PROJECT_ROOT, token, before_write=self._idle_for_update)
                     else:
                         with self._idle_for_update():
                             result = source_updates.rollback_update(PROJECT_ROOT, token)
-                    type(self)._restart_required = bool(result.get("restart_required"))
-                    self._clear_diagnostics_cache()
+                except Exception:
+                    # The last status read can fail after commit, or a partial
+                    # replacement can require startup recovery. Keep the gate
+                    # closed before any other request leaves do_POST admission.
+                    if source_updates.restart_required(PROJECT_ROOT):
+                        type(self)._restart_required = True
+                        self._clear_diagnostics_cache()
+                    raise
+                type(self)._restart_required = bool(result.get("restart_required"))
+                self._clear_diagnostics_cache()
         except source_updates.UpdateError:
             raise
         except OSError:
@@ -826,14 +870,17 @@ class AppShellHandler(BaseHTTPRequestHandler):
         queue = self.adapter.worker_queue()
         # The dispatcher acquires its lease before worker_launch. A busy lease
         # means we cannot replace files, even between two processes.
-        with ExitStack() as locks:
+        with self._process_action_lock, ExitStack() as locks:
+            if self._closing:
+                raise ValueError("Приложение закрывается.")
             try:
                 for path in (queue.dispatch_lock, queue.launch_lock, self.adapter.control_dir / "telegram_launch"):
                     locks.enter_context(file_lock(path, timeout=0))
             except TimeoutError:
                 raise source_updates.UpdateError("Дождитесь завершения запуска и освобождения очереди.") from None
             scripts = (self.adapter.main_script_path, self.adapter.telegram_script_path,
-                       PROJECT_ROOT / "scripts" / "start_worker_once.py")
+                       PROJECT_ROOT / "scripts" / "start_worker_once.py",
+                       PROJECT_ROOT / "scripts" / "worker_queue_runner.py")
             if (self.adapter.get_worker_status().running or self.adapter.get_telegram_bot_status().running
                     or any(self.adapter._iter_python_script_pids(path) for path in scripts)):
                 raise source_updates.UpdateError("Сначала дождитесь окончания запуска и остановите бота Telegram.")
@@ -843,10 +890,42 @@ class AppShellHandler(BaseHTTPRequestHandler):
                 raise source_updates.UpdateError("Не удалось проверить очередь. Откройте диагностику.") from None
             if jobs["current"] is not None or jobs["waiting"] or jobs["awaiting_login"]:
                 raise source_updates.UpdateError("Сначала завершите или отмените задания в очереди.")
-            if ((self._login_service and self._login_service.engine.current(0))
-                    or any((PROJECT_ROOT / "profiles").glob(f"*/browser/{LOGIN_PENDING}"))):
+            if self._login_service is not None:
+                engine = self._login_service.engine
+                with engine.lock:
+                    # current(0) hides a cancelled login before cleanup finishes.
+                    if engine.sessions:
+                        raise source_updates.UpdateError("Сначала завершите вход в TikTok.")
+            if any((PROJECT_ROOT / "profiles").glob(f"*/browser/{LOGIN_PENDING}")):
                 raise source_updates.UpdateError("Сначала завершите вход в TikTok.")
             yield
+
+    def _admit_launch(self, path: str, payload: dict[str, Any]) -> bool:
+        """Serialize receipt lookup with dispatch. Never replay a launch to learn its outcome."""
+        lookup = path == '/api/launch-result'
+        action = str(payload.get('action') or '').strip()
+        tracked = (path == '/api/profile-action' and action == 'start'
+                   or path == '/api/action' and action in {'restart_worker', 'restart_all'})
+        token = self.headers.get('X-Launch-Id')
+        if not lookup and (not tracked or token is None):
+            return True
+        if not token or len(token) != 32 or any(char not in '0123456789abcdef' for char in token):
+            raise ValueError('Некорректный номер запроса запуска.')
+        # Only the last 128 requests in this local server session. No account data or files.
+        receipts = vars(self.server).setdefault('_launch_receipts', {})
+        if token in receipts and not lookup:
+            self._desktop_operation = None
+            self._send_json({'ok': False, 'error': 'Повторный запуск отклонён. Проверьте журнал.'}, 409)
+            return False
+        # A lookup can overtake a delayed POST. Reserve the ID even in that case.
+        receipt = receipts.setdefault(token, {'status': 'unknown'})
+        if len(receipts) > 128:
+            del receipts[next(iter(receipts))]
+        if lookup:
+            self._send_json({'ok': True, 'data': receipt})
+            return False
+        self._launch_receipt = receipt
+        return True
 
     def _handle_action(self, payload: dict[str, Any]) -> None:
         action = str(payload.get("action") or "").strip()
@@ -855,13 +934,16 @@ class AppShellHandler(BaseHTTPRequestHandler):
         elif action == "stop_all":
             result = self.adapter.stop_all()
         elif action == "restart_all":
-            result = self.adapter.restart_all()
+            result = self.adapter.restart_all(expected=payload)
         elif action == "start_worker":
             result = self.adapter.start_worker()
         elif action == "stop_worker":
-            result = self.adapter.stop_worker()
+            worker = payload.get('worker')
+            if not isinstance(worker, dict):
+                raise StaleWorkerError('Обновите данные текущего запуска перед остановкой.')
+            result = self.adapter.stop_displayed_worker(None, worker.get('pid'), worker.get('started_at'))
         elif action == "restart_worker":
-            result = self.adapter.restart_worker()
+            result = self.adapter.restart_worker(expected=payload)
         elif action == "start_telegram":
             result = self.adapter.start_telegram_bot()
         elif action == "stop_telegram":
@@ -869,83 +951,32 @@ class AppShellHandler(BaseHTTPRequestHandler):
         elif action == "clear_telegram_lock":
             result = self.adapter.clear_telegram_lock()
         elif action == "reset_runtime_flags":
-            result = self.adapter.reset_runtime_flags()
+            result = self.adapter.reset_runtime_flags(expected_token=str(payload.get('resume_token') or ''))
+        elif action == "set_pause":
+            paused = payload.get('paused')
+            if type(paused) is not bool:
+                raise ValueError('Выберите действие с паузой заново.')
+            result = self.adapter.set_paused(paused, expected_token=str(payload.get('resume_token') or ''))
         elif action == "toggle_pause":
-            state = self.adapter.get_control_state()
-            result = self.adapter.set_paused(not bool(state.get("paused")))
+            raise ValueError('Окно устарело. Откройте приложение заново.')
+        elif action == "set_dry_run":
+            requested = payload.get("enabled")
+            if type(requested) is not bool:
+                raise ValueError("Выберите режим запуска заново.")
+            state = self.adapter.set_dry_run(requested)
+            result = {"dry_run": state["dry_run"]}
         elif action == "toggle_dry_run":
-            state = self.adapter.get_control_state()
-            result = self.adapter.set_dry_run(not bool(state.get("dry_run")))
+            raise ValueError("Окно устарело. Откройте приложение заново и выберите режим запуска.")
         else:
             raise ValueError(f"Unknown action: {action}")
+        if action in {"set_pause", "reset_runtime_flags"}:
+            result = {"paused": bool(result["paused"]), "stop_requested": bool(result.get("stop_requested"))}
         self._send_json({"ok": True, "data": result})
 
     def _handle_get_logs(self, raw_query: str) -> None:
         params = parse_qs(raw_query, keep_blank_values=True)
-        name = str((params.get("name") or ["worker_stdout"])[0]).strip()
         lines = int_query(params, "lines", 160, 40, 900)
-        mode = normalize_log_filter(str((params.get("filter") or ["all"])[0]))
-        search = str((params.get("search") or [""])[0]).strip().lower()
-        before = (params.get("before") or [""])[0]
-        if name not in LOG_LABELS:
-            raise ValueError("Выберите доступный источник журнала.")
-        profile_key = (params.get("profile_key") or [None])[0] if name in PROFILE_LOGS else None
-        paths = self.adapter.log_files(profile_key)
-        path = paths[name]
-        try:
-            page = journal_page(path, lines, before)
-        except OSError:
-            raise ValueError("Файл журнала недоступен. Проверьте права чтения и обновите записи.") from None
-        alternate = None
-        if not before and name in {"worker_stdout", "log"}:
-            other = "log" if name == "worker_stdout" else "worker_stdout"
-            try:
-                candidate = paths[other].stat()
-                newest = params.get("newest") == ["1"]
-                if candidate.st_size and (not page.lines or (newest and candidate.st_mtime > page.modified_at)):
-                    fresh = journal_page(paths[other], lines)
-                    if newest and fresh.lines and (not page.lines or fresh.modified_at > page.modified_at):
-                        name, path, page = other, paths[other], fresh
-                    elif fresh.lines and not page.lines:
-                        alternate = other
-            except (OSError, ValueError):
-                pass
-        filtered = []
-        counts = dict.fromkeys(LOG_FILTERS, 0)
-        for line in page.lines:
-            low = line.lower()
-            if search and search not in low:
-                continue
-            kind = classify_log_line(line)
-            categories = journal_filters(low, kind)
-            for entry in categories:
-                counts[entry] += 1
-            if mode in categories:
-                filtered.append({"text": line, "kind": kind})
-        self._send_json({
-            "ok": True,
-            "data": {
-                "name": name,
-                "label": LOG_LABELS.get(name, name),
-                "profile_key": path.parent.parent.name if name in PROFILE_LOGS else None,
-                "path": str(path),
-                "exists": page.modified_at is not None,
-                "modified_at": page.modified_at,
-                "truncated": page.truncated,
-                "older": page.older,
-                "reset": page.reset,
-                "alternate": alternate,
-                "counts": counts,
-                "line_limit": lines,
-                "filter": mode,
-                "shown": len(filtered),
-                "total": len(page.lines),
-                "options": [{"value": key, "label": label, "profile": key in PROFILE_LOGS}
-                            for key, label in LOG_LABELS.items()],
-                "filters": sorted(LOG_FILTERS),
-                "lines": filtered,
-            },
-        })
+        self._send_json({"ok": True, "data": read_journal(self.adapter, params, lines)})
 
     def _build_diagnostics_text(self, diag: dict[str, Any]) -> str:
         health = dict(diag.get("health") or {})
@@ -989,24 +1020,33 @@ class AppShellHandler(BaseHTTPRequestHandler):
         return "\n".join(lines).strip() + "\n"
 
     def _handle_schedule(self, payload: dict[str, Any]) -> None:
+        enabled = payload.get("enabled")
+        repeat = payload.get("every_12_hours") if enabled is not False else False
+        if type(enabled) is not bool or type(repeat) is not bool:
+            raise ValueError("Проверьте параметры автозапуска и повтора.")
         if not self.__class__._schedule_lock.acquire(blocking=False):
             cached = self.adapter.get_worker_schedule_status_cached(max_age_seconds=300.0)
             self._send_json({"ok": True, "data": {**cached, "busy": True}})
             return
-        enabled = bool(payload.get("enabled", True))
         try:
-            if self.adapter.get_worker_schedule_status_cached(max_age_seconds=0).get("other_installation"):
+            current = self.adapter.get_worker_schedule_status_cached(max_age_seconds=0)
+            if current.get("other_installation"):
                 raise ValueError(OTHER_INSTALLATION + " Отключите его в прежней папке перед переносом.")
+            if schedule_enabled(current) is None:
+                raise ValueError("Не удалось проверить расписание Windows. Обновите данные перед сохранением.")
             if not enabled:
                 result = self.adapter.unregister_worker_schedule()
             else:
                 result = self.adapter.register_worker_schedule(
-                    at_startup=True,
-                    at_logon=False,
-                    every_12_hours=bool(payload.get("every_12_hours", True)),
-                    first_run_at=self._schedule_first_run_anchor(),
+                    at_startup=False,
+                    at_logon=True,
+                    every_12_hours=repeat,
+                    first_run_at=self._schedule_first_run_anchor() if repeat else None,
                 )
-            self._send_json({"ok": True, "data": result})
+            confirmed = schedule_enabled(result) is enabled and not result.get("other_installation")
+            if enabled:
+                confirmed = confirmed and result.get("at_logon") is True and result.get("every_12_hours") is repeat
+            self._send_json({"ok": True, "data": {**result, "save_confirmed": confirmed}})
         finally:
             self.__class__._schedule_lock.release()
 
@@ -1081,18 +1121,25 @@ class AppShellHandler(BaseHTTPRequestHandler):
         elif action == 'remove':
             result = self.adapter.remove_target(profile_key or '', int(payload.get('index', -1)),
                 expected_name=target_name, expected_url=payload.get('profile_url'))
-        elif action in {"reset_cooldown", "set_streak"}:
+        elif action in {"reset_cooldown", "set_streak", "confirm_visible"}:
             with self.adapter.displayed_target(profile_key or '', target_name, str(payload.get('profile_url') or '')):
-                if action == "reset_cooldown":
+                if action == "confirm_visible":
+                    until = self.adapter.confirm_visible_message(
+                        target_name, profile_key, str(payload.get('reviewed_guard') or '')
+                    )
+                    result = {"until": until}
+                elif action == "reset_cooldown":
                     removed, path = self.adapter.reset_target_cooldown(
                         target_name, profile_key, reviewed_guard=str(payload.get('reviewed_guard') or '')
                     )
                     result = {"removed": removed, "path": path}
                 else:
                     value = payload.get("value")
-                    if type(value) is not int or value < 0:
-                        raise ValueError('Введите целое число от нуля.')
-                    written, path = self.adapter.set_target_streak(target_name, value, profile_key)
+                    if 'expected_streak' not in payload:
+                        raise ValueError('Обновите список адресатов перед сохранением серии.')
+                    written, path = self.adapter.set_target_streak(
+                        target_name, value, profile_key, expected_count=payload['expected_streak']
+                    )
                     result = {"written": written, "path": path, "value": value}
         else:
             raise ValueError(f"Unknown target action: {action}")
@@ -1112,6 +1159,8 @@ class AppShellHandler(BaseHTTPRequestHandler):
             return self.adapter.get_active_profile_logs_dir()
         if kind == "common_logs":
             return self.adapter.get_common_logs_dir()
+        if kind == "control":
+            return self.adapter.control_dir
         if kind == "backups":
             target = self.adapter.base_dir / "backups"
             target.mkdir(parents=True, exist_ok=True)
@@ -1216,10 +1265,14 @@ class AppShellHandler(BaseHTTPRequestHandler):
         self._send_json({"ok": True, "data": result})
 
     def _handle_restore_auth_backup(self, payload: dict[str, Any]) -> None:
+        include_global = payload.get("include_global", False)
+        if type(include_global) is not bool:
+            raise ValueError("Уточните, нужно ли восстанавливать общие настройки.")
         result = self.adapter.restore_auth_backup(
             profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
             backup_name=str(payload.get("name") or ""),
-            include_global=bool(payload.get("include_global", False)),
+            include_global=include_global,
+            expected_revision=payload.get('revision'),
         )
         self._send_json({"ok": True, "data": result})
 
@@ -1245,18 +1298,11 @@ class AppShellHandler(BaseHTTPRequestHandler):
         self._send_json({"ok": True, "data": result})
 
 
-def _watch_desktop(server: ThreadingHTTPServer) -> None:
-    # Only the owning Tauri process holds the write end. No timer or public shutdown route.
-    try:
-        sys.stdin.buffer.read(1)
-    finally:
-        server.shutdown()
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Modern local web shell for TikTok Heart desktop.")
     parser.add_argument("--port", type=int, default=5874)
     parser.add_argument("--open-browser", action="store_true")
+    parser.add_argument("--webview-missing", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--desktop", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
@@ -1277,7 +1323,10 @@ def main() -> int:
         from yara_app.profile_vault import seal_idle_profiles
         seal_idle_profiles(AppShellHandler.adapter)
         mode = "окно Windows" if args.desktop else "локальный интерфейс"
-        append_event(log_path, "Приложение запущено — " + mode + ".")
+        if args.webview_missing and args.open_browser:
+            append_event(log_path, "Открываем приложение в браузере. Для отдельного окна проверьте WebView2.", "WARNING")
+        else:
+            append_event(log_path, "Приложение запущено — " + mode + ".")
         # Opening the panel is read-only for sending. The dispatcher lives independently.
         if args.desktop:
             threading.Thread(target=_watch_desktop, args=(server,), daemon=True).start()

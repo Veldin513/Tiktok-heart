@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from yara_app.delivery import DeliveryTracker, SendReceipt
+from yara_app.delivery import DeliveryTracker, DeliveryUnconfirmed, SendReceipt
 
 
 def varint(value):
@@ -70,6 +70,41 @@ def test_unrelated_empty_or_rejected_ack_cannot_be_success(change):
     t.observe_request(request(), 'http:one')
     t.observe_response(response(**change), 'http:one')
     assert t.receipt is None
+
+
+def test_transport_error_cannot_release_the_guard_even_on_the_same_sequence():
+    t = tracker()
+    t.begin('hello')
+    t.observe_request(request(), 'websocket:one')
+    t.observe_response(response(response_code=1, client='other'), 'websocket:one')
+    assert t.rejection is None
+    t.observe_response(response(response_code=1), 'websocket:one')
+    assert t.rejection is None and t.receipt is None
+
+
+@pytest.mark.parametrize('second_transport', ['http:two', 'websocket:one'])
+def test_rejection_must_cover_all_observed_attempts(second_transport):
+    t = tracker()
+    t.begin('hello')
+    t.observe_request(request(), 'websocket:one')
+    t.observe_request(request(client='retry'), second_transport)
+    t.observe_response(response(status=3, client='retry'), second_transport)
+    assert t.rejection is None and t.receipt is None
+    t.observe_response(response(), 'websocket:one')
+    assert t.receipt == SendReceipt('987654', 'client-test', 'websocket')
+    assert t.rejection is None
+
+
+def test_new_transport_invalidates_earlier_rejection_until_both_are_rejected():
+    t = tracker()
+    t.begin('hello')
+    t.observe_request(request(), 'websocket:one')
+    t.observe_response(response(status=3), 'websocket:one')
+    assert t.rejection
+    t.observe_request(request(sequence=2), 'http:two')
+    assert t.rejection is None
+    t.observe_response(response(sequence=2, check_code=5), 'http:two')
+    assert t.rejection and t.receipt is None
 
 
 def test_old_message_other_text_and_other_socket_cannot_confirm_send():
@@ -180,7 +215,8 @@ def test_native_websocket_ack_with_optimistic_composer_clear(tmp_path, monkeypat
 
 
 @pytest.mark.skipif(not (Path(__file__).resolve().parents[1] / '.playwright-browsers').exists(), reason='local Chromium not installed')
-def test_native_http_ack_is_matched_to_the_actual_request(monkeypatch):
+@pytest.mark.parametrize('status', [200, 504])
+def test_native_http_ack_is_matched_to_the_actual_request(monkeypatch, status):
     from playwright.sync_api import sync_playwright
 
     from yara_app.delivery import attach_delivery_tracker
@@ -204,8 +240,8 @@ def test_native_http_ack_is_matched_to_the_actual_request(monkeypatch):
 
         def do_POST(self):
             assert self.rfile.read(int(self.headers['Content-Length'])) == request()
-            body = response()
-            self.send_response(200)
+            body = response() if status == 200 else b'Gateway Timeout'
+            self.send_response(status)
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -222,8 +258,12 @@ def test_native_http_ack_is_matched_to_the_actual_request(monkeypatch):
             attach_delivery_tracker(page)
             page.goto(url)
             try:
-                receipt = send_message(page, 'hello', confirmation_timeout_ms=1500)
-                assert receipt == SendReceipt('987654', 'client-test', 'http')
+                if status == 200:
+                    receipt = send_message(page, 'hello', confirmation_timeout_ms=1500)
+                    assert receipt == SendReceipt('987654', 'client-test', 'http')
+                else:
+                    with pytest.raises(DeliveryUnconfirmed):
+                        send_message(page, 'hello', confirmation_timeout_ms=750)
             finally:
                 browser.close()
     finally:

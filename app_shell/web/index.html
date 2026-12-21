@@ -4,11 +4,13 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>TikTok Heart</title>
+    <link rel="icon" type="image/png" href="/app_icon.png" />
     <link rel="stylesheet" href="/styles.css?v=2.3.0" />
     <link rel="stylesheet" href="/editors.css" />
     <link rel="stylesheet" href="/settings.css" />
     <link rel="stylesheet" href="/diagnostics.css" />
     <link rel="stylesheet" href="/logs.css" />
+    <link rel="stylesheet" href="/event_rows.css" />
     <link rel="stylesheet" href="/activity.css" />
   </head>
   <body>
@@ -25,7 +27,6 @@
           <button class="nav-item" data-view="browser" aria-keyshortcuts="Control+2" title="Браузер (Ctrl+2)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM3 9h18M6 6.5h.2M9 6.5h.2"/></svg>Браузер</button>
           <button class="nav-item" data-view="messages" aria-keyshortcuts="Control+3" title="Сообщения (Ctrl+3)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 13a5 5 0 0 1-5 5H9l-6 3V8a5 5 0 0 1 5-5h8a5 5 0 0 1 5 5zM8 9h8m-8 4h5"/></svg>Сообщения</button>
           <button class="nav-item" data-view="profiles" aria-keyshortcuts="Control+4" title="Профили и очередь (Ctrl+4)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 20v-1a5 5 0 0 0-5-5H7a5 5 0 0 0-5 5v1M12 7.5a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0Zm4-3a3.5 3.5 0 0 1 0 6.5m1 3a5 5 0 0 1 5 5v1"/></svg>Профили и очередь</button>
-          <button class="nav-item" data-view="protection" aria-keyshortcuts="Control+5" title="Защита (Ctrl+5)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6q0 7 8 11 8-4 8-11V5zM8.5 12l2.5 2.5 4.5-5"/></svg>Защита</button>
           <button class="nav-item" data-view="services" aria-keyshortcuts="Control+6" title="Управление (Ctrl+6)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h4m4 0h10M3 18h10m4 0h4M11 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0Zm6 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z"/></svg>Управление</button>
           <button class="nav-item" data-view="diagnostics" aria-keyshortcuts="Control+7" title="Диагностика (Ctrl+7)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>Диагностика</button>
           <button class="nav-item" data-view="logs" data-advanced-nav aria-keyshortcuts="Control+8" title="Журнал (Ctrl+8)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14v18H5zM9 8h6m-6 4h6m-6 4h4"/></svg>Журнал</button>
@@ -49,12 +50,40 @@
             <h1 id="page-title">Главная</h1>
           </div>
           <div class="top-actions">
-            <button class="btn secondary" data-action="toggle_dry_run" id="dry-run-button" data-advanced>LIVE</button>
+            <button class="btn secondary" data-change-mode id="dry-run-button" data-advanced disabled>Режим</button>
             <button class="btn ghost" id="mode-toggle" type="button">Расширенный режим</button>
             <button class="btn ghost" id="refresh-button" aria-keyshortcuts="F5 Control+R" title="Обновить данные (F5 или Ctrl+R)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v5h-5M4 19v-5h5m11-4A8 8 0 0 0 5 8m-1 6a8 8 0 0 0 15 2"/></svg>Обновить</button>
             <span id="refresh-state" class="refresh-state">ожидание</span>
           </div>
         </header>
+
+        <section id="settings-recovery" class="panel" aria-labelledby="settings-recovery-title" hidden>
+          <div class="settings-recovery-heading">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4h.01"/></svg>
+            <h2 id="settings-recovery-title" tabindex="-1"></h2>
+          </div>
+          <p id="settings-recovery-details"></p>
+          <label id="settings-copy-field" class="field-label" hidden>Копия входа со списком всех профилей
+            <select class="input" id="settings-copy"></select>
+          </label>
+          <div class="settings-recovery-actions">
+            <button type="button" class="btn primary" id="settings-rebuild">Создать настройки</button>
+            <button type="button" class="btn secondary" data-open-kind="backups">Папка копий</button>
+            <button type="button" class="btn secondary" data-open-kind="control">Папка настроек</button>
+            <button type="button" class="btn ghost" id="settings-retry">Проверить снова</button>
+          </div>
+          <p id="settings-recovery-error" role="alert" hidden></p>
+        </section>
+
+        <div id="update-notice" role="status" hidden>
+          <span id="update-notice-label"></span>
+          <button type="button" class="btn secondary" id="update-notice-open">К обновлению</button>
+        </div>
+
+        <div id="launch-recovery" role="status" hidden>
+          <span id="launch-recovery-label"></span>
+          <button type="button" class="btn secondary" id="verify-launch">Проверить запуск</button>
+        </div>
 
         <section class="status-strip" data-advanced aria-label="Состояние профиля расписания">
           <div class="status-pill" id="worker-pill">Отправка</div>
@@ -63,7 +92,7 @@
           <div class="status-pill" id="schedule-pill">Schedule</div>
         </section>
 
-        <section class="view active" id="view-overview">
+        <section class="view active" id="view-overview" tabindex="-1" aria-labelledby="page-title">
           <div class="home-layout">
             <div class="home-main">
               <article class="panel home-control">
@@ -102,7 +131,7 @@
                 <div class="history-heading">
                   <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2.2 7M3 5v6h6M12 7v5l3 2"/></svg>Последние запуски</h2>
                   <button class="home-link" id="home-all-runs">История</button>
-                  <button class="home-link" data-open-log-source="worker_stdout" data-advanced>События</button>
+                  <button class="home-link" data-open-log-source="log" data-advanced>События</button>
                 </div>
                 <div role="status"><button type="button" id="home-last-result" disabled>Загрузка…</button></div>
                 <p id="home-last-meta" class="hint"></p>
@@ -136,7 +165,7 @@
                 </div>
                 <div class="home-stop">
                   <p id="home-current-state" class="hint" role="status"></p>
-                  <button class="btn secondary" data-action="stop_all" title="Остановить отправку, очередь и бота"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12q2 0 2 2v12q0 2-2 2H6q-2 0-2-2V6q0-2 2-2Z"/></svg>Остановить всё</button>
+                  <button class="btn secondary" data-action="stop_all" aria-keyshortcuts="Control+." title="Остановить отправку, очередь и бота (Ctrl+. или Ctrl+Ю)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12q2 0 2 2v12q0 2-2 2H6q-2 0-2-2V6q0-2 2-2Z"/></svg>Остановить всё</button>
                 </div>
                 <p id="home-stop-error" class="hint" role="alert" hidden></p>
               </article>
@@ -151,13 +180,9 @@
           </div>
           <footer class="home-system-summary" aria-label="Состояние приложения">
             <div class="home-system-line">
-              <div class="home-system-item">
+              <button type="button" class="home-system-item" data-change-mode disabled>
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>
                 <span><small>Режим работы</small><strong id="home-mode">Проверяем…</strong></span>
-              </div>
-              <button type="button" class="home-system-item" data-go-view="protection">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 4 9 8 11 4-2 8-6 8-11V5Z"/><path d="m9 12 2 2 4-5"/></svg>
-                <span><small>Защита профиля</small><strong id="home-protection">Проверяем…</strong></span>
               </button>
               <button type="button" class="home-system-item" id="open-checks">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>
@@ -165,14 +190,14 @@
               </button>
             </div>
             <p class="home-background-note">
-              <span>После закрытия окна приложение продолжит работу в фоне.</span>
+              <span>Закрытие окна не прервёт отправку, очередь и работу бота.</span>
               <span id="home-profile-count">Профилей: —</span>
               <span id="home-version" data-advanced></span>
             </p>
           </footer>
         </section>
 
-        <section class="view" id="view-messages">
+        <section class="view" id="view-messages" tabindex="-1" aria-labelledby="page-title">
           <div class="message-layout">
             <article class="panel editor-panel">
               <div class="editor-heading">
@@ -180,20 +205,48 @@
                 <select id="message-scope" class="select" aria-describedby="message-source-hint"><option value="">Общий набор сообщений</option></select>
               </div>
               <p id="message-source-hint" class="hint"></p>
-              <div class="editor-heading">
-                <label class="field-label" for="message-editor">Текст сообщений</label>
-                <span id="message-editor-state" class="hint" role="status">Готово</span>
+              <div class="message-texts">
+                <div>
+                  <div class="editor-heading">
+                    <label class="field-label" id="message-editor-label" for="message-editor">Текст сообщений</label>
+                    <span id="message-editor-state" class="hint" role="status">Готово</span>
+                    <button id="message-compare" type="button" class="home-link" hidden>Сверить с сохранённым</button>
+                  </div>
+                  <textarea id="message-editor" class="text-editor" spellcheck="false" aria-describedby="message-format" placeholder="Напишите первое сообщение"></textarea>
+                </div>
+                <section id="message-comparison" aria-labelledby="message-stored-label" hidden>
+                  <div class="editor-heading">
+                    <label id="message-stored-label" for="message-stored" class="field-label">Сохранённый текст</label>
+                    <span class="badge info">Только чтение</span>
+                  </div>
+                  <textarea id="message-stored" class="text-editor" readonly spellcheck="false" aria-describedby="message-compare-hint"></textarea>
+                </section>
               </div>
-              <textarea id="message-editor" class="text-editor" spellcheck="false" aria-describedby="message-format" placeholder="Напишите первое сообщение"></textarea>
+              <div class="message-resolution">
+                <p class="hint" id="message-compare-hint">Набор изменился. Можно скопировать нужные строки в черновик. Изменения запишутся только после нажатия «Сохранить».</p>
+                <div class="editor-actions">
+                  <button type="button" class="btn primary" id="message-keep-draft">Оставить черновик</button>
+                  <button type="button" class="btn secondary" id="message-load-stored">Загрузить сохранённое</button>
+                </div>
+              </div>
               <p class="hint" id="message-format">Каждое сообщение с новой строки. Строки с # в начале считаются комментариями.</p>
+              <div id="message-queue-note" role="status" hidden>
+                <span>Текст сохранён. Не удалось обновить очередь.</span>
+                <button type="button" class="home-link" id="message-open-queue">Открыть очередь</button>
+              </div>
               <div class="editor-actions">
-                <button id="message-save" class="btn primary">Сохранить</button>
+                <button id="message-save" class="btn primary" aria-keyshortcuts="Control+S" title="Сохранить (Ctrl+S)">Сохранить</button>
                 <button id="message-normalize" class="btn secondary">Убрать повторы и пустые строки</button>
                 <button id="message-backup" class="btn secondary">Создать копию</button>
                 <button id="message-use-shared" class="btn secondary" hidden>Вернуть общий набор</button>
               </div>
             </article>
-            <article class="panel message-preview">
+            <article class="panel">
+              <div id="message-next" hidden>
+                <button type="button" id="message-to-check" data-change-mode class="btn primary" hidden>Включить проверку</button>
+                <p class="hint" id="message-next-hint"></p>
+                <button type="button" id="message-to-home" class="home-link">На главную →</button>
+              </div>
               <h2 class="editor-title">Состав набора</h2>
               <div id="message-stats" class="stat-grid"></div>
               <h2 class="editor-title">Примеры сообщений</h2>
@@ -202,18 +255,18 @@
           </div>
         </section>
 
-        <section class="view" id="view-profiles">
+        <section class="view" id="view-profiles" tabindex="-1" aria-labelledby="page-title">
           <article class="panel profile-queue-panel">
             <div class="section-heading">
-              <div class="queue-heading"><h2 class="editor-title">Очередь</h2><p id="worker-queue-status" class="hint" role="status">Загрузка…</p></div>
+              <div class="queue-heading"><h2 class="editor-title">Очередь</h2><p id="worker-queue-status" class="hint" role="status" tabindex="-1">Загрузка…</p></div>
               <div class="queue-actions">
                 <button id="worker-queue-resume" class="btn primary" hidden>Продолжить очередь</button>
-                <button id="worker-queue-pause" class="btn secondary" data-action="toggle_pause" hidden>Пауза отправки</button>
+                <button id="worker-queue-pause" class="btn secondary" data-action="set_pause" hidden>Пауза отправки</button>
                 <button id="worker-queue-clear" class="btn secondary" hidden>Отменить ожидающие</button>
               </div>
             </div>
             <div id="worker-queue-list" class="list-block"></div>
-            <p class="hint queue-help">Запустите один или несколько профилей. Они отправят сообщения по очереди.</p>
+            <p class="hint queue-help">Запуски нескольких профилей выполняются по очереди.</p>
           </article>
           <div class="profile-layout">
             <article class="panel">
@@ -227,7 +280,7 @@
                 <span id="profile-search-summary" class="hint" role="status"></span>
               </div>
               <div id="profiles-list" class="profile-list"></div>
-              <div id="create-profile-details" class="profile-create-disclosure">
+              <div class="profile-create-disclosure">
                 <form id="create-profile-form" class="profile-form">
                   <label class="field-label" for="new-profile-key">Название нового профиля</label>
                   <input id="new-profile-key" class="input" placeholder="Например, main" required maxlength="48" aria-describedby="new-profile-help" pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,47}">
@@ -258,46 +311,7 @@
           </div>
         </section>
 
-        <section class="view" id="view-protection">
-          <div class="settings-stack">
-            <article class="panel protection-main">
-              <div class="settings-heading">
-                <h2>Защита профилей</h2>
-                <div class="button-grid">
-                  <button id="protection-enable" class="btn primary" hidden>Включить защиту</button>
-                  <button id="protection-recovery" class="btn secondary" hidden>Создать файл и фразу восстановления</button>
-                </div>
-              </div>
-              <p id="protection-status" role="status">Загрузка…</p>
-              <p id="protection-recovery-warning" class="hint" role="alert" hidden></p>
-              <div id="protection-recovery-result" hidden>
-                <p id="protection-recovery-path" class="hint"></p>
-                <label class="field-label" for="protection-phrase">Секретная фраза — сохраните отдельно от файла</label>
-                <textarea id="protection-phrase" class="input full" readonly rows="3" autocomplete="off" spellcheck="false"></textarea>
-                <p class="hint">Перенесите файл на флешку, а фразу — в менеджер паролей или на бумагу. Для восстановления понадобятся оба.</p>
-                <button id="protection-hide-phrase" class="btn secondary">Скрыть фразу</button>
-              </div>
-              <p class="hint">Шифрование защищает файлы браузера, адресатов и копии входа. На время работы браузера профиль открывается, после закрытия снова шифруется.</p>
-            </article>
-            <article class="panel settings-columns">
-              <div>
-                <h2>Восстановить доступ</h2>
-                <p class="hint">Если вы переустановили Windows или потеряли ключ, выберите сохранённый файл и введите фразу. Восстановление работает без интернета.</p>
-                <p class="hint">Если окно не открывается, запустите <strong>recover_profiles.vbs</strong> в папке проекта. В TikTok может потребоваться повторный вход.</p>
-              </div>
-              <form id="protection-restore-form" class="profile-form" autocomplete="off">
-                <label class="field-label" for="protection-file">Файл восстановления</label>
-                <input id="protection-file" type="file" accept=".heart-recovery" required>
-                <label class="field-label" for="protection-restore-phrase">Секретная фраза</label>
-                <input id="protection-restore-phrase" class="input" type="password" required autocomplete="off" spellcheck="false">
-                <button class="btn secondary" type="submit">Восстановить доступ</button>
-              </form>
-            </article>
-            <p class="hint">Ключ привязан к вашей учётной записи Windows и сохраняется при обновлении приложения. Программы с полным доступом к компьютеру могут читать открытый профиль.</p>
-          </div>
-        </section>
-
-        <section class="view" id="view-browser">
+        <section class="view" id="view-browser" tabindex="-1" aria-labelledby="page-title">
           <div class="settings-stack">
             <article class="panel browser-login">
               <div class="settings-heading">
@@ -310,6 +324,7 @@
                 <button class="btn secondary" data-go-view="profiles">Создать профиль</button>
               </div>
               <p id="browser-auth-note" class="hint"></p>
+              <button id="browser-next" type="button" class="home-link" hidden>Проверить сообщения профиля →</button>
               <div class="settings-columns">
                 <div>
                   <h3>В приложении</h3>
@@ -336,12 +351,33 @@
                   <button id="dedicated-login-open" class="btn secondary">Открыть TikTok</button>
                   <p class="hint">Войдите в TikTok, закройте окно Chrome и проверьте вход здесь.</p>
                   <div id="dedicated-login-actions" class="button-grid" hidden>
-                    <button id="dedicated-login-verify" class="btn secondary">Я вошёл — проверить</button>
+                    <button id="dedicated-login-verify" class="btn primary">Я вошёл — проверить</button>
                     <button id="dedicated-login-cancel" class="btn ghost">Отменить вход</button>
                   </div>
                   <p id="dedicated-login-result" class="hint backup-status" role="status" aria-live="polite"></p>
                 </div>
               </div>
+            </article>
+            <article id="legacy-recovery" class="panel" hidden>
+              <div class="settings-heading">
+                <h2>Доступ к профилям из прежней версии</h2>
+                <button id="protection-recovery" class="btn secondary" hidden>Сохранить файл и фразу восстановления</button>
+              </div>
+              <p id="protection-status" class="hint" role="status"></p>
+              <p id="protection-recovery-warning" class="hint" role="alert" hidden></p>
+              <div id="protection-recovery-result" hidden>
+                <p id="protection-recovery-path" class="hint"></p>
+                <label class="field-label" for="protection-phrase">Секретная фраза — сохраните отдельно от файла</label>
+                <textarea id="protection-phrase" class="input full" readonly rows="3" autocomplete="off" spellcheck="false"></textarea>
+                <button id="protection-hide-phrase" class="btn secondary">Скрыть фразу</button>
+              </div>
+              <form id="protection-restore-form" class="profile-form" autocomplete="off" hidden>
+                <label class="field-label" for="protection-file">Файл восстановления</label>
+                <input id="protection-file" type="file" accept=".heart-recovery" required>
+                <label class="field-label" for="protection-restore-phrase">Секретная фраза</label>
+                <input id="protection-restore-phrase" class="input" type="password" required autocomplete="off" spellcheck="false">
+                <button class="btn secondary" type="submit">Восстановить доступ</button>
+              </form>
             </article>
             <article class="panel browser-tools" aria-label="Данные профиля">
               <details class="disclosure browser-disclosure">
@@ -354,8 +390,8 @@
                   <div id="auth-backup-result" class="hint backup-status" role="status"></div>
                   <div id="backup-list" class="backup-list"></div>
                   <div class="button-grid">
-                    <button id="restore-selected-backup-button" class="btn secondary" disabled>Восстановить выбранную копию</button>
-                    <button id="delete-selected-backups-button" class="btn danger" disabled>Удалить выбранные копии</button>
+                    <button id="restore-selected-backup-button" class="btn primary" disabled>Восстановить вход</button>
+                    <button id="delete-selected-backups-button" class="btn ghost" disabled>Удалить выбранные</button>
                     <button id="prune-backups-button" class="btn secondary" disabled>Удалить старые копии</button>
                   </div>
                 </div>
@@ -408,7 +444,7 @@
           </div>
         </section>
 
-        <section class="view" id="view-services">
+        <section class="view" id="view-services" tabindex="-1" aria-labelledby="page-title">
           <div class="settings-stack">
             <article class="panel telegram-panel">
               <div class="telegram-heading">
@@ -446,26 +482,27 @@
                 </fieldset>
                 <div class="telegram-footer">
                   <p id="telegram-settings-status" class="hint" role="status"></p>
-                  <button type="button" class="btn secondary" id="telegram-reload" hidden>Загрузить сохранённые</button>
                   <button type="submit" class="btn primary" disabled>Сохранить Telegram</button>
+                  <button type="button" class="btn secondary" id="telegram-reload" hidden>Загрузить сохранённые</button>
                 </div>
               </form>
             </article>
             <article class="panel schedule-panel">
               <div class="settings-heading">
                 <h2>Автозапуск <span id="schedule-mode" class="badge" role="status">Проверяем…</span></h2>
-                <button id="schedule-save" class="btn secondary">Сохранить расписание</button>
+                <button id="schedule-save" disabled class="btn secondary">Сохранить расписание</button>
               </div>
+              <p id="schedule-result" class="hint" role="status"></p>
               <div class="schedule-row">
                 <label class="setting-toggle">
-                  <input id="schedule-enabled" type="checkbox" />
+                  <input id="schedule-enabled" disabled type="checkbox" />
                   <span>
                     <strong>Запуск в фоне</strong>
                     <small>При входе в Windows</small>
                   </span>
                 </label>
                 <label class="setting-toggle">
-                  <input id="schedule-12h" type="checkbox" />
+                  <input id="schedule-12h" disabled type="checkbox" />
                   <span>
                     <strong>Каждые 12 часов</strong>
                     <small>С учётом последней отправки</small>
@@ -480,7 +517,7 @@
                 <button class="btn secondary" data-go-view="profiles">Открыть профили и очередь</button>
                 <button class="btn secondary" data-action="stop_worker" hidden>Остановить текущую</button>
                 <button class="btn secondary" data-action="restart_worker">Перезапустить</button>
-                <button class="btn secondary" data-action="restart_all">Перезапустить всё</button>
+                <button class="btn secondary" data-action="restart_all" aria-keyshortcuts="Control+Shift+R" title="Перезапустить всё (Ctrl+Shift+R)">Перезапустить всё</button>
                 <button class="btn secondary" data-action="reset_runtime_flags">Снять паузу и запрос остановки</button>
               </div>
             </article>
@@ -497,7 +534,7 @@
             </article>
             <article id="source-updates" class="panel">
               <h2>Обновление приложения <span class="badge info" id="update-version"></span></h2>
-              <p class="hint" id="update-message" role="status">Проверка на GitHub запускается вручную. Перед установкой сохраняется предыдущая версия.</p>
+              <p class="hint" id="update-message" tabindex="-1" role="status">Проверка на GitHub запускается вручную. Перед установкой сохраняется предыдущая версия.</p>
               <div class="button-grid">
                 <button class="btn primary" id="update-check">Проверить обновления</button>
                 <button class="btn secondary" id="update-status">Проверить локальную копию</button>
@@ -508,7 +545,7 @@
           </div>
         </section>
 
-        <section class="view" id="view-diagnostics">
+        <section class="view" id="view-diagnostics" tabindex="-1" aria-labelledby="page-title">
           <div class="content-grid">
             <article class="panel span-2 diagnostic-toolbar">
               <div class="diagnostic-heading">
@@ -533,7 +570,8 @@
               <div id="diagnostic-results"></div>
               <article class="panel diagnostic-archive">
                 <h2>История профиля</h2>
-                <div id="diagnostic-history" aria-live="polite">Проверок пока нет.</div>
+                <div id="diagnostic-history" aria-live="polite" tabindex="-1"></div>
+                <button id="diagnostic-retry-history" class="home-link" hidden>Загрузить историю ещё раз</button>
                 <button id="diagnostic-more" class="home-link" hidden>Показать ещё</button>
                 <p class="hint">Проверка и самотест сохраняют отчёт. Просмотр раздела историю не меняет.</p>
               </article>
@@ -553,13 +591,7 @@
               </div>
               <div id="file-list" class="file-list"></div>
             </article>
-            <details class="disclosure span-2 raw-diagnostics" data-advanced>
-              <summary>Технические данные</summary>
-              <div class="disclosure-content">
-                <pre id="raw-diagnostics" class="mono-block compact"></pre>
-              </div>
-            </details>
-          <details id="diagnostic-technical-summary" class="disclosure overview-disclosure span-2" data-advanced>
+          <details id="diagnostic-technical-summary" class="disclosure span-2" data-advanced>
             <summary>Техническая сводка профиля расписания</summary>
             <div class="disclosure-content">
           <div class="content-grid">
@@ -575,7 +607,7 @@
               </div>
             </article>
             <article class="panel">
-              <div class="panel-title">Текущий прогон</div>
+              <div class="panel-title">Запуски профиля</div>
               <div id="run-progress" class="run-progress"></div>
               <pre id="run-state" class="mono-block"></pre>
               <div id="run-history" class="history-list"></div>
@@ -617,11 +649,39 @@
           </div>
         </section>
 
-        <section class="view" id="view-logs">
-          <div class="activity-tabs" role="group" aria-label="Вид журнала">
-            <button type="button" id="tab-events" aria-pressed="true">События</button>
-            <button type="button" id="tab-runs" aria-pressed="false">Запуски</button>
+        <section class="view" id="view-logs" tabindex="-1" aria-labelledby="page-title">
+          <div class="journal-bar">
+            <div class="activity-tabs" role="group" aria-label="Вид журнала">
+              <button type="button" id="tab-feed" aria-controls="journal-feed" aria-pressed="true">Лента</button>
+              <button type="button" id="tab-runs" aria-controls="run-archive" aria-pressed="false">Запуски</button>
+              <button type="button" id="tab-events" aria-controls="log-events" aria-pressed="false">События</button>
+            </div>
+            <div class="event-actions">
+              <div id="log-live" hidden>
+                <span role="status"></span>
+                <button id="journal-retry" type="button" class="home-link"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v5h-5M4 19v-5h5m11-4A8 8 0 0 0 5 8m-1 6a8 8 0 0 0 15 2"/></svg>Повторить</button>
+              </div>
+              <button id="log-latest" class="home-link" hidden></button>
+            </div>
           </div>
+          <article id="journal-feed" class="panel" aria-label="Последние события">
+            <div class="feed-filters">
+              <select id="feed-profile" aria-label="Профиль ленты" class="select"><option value="">Все профили</option></select>
+              <select id="feed-filter" aria-label="Тип событий" class="select">
+                <option value="">Все события</option>
+                <option value="problem">Ошибки и предупреждения</option>
+                <option value="runs">Запуски</option>
+                <option value="auth_debug">Вход в TikTok</option>
+                <option value="tasks">Очередь и расписание</option>
+                <option value="telegram_log">Telegram</option>
+                <option value="app">Приложение и установка</option>
+              </select>
+              <input id="feed-search" type="search" class="input" placeholder="Поиск по ленте" aria-label="Поиск по ленте" maxlength="220">
+            </div>
+            <div class="run-info"><span id="feed-info" class="hint" role="status"></span>
+              <button class="home-link" id="feed-reset" hidden>Сбросить фильтры</button></div>
+            <div id="feed-list"></div>
+          </article>
           <article id="run-archive" class="panel" hidden>
             <div class="run-filters">
               <label>Профиль<select id="runs-profile" class="select"></select></label>
@@ -640,53 +700,76 @@
               <button class="home-link" id="runs-reset" hidden>Сбросить фильтры</button></div>
             <div id="run-list"></div>
           </article>
-          <article id="log-events" class="panel">
-            <div class="log-heading">
-              <h2>События приложения</h2>
-              <button id="log-latest" class="home-link" hidden></button>
-              <button class="btn secondary" data-open-current-log disabled>Открыть файл</button>
-              <button id="log-folder" class="btn secondary" data-open-parent="1" disabled>Папка журналов</button>
-            </div>
-            <div class="log-pickers">
-              <label>Источник
-                <select id="log-source" class="select">
-                  <option value="worker_stdout" data-profile="true">Запуск отправки</option>
-                  <option value="log" data-profile="true">События отправки</option>
+          <article id="log-events" hidden class="panel" aria-labelledby="log-title">
+            <div class="event-sources">
+              <h2 class="visually-hidden" id="log-title">События приложения</h2>
+              <select id="log-profile" aria-label="Профиль журнала" class="select"></select>
+              <select id="log-source" class="select" aria-label="Источник событий">
+                  <optgroup label="Профиль">
+                  <option value="log" data-profile="true">Сводка отправки</option>
+                  <option value="worker_stdout" data-profile="true">Технические</option>
                   <option value="auth_debug" data-profile="true">Вход в TikTok</option>
+                  </optgroup>
+                  <optgroup label="Общие">
                   <option value="worker_scheduler">Планировщик Windows</option>
                   <option value="worker_queue">Очередь</option>
                   <option value="launcher_log">Приложение</option>
                   <option value="installation">Установка</option>
                   <option value="telegram_log">Бот Telegram</option>
                   <option value="app_shell_perf">Быстродействие</option>
+                  </optgroup>
                 </select>
-              </label>
-              <label>Профиль<select id="log-profile" class="select"></select></label>
             </div>
-            <div class="log-controls">
-              <select id="log-filter" aria-label="Фильтр событий" class="select compact-select">
-                <option value="all">Все события</option>
-                <option value="errors">Ошибки</option>
-                <option value="warnings">Предупреждения</option>
-                <option value="success">Успешные</option>
-                <option value="important">Важные</option>
-              </select>
-              <input id="log-search" type="search" class="input" placeholder="Поиск на странице" title="Поиск в строках текущей страницы" aria-label="Поиск по журналу" maxlength="220" />
-              <label class="log-limit">Строк<input id="log-lines" class="mini-input" type="number" min="40" max="900" step="20" value="160" title="Строк на странице, от 40 до 900" aria-label="Количество строк на странице" /></label>
-              <button id="logs-refresh" class="btn primary">Обновить</button>
-            </div>
-            <div class="log-info">
+            <div class="event-viewer">
+              <div class="event-tools">
+                <label class="event-search">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/></svg>
+                  <input id="log-search" aria-keyshortcuts="Control+L" type="search" class="input" placeholder="Поиск по записям" aria-label="Поиск по журналу" maxlength="220">
+                </label>
+                <select id="log-filter" aria-label="Фильтр событий" class="select">
+                  <option value="all">Все события</option>
+                  <option value="problems">Ошибки и предупреждения</option>
+                  <option value="errors">Ошибки</option>
+                  <option value="warnings">Предупреждения</option>
+                  <option value="success">Успешные</option>
+                  <option value="important">Важные</option>
+                </select>
+                <button id="log-pause" type="button" class="event-tool" aria-pressed="false" aria-label="Приостановить просмотр" title="Приостановить просмотр. Запись продолжится">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path class="pause-icon" d="M8 5v14M16 5v14"/><path class="resume-icon" d="m7 4 12 8-12 8z"/></svg>
+                  <span>Пауза</span>
+                </button>
+                <button id="log-copy" type="button" class="event-tool" aria-label="Скопировать показанные строки" title="Скопировать показанные строки" disabled>
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a1 1 0 0 0 1 1h1"/></svg>
+                </button>
+              </div>
+              <div class="event-status">
+                <span id="event-mode" role="status"></span>
+                <button id="log-problems" type="button" class="home-link" hidden></button>
+                <button id="log-jump" class="home-link" hidden>К новым</button>
+                <button id="log-reset" class="home-link" hidden>Сбросить фильтры</button>
+                <div class="event-format">
+                  <button id="log-alternate" class="home-link" hidden></button>
+                  <button id="log-raw" class="home-link" aria-pressed="false">Все строки</button>
+                </div>
+              </div>
+              <div id="event-notice" role="status" hidden></div>
+              <pre id="logs" class="log-block" tabindex="0" aria-label="Новые записи сверху"></pre>
               <div id="logs-meta" class="hint" role="status">Загрузка…</div>
-              <button id="log-reset" class="home-link" hidden>Сбросить фильтры</button>
-              <button id="log-alternate" class="home-link" hidden></button>
+              <button id="log-extend" class="home-link" hidden>Загрузить ещё</button>
+              <div class="log-footer">
+                <label class="log-limit">Загружать по<input id="log-lines" class="mini-input" type="number" min="40" max="900" step="20" value="160" title="За один раз загружается от 40 до 900 строк" aria-label="Сколько строк загружать за раз" /></label>
+                <div class="log-files">
+                  <button class="home-link" data-open-current-log disabled>
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l5 5v13H6zM14 3v5h5M9 12h7M9 16h7"/></svg>
+                    Открыть файл
+                  </button>
+                  <button id="log-folder" class="home-link" data-open-parent="1" disabled>
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19V5h7l2 3h9v11z"/></svg>
+                    Папка журналов
+                  </button>
+                </div>
+              </div>
             </div>
-            <div class="log-pages" role="group" aria-label="Страницы журнала" hidden>
-              <button id="log-newest" class="home-link" hidden>К последним</button>
-              <span id="log-page"></span>
-              <button id="log-newer" class="home-link">← Новее</button>
-              <button id="log-older" class="home-link">Старее →</button>
-            </div>
-            <pre id="logs" class="log-block" tabindex="0" aria-label="Новые записи сверху"></pre>
           </article>
         </section>
       </main>
@@ -704,8 +787,13 @@
         </div>
       </form>
     </dialog>
+    <script src="/event_rows.js"></script>
+    <script src="/event_scroll.js"></script>
+    <script src="/events.js"></script>
+    <script src="/journal.js"></script>
     <script src="/activity.js"></script>
     <script src="/updates.js"></script>
+    <script src="/diagnostics.js"></script>
     <script src="/app.js?v=2.3.0"></script>
   </body>
 </html>

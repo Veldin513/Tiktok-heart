@@ -114,6 +114,7 @@ def test_queue_and_cooldown_explain_skip_without_starting(diagnostic_app, monkey
     ('fingerprint', 'obsolete', 'адресаты'),
     ('message_revision', 'obsolete', 'набор сообщений'),
     ('requester', 471011, 'права доступа'),
+    ('queue_grant', 'old_grant', 'права доступа'),
 ])
 def test_stale_queue_job_matches_worker_validation_without_changing_anything(
         diagnostic_app, monkeypatch, field, value, description):
@@ -124,6 +125,10 @@ def test_stale_queue_job_matches_worker_validation_without_changing_anything(
             'message_revision': adapter.get_profile_messages('beta')['revision'],
             'ignore_cooldown': False, 'boot_force': False, 'dry_run': False}
     item[field] = value
+    if field == 'queue_grant':
+        item['requester'] = 471011
+        atomic_write_text(adapter.telegram_config_path, json.dumps({
+            'allowed_chat_ids': [471011], 'queue_grants': {'471011': 'new_grant'}}))
     queue.save({'waiting': [], 'history': [], 'awaiting_login': [item]})
     with pytest.raises((ValueError, PermissionError)):
         queue._validate(item)
@@ -134,6 +139,31 @@ def test_stale_queue_job_matches_worker_validation_without_changing_anything(
     assert entry['state'] == 'Заявка устарела' and entry['blocking']
     assert description in entry['details'] and entry['action'] == 'profiles'
     assert '471011' not in json.dumps(report)
+    assert queue.path.read_bytes() == before
+
+
+def test_unreadable_permissions_are_not_reported_as_a_revoked_grant(diagnostic_app, monkeypatch):
+    from yara_app import worker_queue
+
+    app = diagnostic_app
+    profile = next(p for p in app.get_profiles() if p.key == 'beta')
+    queue = app.worker_queue()
+    queue.enqueue_locked(profile)
+    data = queue.read()
+    data['waiting'][0]['requester'] = 471011
+    queue.save(data)
+    before = queue.path.read_bytes()
+    read = worker_queue.read_json
+
+    def deny_config(path, *args, **kwargs):
+        if path == app.telegram_config_path:
+            raise PermissionError('private file path')
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(worker_queue, 'read_json', deny_config)
+    entry = checks(DiagnosticService(app).collect('beta'))['queue']
+    assert entry['status'] == 'unknown' and entry['error_type'] == 'PermissionError'
+    assert 'private' not in str(entry) and 'Отмените' not in str(entry)
     assert queue.path.read_bytes() == before
 
 
@@ -152,13 +182,14 @@ def test_attempt_separates_tiktok_confirmations_from_telegram_and_current_blocke
     delivery = checks(report)['delivery']
     assert delivery['outcome'] == 'partial'
     assert '1 из 3' in delivery['details'] and 'Ошибок: 1' in delivery['details']
+    assert 'Проверьте адресата' in delivery['details'] and 'пауза' in delivery['details']
     assert '2 из 3' in delivery['notification'] and 'Фото · доставлено 1 из 3' in delivery['notification']
     assert not delivery['blocking'] and report['status'] == 'ok'
     assert 'private' not in json.dumps(report)
 
 
 @pytest.mark.parametrize(('stored', 'expected'), [
-    ('{broken', 'Итог не удалось прочитать'),
+    ('{broken', 'Не удалось подтвердить отправку'),
     ('{"status": "running"}', 'незавершённая запись'),
     ('{"status": "success", "success_count": 1}', 'Не удалось подтвердить отправку'),
 ])
@@ -169,6 +200,14 @@ def test_missing_proof_of_delivery_does_not_appear_as_idle_or_success(diagnostic
     entry = checks(DiagnosticService(diagnostic_app).collect('beta'))['delivery']
     assert entry['outcome'] == 'unknown'
     assert expected in entry['state'] and 'чат' in entry['details']
+    if stored == '{broken':
+        from yara_app.run_activity import profile_activity
+        from yara_app.run_results import RUN_UNREADABLE
+
+        home = diagnostic_app.get_profile_overview('beta', compact=True)['run']
+        assert home['reason'] == 'run_unreadable'
+        assert entry['state'] == home['outcome']['label']
+        assert entry['details'] == profile_activity(diagnostic_app, 'beta')['notice'] == RUN_UNREADABLE
     assert path.read_text() == stored
 
 
@@ -410,3 +449,204 @@ def test_long_running_worker_warning_without_killing_process(diagnostic_app, mon
     monkeypatch.setattr(adapter, '_pid_matches_script', lambda *args, **kwargs: True)
     checks = DiagnosticService(adapter).collect()['checks']
     assert any(item['status'] == 'warning' and 'двух часов' in str(item) for item in checks)
+
+
+@pytest.mark.parametrize('format_name', ['legacy', 'current', 'displayed'])
+def test_diagnostics_and_desktop_count_visible_steps_of_last_run(diagnostic_app, monkeypatch, format_name):
+    adapter = diagnostic_app
+    monkeypatch.setattr(adapter, 'list_google_chrome_profiles', lambda: [])
+    adapter.ensure_runtime_files()
+    stamp = '01.01.2026 10:00:00 '
+    info = stamp + '[INFO] '
+    previous = '[ERROR] previous attempt'
+    prefix = '' if format_name == 'legacy' else '#abf00021 · '
+    visible = [info + prefix + 'Старт процесса · PID 1 · профиль alpha',
+               stamp + '[WARNING] ' + prefix + 'Переход в чат · 15 мс · этап прерван']
+    if format_name == 'displayed':
+        lines = visible
+    else:
+        run = ' run=abf00021' if format_name == 'current' else ''
+        lines = [info + '[lifecycle] worker_start pid=1 profile=alpha' + run,
+                 info + '[phase:target_open_chat] start target=error' + run,
+                 info + '[phase:target_open_chat] finish 15ms ok=False' + run,
+                 info + '[lifecycle] worker_skip_no_targets' + run]
+    if format_name == 'legacy':
+        # Earlier files recorded this reason only as a lifecycle entry.
+        visible.append(info + 'Пропуск · нет адресатов')
+    adapter.worker_stdout_path.write_text('\n'.join([previous, *lines]), encoding='utf8')
+    item = checks(DiagnosticService(adapter).collect('alpha'))['logs']
+    assert (item['source'], item['errors'], item['warnings']) == ('worker_stdout', 0, 1)
+    assert f'журнале профиля: {len(visible)}.' in item['details']
+    report = adapter.diagnostics()
+    summary = report['health']['log_summary']['worker']
+    assert summary['errors'] == 0 and summary['warnings'] == 1
+    assert report['recent_worker_stdout'] == [previous, *visible]
+
+
+def test_hidden_phase_starts_do_not_use_up_diagnostic_line_limits(diagnostic_app, monkeypatch):
+    adapter = diagnostic_app
+    monkeypatch.setattr(adapter, 'list_google_chrome_profiles', lambda: [])
+    adapter.ensure_runtime_files()
+    prefix = '01.01.2026 10:00:00 [INFO] [phase:internet_check] '
+    lines = ['[ERROR] first']
+    for index in range(199):
+        lines += ([prefix + 'start', prefix + f'finish {index}ms ok=True']
+                  if index != 99 else ['[ERROR] second'])
+    adapter.worker_stdout_path.write_text('\n'.join(lines), encoding='utf8')
+    item = checks(DiagnosticService(adapter).collect('alpha'))['logs']
+    assert item['errors'] == 1 and 'журнале профиля: 100.' in item['details']
+    report = adapter.diagnostics()
+    assert report['health']['log_summary']['worker']['errors'] == 2
+    recent = report['recent_worker_stdout']
+    assert len(recent) == 30
+    assert all(f'Проверка соединения · {index} мс' in line for index, line in enumerate(recent, 169))
+
+
+def test_legacy_summary_excludes_old_errors_and_counts_interrupted_steps(diagnostic_app, monkeypatch):
+    monkeypatch.setattr(diagnostic_app, 'list_google_chrome_profiles', lambda: [])
+    path = diagnostic_app.log_files('alpha')['log']
+    path.parent.mkdir(parents=True, exist_ok=True)
+    prefix = '01.01.2026 10:00:00 [INFO] '
+    path.write_text('[ERROR] previous attempt\n' + prefix + '[lifecycle] worker_start pid=42 profile=alpha\n'
+                    + prefix + '[phase:target_open_chat] start\n'
+                    + prefix + '[phase:target_open_chat] finish 19.5ms ok=False\n', encoding='utf8')
+    item = checks(DiagnosticService(diagnostic_app).collect('alpha'))['logs']
+    assert (item['source'], item['errors'], item['warnings']) == ('log', 0, 1)
+    assert 'журнале профиля: 2.' in item['details']
+    recent = diagnostic_app.diagnostics()['recent_log']
+    assert len(recent) == 3 and '[WARNING]' in recent[-1] and '19.5' in recent[-1]
+
+
+def test_profile_check_does_not_count_fragments_of_oversize_rows(diagnostic_app):
+    path = diagnostic_app.log_files('alpha')['log']
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b'x' * 70000 + b'[ERROR] broken\n[INFO] intact')
+    item = checks(DiagnosticService(diagnostic_app).collect('alpha'))['logs']
+    assert item['errors'] == 0 and 'журнале профиля: 1.' in item['details']
+
+
+def test_hidden_console_rows_cannot_displace_profile_log(diagnostic_app):
+    import os
+
+    adapter = diagnostic_app
+    logs = adapter.log_files('alpha')
+    logs['log'].parent.mkdir(parents=True, exist_ok=True)
+    logs['log'].write_text('[ERROR] current\n', encoding='utf8')
+    os.utime(logs['log'], (10, 10))
+    logs['worker_stdout'].write_text('01.01.2026 10:00:00 [INFO] [phase:target_open_chat] start\n', encoding='utf8')
+    item = checks(DiagnosticService(adapter).collect('alpha'))['logs']
+    assert item['source'] == 'log' and item['errors'] == 1
+
+
+def test_diagnostics_uses_newer_worker_log_instead_of_old_console_errors(diagnostic_app):
+    import os
+
+    adapter = diagnostic_app
+    logs = adapter.log_files('alpha')
+    logs['log'].parent.mkdir(parents=True, exist_ok=True)
+    logs['worker_stdout'].write_text('[ERROR] old\n', encoding='utf8')
+    logs['log'].write_text('[INFO] current\n', encoding='utf8')
+    os.utime(logs['worker_stdout'], (10, 10))
+    item = checks(DiagnosticService(adapter).collect('alpha'))['logs']
+    assert item['source'] == 'log' and item['errors'] == 0
+
+
+@pytest.mark.parametrize(('status', 'reason', 'hint'), [
+    ('skipped', 'no_targets', 'Добавьте адресата'),
+    ('failed', 'unhandled_exception', 'журнал'),
+    ('failed', 'target_error', 'журнал'),
+])
+def test_last_attempt_explains_why_and_what_to_check(diagnostic_app, status, reason, hint):
+    path = diagnostic_app._bot_profile_root('beta') / 'artifacts' / 'run_state.json'
+    path.parent.mkdir(exist_ok=True)
+    atomic_write_text(path, json.dumps({'status': status, 'reason': reason, 'error': 'private detail'}))
+    check = checks(DiagnosticService(diagnostic_app).collect('beta'))['delivery']
+    assert hint in check['details'] and 'private' not in check['details']
+    assert 'не определяет готовность' not in check['details']
+
+
+def test_disconnected_bot_has_same_status_in_live_full_and_diagnostics(diagnostic_app, monkeypatch):
+    import os
+
+    from yara_app.project_adapter import WorkerStatus
+    from yara_app.telegram_errors import record_polling_issue
+
+    adapter = diagnostic_app
+    adapter.telegram_config_path.write_text(json.dumps({'token': 'only-test', 'allowed_chat_ids': [1]}))
+    adapter.update_control_state({'telegram_bot_pid': os.getpid()})
+    monkeypatch.setattr(adapter, 'list_google_chrome_profiles', lambda: [])
+    monkeypatch.setattr(adapter, 'get_worker_status', lambda: WorkerStatus(False, None))
+    monkeypatch.setattr(adapter, 'get_telegram_bot_status', lambda: WorkerStatus(True, os.getpid()))
+    monkeypatch.setattr(adapter, '_pid_matches_script', lambda pid, script, **_: script == adapter.telegram_script_path)
+    record_polling_issue(adapter, 'offline')
+    live = adapter.live_status(defer_schedule=True)
+    full = adapter.diagnostics()
+    check = checks(DiagnosticService(adapter).collect('alpha', include_schedule=False))['telegram']
+    assert full['telegram_bot']['issue'] == live['telegram_bot']['issue']
+    assert check['state'] == live['telegram_bot']['issue']['title'] == 'Нет связи с Telegram'
+    assert check['status'] == 'warning' and not check['blocking']
+    assert check['details'] == live['telegram_bot']['issue']['detail']
+    record_polling_issue(adapter, None)
+    assert adapter.live_status(defer_schedule=True)['telegram_bot']['issue'] is None
+    assert checks(DiagnosticService(adapter).collect('alpha', include_schedule=False))['telegram']['status'] == 'ok'
+
+
+def test_recovery_pause_explains_settings_loss(diagnostic_app):
+    app = diagnostic_app
+    app.control_state_path.unlink()
+    app.ensure_runtime_files()
+    check = checks(DiagnosticService(app).collect('alpha'))['controls']
+    assert check['blocking'] and check['action'] == 'profiles'
+    assert 'настройк' in check['state'].lower()
+    assert 'расписани' in check['details'] and 'режим' in check['details']
+
+
+@pytest.mark.parametrize(('previous', 'expected'), [([], 1), (['1234abcd'], 1), (['9876abcf'], 2)])
+def test_total_is_only_folded_with_its_own_target_errors(diagnostic_app, previous, expected):
+    path = diagnostic_app.log_files('alpha')['worker_stdout']
+    path.parent.mkdir(parents=True, exist_ok=True)
+    prefix = '01.01.2026 10:00:00 [ERROR] #'
+    lines = [prefix + run + ' · alice · Ошибка · код send_rejected' for run in previous]
+    lines.append(prefix + '1234abcd · Отказ · 1 с · принято 0 · пропусков 0 · ошибок 1 · код send_rejected')
+    path.write_text('\n'.join(lines), encoding='utf8')
+    item = checks(DiagnosticService(diagnostic_app).collect('alpha'))['logs']
+    assert item['errors'] == expected
+
+
+@pytest.mark.parametrize('file', ['run_history.jsonl', 'run_history.jsonl.pending'])
+def test_last_attempt_from_journal_only_agrees_across_views(diagnostic_app, file, monkeypatch):
+    from yara_app.run_activity import profile_activity
+
+    adapter = diagnostic_app
+    monkeypatch.setattr(adapter, 'list_google_chrome_profiles', lambda: [])
+    folder = adapter._bot_profile_root('alpha') / 'artifacts'
+    folder.mkdir(exist_ok=True)
+    identity = 'c' * 32
+    events = [{'event': 'run_started', 'timestamp': 50, 'total_targets': 2},
+              {'event': 'target_result', 'timestamp': 51, 'target': 'PrivateName', 'success': True,
+               'confirmation': 'server_ack', 'message': 'PrivateText'},
+              {'event': 'run_finished', 'timestamp': 52, 'status': 'partial', 'success_count': 1,
+               'failed_count': 1, 'confirmed_count': 1, 'duration_seconds': 2},
+              {'event': 'notification_result', 'timestamp': 53,
+               'notification': {'sent_count': 1, 'failed_count': 1, 'error': 'PrivateError'}}]
+    path = folder / file
+    path.write_bytes(b''.join(json.dumps(dict(item, profile_name='alpha', run_id=identity)).encode() + b'\n'
+                              for item in events))
+    row, = profile_activity(adapter, 'alpha')['runs']
+    home = adapter.get_profile_overview('alpha', compact=True)['run']
+    live = adapter.live_status(defer_schedule=True)['run']
+    full = adapter.diagnostics()['run']
+    for display in (home, live, full):
+        assert display['run_id'] == row['run_id'] == identity
+        assert display['outcome'] == row['outcome']
+        assert display['dry_run'] == row['check'] is False
+        assert display['completed_at'] == row['at'] == 52
+        assert display['duration_seconds'] == 2 and display['total_targets'] == 2
+        assert display['notification'] == row['reports']
+        assert 'Private' not in json.dumps(display)
+    delivery = checks(DiagnosticService(adapter).collect('alpha'))['delivery']
+    assert delivery['outcome'] == 'partial' and delivery['attempt_at'] == 52
+    assert '1 из 2' in delivery['notification']
+    assert not adapter.get_profile_overview('beta', compact=True)['run']['run_id']
+    assert not (folder / 'run_state.json').exists()
+    assert not (folder / 'run_summary.json').exists()

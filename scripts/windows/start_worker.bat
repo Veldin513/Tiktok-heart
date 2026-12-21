@@ -1,2 +1,3 @@
 @echo off
-start "" wscript.exe "%~dp0start_worker.vbs"
+setlocal EnableExtensions DisableDelayedExpansion
+start "" wscript.exe //B //Nologo "%~dp0start_worker.vbs" %*

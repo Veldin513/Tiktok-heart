@@ -8,13 +8,13 @@ from pathlib import Path
 
 import psutil
 import pytest
+from legacy_profiles import legacy_installation
 
 from yara_app.fileio import atomic_write_text, read_json
 from yara_app.native_login import browser_lease
 from yara_app.profile_keys import KeyStore, ProfileProtection, ProtectionError, key_id
 from yara_app.profile_vault import (
     browser_vault_status,
-    enable_protection,
     encrypt_file,
     is_encrypted,
     seal_browser,
@@ -47,7 +47,7 @@ def protected(tmp_path, monkeypatch):
 @pytest.mark.skipif(os.name != 'nt', reason='Windows DPAPI')
 def test_protection_uses_persistent_user_key_and_no_plain_key_on_disk(protected):
     adapter, browser = protected
-    first = enable_protection(adapter)
+    first = legacy_installation(adapter)
     identity = first['key_id']
     master, record = KeyStore().load(identity)
     assert len(master) == 32 and key_id(master) == identity
@@ -61,14 +61,14 @@ def test_protection_uses_persistent_user_key_and_no_plain_key_on_disk(protected)
     assert 'tiktok-heart-profiles-v1' in config_raw
     assert 'default' not in config_raw
     assert 'default' in read_json(adapter.profiles_path)
-    assert enable_protection(adapter)['key_id'] == identity
-    assert not first['errors']
+    assert legacy_installation(adapter)['key_id'] == identity
+    assert not first['problem_profiles']
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='Windows DPAPI')
 def test_browser_lease_opens_and_reseals_latest_session(protected):
     adapter, browser = protected
-    enable_protection(adapter)
+    legacy_installation(adapter)
     with browser_lease(browser):
         cookie = browser / 'user_data/Default/Network/Cookies'
         assert cookie.read_bytes() == b'private-test-cookie-data'
@@ -82,7 +82,7 @@ def test_browser_lease_opens_and_reseals_latest_session(protected):
 @pytest.mark.skipif(os.name != 'nt', reason='Windows DPAPI')
 def test_recovery_restores_same_key_on_clean_install_and_wrong_phrase_preserves_data(protected, tmp_path, monkeypatch):
     adapter, browser = protected
-    identity = enable_protection(adapter)['key_id']
+    identity = legacy_installation(adapter)['key_id']
     manager = ProfileProtection(adapter.base_dir)
     bundle = manager.recovery()
     package = json.loads(Path(bundle['path']).read_text())
@@ -99,24 +99,25 @@ def test_recovery_restores_same_key_on_clean_install_and_wrong_phrase_preserves_
         unseal_browser(browser)
     assert not (browser / 'user_data/Default').exists()
     with pytest.raises(ProtectionError):
-        manager.initialize()
+        manager.key()
     assert manager.restore(package, bundle['phrase'])['key_id'] == identity
     assert KeyStore().load(identity)[0] == original
     with browser_lease(browser):
         assert (browser / 'user_data/Default/Network/Cookies').read_bytes() == b'private-test-cookie-data'
-    # A new checkout on the same Windows account also reuses this exact key.
+    # Existing keys never enable encryption on another checkout.
     fresh = ProfileProtection(tmp_path / 'fresh_checkout')
-    assert fresh.initialize() == identity
+    assert not fresh.status()['enabled']
+    assert not fresh.path.exists()
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='Windows DPAPI')
 def test_missing_or_corrupt_key_never_generates_replacement(protected):
     adapter, browser = protected
-    identity = enable_protection(adapter)['key_id']
+    identity = legacy_installation(adapter)['key_id']
     master = KeyStore()._path(identity)
     master.write_bytes(b'corrupt-protected-key')
     original = vault_path(browser).read_bytes()
-    for operation in (lambda: KeyStore().ensure(identity), lambda: KeyStore().ensure(),
+    for operation in (lambda: KeyStore().load(identity), lambda: ProfileProtection(adapter.base_dir).key(),
                       lambda: unseal_browser(browser), lambda: adapter.get_profiles()):
         with pytest.raises(ProtectionError):
             operation()
@@ -127,7 +128,7 @@ def test_missing_or_corrupt_key_never_generates_replacement(protected):
 @pytest.mark.skipif(os.name != 'nt', reason='Windows DPAPI')
 def test_corrupted_archive_is_never_extracted_or_replaced_with_blank_profile(protected):
     adapter, browser = protected
-    enable_protection(adapter)
+    legacy_installation(adapter)
     path = vault_path(browser)
     data = bytearray(path.read_bytes())
     data[-20] ^= 1
@@ -141,7 +142,7 @@ def test_corrupted_archive_is_never_extracted_or_replaced_with_blank_profile(pro
 @pytest.mark.skipif(os.name != 'nt', reason='Windows DPAPI')
 def test_open_journal_preserves_newer_working_session_after_crash(protected):
     adapter, browser = protected
-    enable_protection(adapter)
+    legacy_installation(adapter)
     unseal_browser(browser)
     cookie = browser / 'user_data/Default/Network/Cookies'
     cookie.write_bytes(b'newer-than-archive')
@@ -155,7 +156,7 @@ def test_open_journal_preserves_newer_working_session_after_crash(protected):
 @pytest.mark.skipif(os.name != 'nt', reason='Windows DPAPI')
 def test_write_failure_keeps_plain_session_intact(protected, monkeypatch):
     adapter, browser = protected
-    enable_protection(adapter)
+    legacy_installation(adapter)
     unseal_browser(browser)
     cookie = browser / 'user_data/Default/Network/Cookies'
     cookie.write_bytes(b'must-survive')
@@ -171,7 +172,7 @@ def test_write_failure_keeps_plain_session_intact(protected, monkeypatch):
 @pytest.mark.skipif(os.name != 'nt', reason='Windows DPAPI')
 def test_partial_sealing_recovers_from_verified_new_archive(protected):
     adapter, browser = protected
-    enable_protection(adapter)
+    legacy_installation(adapter)
     (browser / 'user_data').mkdir()
     (browser / '.vault-open.json').write_text('{"phase":"sealing"}')
     unseal_browser(browser)
@@ -182,7 +183,7 @@ def test_partial_sealing_recovers_from_verified_new_archive(protected):
 @pytest.mark.parametrize('name', ['../escape', 'user_data/../../escape', 'C:/escape', 'user_data/CON'])
 def test_unsafe_authenticated_zip_cannot_escape_profile(protected, name):
     adapter, browser = protected
-    enable_protection(adapter)
+    legacy_installation(adapter)
     data = io.BytesIO()
     with zipfile.ZipFile(data, 'w') as archive:
         archive.writestr(name, b'unsafe')
@@ -193,11 +194,11 @@ def test_unsafe_authenticated_zip_cannot_escape_profile(protected, name):
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='Windows DPAPI')
-def test_new_and_existing_auth_backups_are_encrypted_and_restore_readable(protected):
+def test_legacy_installation_preserves_backups_and_keeps_encrypted_archives_readable(protected):
     adapter, browser = protected
     before = adapter.create_auth_backup('default')
-    enable_protection(adapter)
-    assert is_encrypted(before['path'])
+    legacy_installation(adapter)
+    assert not is_encrypted(before['path'])
     backup = adapter.create_auth_backup('default')
     assert is_encrypted(backup['path'])
     assert adapter.validate_auth_backup('default', backup['name'], deep=True)['ok']
@@ -212,7 +213,7 @@ def test_new_and_existing_auth_backups_are_encrypted_and_restore_readable(protec
 @pytest.mark.skipif(os.name != 'nt', reason='Windows DPAPI')
 def test_settings_edits_remain_encrypted_and_live_readiness_survives_sealing(protected):
     adapter, browser = protected
-    enable_protection(adapter)
+    legacy_installation(adapter)
     adapter.create_profile('second')
     adapter.add_target('second', 'A friend', '@dummy_recipient')
     assert 'dummy_recipient' not in adapter.profiles_path.read_text()
@@ -226,7 +227,7 @@ def test_settings_edits_remain_encrypted_and_live_readiness_survives_sealing(pro
 @pytest.mark.skipif(os.name != 'nt', reason='Windows DPAPI')
 def test_backup_list_does_not_decrypt_large_archives_during_ui_refresh(protected, monkeypatch):
     adapter, _browser = protected
-    enable_protection(adapter)
+    legacy_installation(adapter)
     backup = adapter.create_auth_backup('default')
     monkeypatch.setattr('yara_app.profile_vault.decrypt_file', lambda *_a: pytest.fail('UI decrypted backup'))
     assert adapter.validate_auth_backup('default', backup['name'], deep=False)['encrypted']
@@ -236,7 +237,7 @@ def test_backup_list_does_not_decrypt_large_archives_during_ui_refresh(protected
 @pytest.mark.skipif(os.name != 'nt', reason='Windows DPAPI')
 def test_hidden_worker_process_opens_and_reseals_protected_profile(protected, monkeypatch):
     adapter, browser = protected
-    enable_protection(adapter)
+    legacy_installation(adapter)
     script = adapter.main_script_path
     script.parent.mkdir(parents=True, exist_ok=True)
     script.write_text(
@@ -263,7 +264,7 @@ def test_normal_settings_stay_compatible_when_protection_disabled(tmp_path):
 
 def test_backup_encryption_failure_never_publishes_plaintext(protected, monkeypatch):
     adapter, _ = protected
-    enable_protection(adapter)
+    legacy_installation(adapter)
     folder = adapter.base_dir / 'backups/auth'
     import yara_app.profile_vault as vault
     original = vault.encrypt_file

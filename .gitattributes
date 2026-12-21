@@ -11,3 +11,4 @@
 .env.example text eol=lf
 .gitattributes text eol=lf
 .gitignore text eol=lf
+scripts/windows/runtime.lock text eol=crlf

@@ -3,7 +3,24 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
+from collections.abc import Callable
 from urllib.parse import unquote, urlparse
+
+RECOVERY_NOTICE = 'Прежние настройки не найдены. Проверьте профиль расписания и режим перед снятием паузы.'
+
+
+def recovery_defaults(profiles) -> dict:
+    """Never infer permission to send from an old recipient list alone."""
+    if isinstance(profiles, list):
+        profiles = legacy_profile_mapping(profiles)
+    if not isinstance(profiles, dict):
+        raise ValueError('Не удалось прочитать список профилей.')
+    for record in profiles.values():
+        targets = record.get('targets') if isinstance(record, dict) else record
+        if targets:
+            return {'active_profile': next(iter(profiles)), 'dry_run': True, 'paused': True, 'settings_recovered_at': time.time()}
+    return {}
 
 
 def profile_handle(value: str | None) -> str:
@@ -68,10 +85,11 @@ def message_lines(text: str) -> list[str]:
     return values
 
 
-def effective_messages(record: dict, shared: list[str]) -> tuple[str, list[str]]:
+def effective_messages(record: dict, read_shared: Callable[[], str] | None = None) -> tuple[str, list[str]]:
+    """Read shared text only for profiles using it. Omit the reader for a source-only check."""
     settings = record.get('message_settings')
     if settings is None or isinstance(settings, dict) and settings.get('source', 'shared') == 'shared':
-        return 'shared', shared
+        return 'shared', shared_message_lines(read_shared()) if read_shared else []
     if not isinstance(settings, dict) or settings.get('source') != 'personal':
         raise ValueError('Не удалось прочитать настройки сообщений профиля. Данные сохранены.')
     values = settings.get('messages')

@@ -1,5 +1,5 @@
 /* Ширина рабочей области меняется вместе с меню. */
-:is(#view-browser, #view-protection, #view-services) .settings-stack {
+:is(#view-browser, #view-services) .settings-stack {
   container-type: inline-size;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -69,9 +69,15 @@
   margin-top: 18px;
 }
 
-#view-browser .browser-selection .select { padding: 9px 12px; }
+#view-browser .browser-selection .select {
+  padding: 9px 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 #view-browser #dedicated-login-open { margin-top: 12px; }
 #dedicated-login-result[aria-busy="true"] { color: var(--blue); font-weight: 600; }
+#dedicated-login-result.error { color: var(--red); scroll-margin-bottom: 12px; }
 #view-browser .browser-login .btn { padding: 10px 12px; }
 #view-browser .browser-login .profile-form { margin-top: 12px; }
 #view-browser .browser-tools { padding-block: 0; }
@@ -97,21 +103,17 @@
 #view-browser .disclosure-content .field-label { margin: 12px 0 6px; }
 #view-browser .disclosure-content .btn.full { width: auto; margin-right: 4px; }
 #view-browser .backup-list { margin-block: 12px; }
-#view-browser .backup-name { overflow-wrap: anywhere; }
+#view-browser .backup-item { cursor: pointer; align-items: center; }
+#view-browser .backup-item:has(:checked) { border-color: var(--blue); background: var(--blue-soft); }
+#view-browser .backup-name { display: block; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+#view-browser .backup-meta { display: block; }
+#view-browser .backup-check { margin: 0; }
+#view-browser #delete-selected-backups-button { color: var(--red); }
+#view-browser #delete-selected-backups-button:enabled:hover { background: var(--red-soft); }
 #view-browser .storage-summary { margin-top: 0; }
 #view-browser .kv { grid-template-columns: minmax(0, 32%) minmax(0, 1fr); font-size: 14px; }
 #view-browser .kv dt { overflow-wrap: anywhere; }
 #view-browser .kv dd { font-weight: 550; }
-
-#protection-status {
-  font-weight: 600;
-  font-size: 15px;
-  margin: 16px 0 0;
-  padding: 12px 14px;
-  background: var(--surface-soft);
-  border-radius: var(--radius);
-  overflow-wrap: anywhere;
-}
 
 #protection-recovery-result {
   margin-top: 16px;
@@ -155,6 +157,8 @@
 #view-services .telegram-footer { margin-top: 16px; }
 #view-services .telegram-footer .hint { display: block; margin: 0; }
 #view-services .telegram-footer .hint:empty { flex-basis: 0; }
+#view-services :is(#telegram-settings-status, #schedule-result)[data-error="true"] { color: var(--red); }
+#view-services :is(#telegram-settings-status, #schedule-result) { scroll-margin-block: 10px; }
 #view-services .schedule-row { margin-top: 14px; }
 #view-services .setting-toggle { min-width: 0; }
 #view-services .setting-toggle:has(input:checked) { background: var(--blue-soft); border-color: var(--blue-line); }
@@ -167,6 +171,41 @@
 }
 #view-services .setting-toggle:has(input:disabled) strong { color: var(--muted); }
 #maintenance-result:empty { display: none; }
+#update-message:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; border-radius: 4px; }
+#update-message, #source-updates button { scroll-margin-block: 8px; }
+
+#view-browser:not(.login-active) .settings-columns:has(#dedicated-login-actions:not([hidden])) {
+  grid-template-columns: minmax(0, 1fr);
+}
+#view-browser:not(.login-active) .settings-columns:has(#dedicated-login-actions:not([hidden])) > :first-child,
+#view-browser #dedicated-login-open + .hint:has(+ #dedicated-login-actions:not([hidden])) { display: none; }
+#view-browser:not(.login-active) .settings-columns:has(#dedicated-login-actions:not([hidden])) > :last-child {
+  border: 0;
+  padding: 0;
+}
+
+/* During a manual login the note already identifies the separate Chrome window. */
+@media (max-height: 640px) {
+  #view-browser:not(.login-active) .browser-login:has(#dedicated-login-actions:not([hidden])) {
+    .browser-selection { margin-top: 8px; }
+    #browser-auth-note { margin-top: 6px; }
+    .settings-columns { margin-top: 8px; padding-top: 10px; }
+    .settings-columns > :last-child h3 { display: none; }
+    .settings-columns > :last-child, #dedicated-login-actions {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    #dedicated-login-open, #dedicated-login-actions { margin: 0; }
+    #dedicated-login-result { flex-basis: 100%; margin-top: 0; }
+    .btn { font-size: 13px; padding: 8px 10px; width: auto; }
+    @container (max-width: 470px) {
+      .browser-selection { grid-template-columns: auto minmax(0, 1fr); gap: 4px 8px; }
+      .browser-selection .btn { grid-column: span 2; }
+    }
+  }
+}
 
 @container (max-width: 680px) {
   .settings-stack .settings-columns { grid-template-columns: minmax(0, 1fr); row-gap: 16px; }
@@ -181,14 +220,20 @@
 }
 
 @container (max-width: 470px) {
-  #view-browser .browser-selection { grid-template-columns: minmax(0, 1fr); }
+  #view-browser .browser-selection {
+    grid-template-columns: minmax(0, 1fr);
+    margin-top: 12px;
+    row-gap: 6px;
+  }
+  #view-browser .settings-columns { margin-top: 10px; padding-top: 10px; }
+  #view-browser :is(#dedicated-login-open, #dedicated-login-actions) { margin-top: 8px; }
   #view-browser .storage-row { grid-template-columns: 1fr auto; }
   #view-browser .storage-track { grid-row: 2; grid-column: span 2; }
   #view-browser .kv { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   #view-browser .kv dd { margin-bottom: 8px; }
   .settings-stack .button-grid .btn { width: 100%; }
 }
-#view-protection #protection-recovery-warning {
+#legacy-recovery #protection-recovery-warning {
   color: var(--amber);
   background: var(--amber-soft);
   border-radius: 8px;

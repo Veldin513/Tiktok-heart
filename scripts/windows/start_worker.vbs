@@ -19,14 +19,16 @@ scriptPath = fso.BuildPath(baseDir, "start_worker.ps1")
 extraArgs = ""
 For index = 0 To WScript.Arguments.Count - 1
     Select Case LCase(CStr(WScript.Arguments(index)))
-        Case "--boot-force", "-bootforce"
+        Case "--boot-force", "-bootforce", "--bootforce"
             extraArgs = extraArgs & " -BootForce"
-        Case "--self-test", "-selftest"
+        Case "--self-test", "-selftest", "--selftest"
             extraArgs = extraArgs & " -SelfTest"
-        Case "--no-browser", "-nobrowser"
+        Case "--no-browser", "-nobrowser", "--nobrowser"
             extraArgs = extraArgs & " -NoBrowser"
         Case Else
-            extraArgs = extraArgs & " " & QuoteArgument(WScript.Arguments(index))
+            ' PowerShell can silently accept an unknown flag as an extra positional argument.
+            ' Never turn a misspelled self-test into a normal scheduled run.
+            WScript.Quit 2
     End Select
 Next
 
@@ -35,14 +37,3 @@ command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden
 shell.CurrentDirectory = repoRoot
 exitCode = shell.Run(command, 0, True)
 WScript.Quit exitCode
-
-Function QuoteArgument(value)
-    Dim text
-    text = CStr(value)
-    text = Replace(text, Chr(34), Chr(34) & Chr(34))
-    If InStr(text, " ") > 0 Or InStr(text, vbTab) > 0 Or InStr(text, Chr(34)) > 0 Then
-        QuoteArgument = Chr(34) & text & Chr(34)
-    Else
-        QuoteArgument = text
-    End If
-End Function

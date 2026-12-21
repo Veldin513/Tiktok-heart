@@ -1,7 +1,50 @@
 """Safe Telegram errors with enough detail to diagnose failed buttons."""
 from __future__ import annotations
 
+import json
+import os
+
+from yara_app.fileio import atomic_write_text
 from yara_app.redaction import redact_secrets
+
+# Only these messages can reach the desktop. Never store server responses,
+# chat IDs or bot credentials in the connection indicator.
+POLLING_ISSUES = {
+    'offline': ('Нет связи с Telegram', 'Бот сам восстановит связь. Команды, накопившиеся за время отключения, не выполнятся.'),
+    'service': ('Telegram недоступен', 'Бот повторит подключение автоматически. После восстановления откройте меню заново.'),
+    'storage': ('Ошибка записи Telegram', 'Проверьте свободное место и доступ к папке приложения. Бот повторит попытку.'),
+    'token': ('Telegram отклонил токен', 'Бот остановлен. Проверьте токен в разделе «Управление» и включите бота заново.'),
+    'conflict': ('Конфликт подключения', 'Бот остановлен. Проверьте, не запущен ли другой экземпляр бота, и включите управление снова.'),
+}
+TERMINAL_ISSUES = {'token', 'conflict'}
+
+
+def record_polling_issue(adapter, reason: str | None) -> None:
+    path = adapter.control_dir / 'telegram_connection.json'
+    if reason is None:
+        path.unlink(missing_ok=True)
+        return
+    record = {'pid': os.getpid(), 'reason': reason}
+    if reason in TERMINAL_ISSUES:
+        record['configured_at'] = adapter.telegram_config_path.stat().st_mtime_ns
+    atomic_write_text(path, json.dumps(record))
+
+
+def polling_issue(adapter, pid: int | None) -> dict | None:
+    try:
+        record = json.loads((adapter.control_dir / 'telegram_connection.json').read_bytes())
+        reason = record.get('reason')
+        title, detail = POLLING_ISSUES[reason]
+        if pid is not None and record.get('pid') != pid:
+            return None
+        if reason in TERMINAL_ISSUES:
+            if record.get('configured_at') != adapter.telegram_config_path.stat().st_mtime_ns:
+                return None
+        elif pid is None:
+            return None
+        return {'title': title, 'detail': detail}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return None
 
 
 class TelegramAPIError(RuntimeError):

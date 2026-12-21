@@ -34,11 +34,20 @@ jobs:
       - name: Security scan
         run: python scripts/security_scan.py --tracked-only
 
+      - name: Install Chromium for interface tests
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.playwright-browsers
+        run: python -m playwright install chromium
+
       - name: Python tests
-        run: python -m pytest
+        run: python -m pytest -rs
 
       - name: Python lint
         run: python -m ruff check .
 
       - name: JavaScript syntax
-        run: node --check app_shell/web/app.js
+        run: |
+          Get-ChildItem app_shell/web/*.js | ForEach-Object {
+            node --check $_.FullName
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }

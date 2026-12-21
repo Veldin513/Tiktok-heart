@@ -1,7 +1,12 @@
 {
-  "build": "tiktok-heart-2.3-2026-12-12",
-  "version": "2.3.0",
+  "build": "tiktok-heart-2.4.0-2026-12-22",
+  "version": "2.4.0",
   "notes": [
+    "Журнал показывает итоги, запуски и подробные события.",
+    "Очередь проверяет права и не повторяет завершённые запуски после восстановления.",
+    "Для обновления с версии 2.3.0 используйте полный архив.",
+    "Журнал объединяет соседние повторы и отделяет технический вывод от событий.",
+    "При запуске проверяются локальные библиотеки и Chromium.",
     "Python runtime moved into yara_app/",
     "Legacy Windows launchers moved into scripts/windows/",
     "Tauri generated schemas and build caches removed from the source tree",

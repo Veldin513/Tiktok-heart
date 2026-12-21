@@ -67,3 +67,32 @@ def test_corrupt_personal_messages_do_not_fall_back_to_shared_pool(ready):
     assert preview['readiness']['kind'] == 'warn'
     assert preview['readiness']['action'] == 'messages'
     assert ready.get_control_state()['active_profile'] == 'alpha'
+
+
+@pytest.mark.parametrize(('profile', 'shared', 'expected'), [
+    ('alpha', 'One', 'ok'), ('beta', '', 'ok'), ('alpha', '', 'critical'),
+    ('alpha', None, 'critical'), ('beta', None, 'ok'),
+])
+def test_live_and_full_diagnostics_use_the_active_profiles_messages(ready, monkeypatch, profile, shared, expected):
+    ready.update_control_state({'active_profile': profile})
+    monkeypatch.setattr(ready, 'get_worker_schedule_status_cached', lambda **kw: {'enabled': False})
+    monkeypatch.setattr(ready, 'list_google_chrome_profiles', lambda: [])
+    monkeypatch.setattr(ready, 'get_telegram_bot_status', lambda: WorkerStatus(False, None))
+    if shared is None:
+        def unreadable():
+            raise PermissionError('private reason')
+        monkeypatch.setattr(ready, 'get_message_pool_text', unreadable)
+    else:
+        ready.message_pool_path.write_text(shared, encoding='utf8')
+    full = ready.diagnostics()
+    live = ready.live_status(defer_schedule=True)
+    signal = next(item for item in full['health']['signals'] if item['key'] == 'messages')
+    assert signal['severity'] == expected
+    assert full['message_pool_details'] == live['message_pool_details']
+    stats = full['message_pool_details']
+    assert stats['count'] == int(expected == 'ok')
+    assert stats['source'] == ('personal' if profile == 'beta' else 'shared')
+    assert 'Private sample' not in str(stats)
+    if shared is None and profile == 'alpha':
+        assert stats['error'] and 'не удалось' in signal['details'].lower()
+        assert 'private reason' not in str(signal)

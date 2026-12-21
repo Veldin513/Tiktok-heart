@@ -51,15 +51,20 @@ def desktop_page():
                     request.fulfill(status=500, json={'ok': False, 'error': 'Не удалось остановить управление Telegram.'})
                     return
                 data = {}
+            elif path == '/api/journal-feed':
+                data = {'entries': [], 'limited': False, 'unavailable': False}
             elif path == '/api/profile-overview':
                 data = {'label': key, 'launch_revision': 'rev-' + key, 'readiness': {'label': 'Можно запустить', 'kind': 'ok'}, 'scheduled': key == 'alpha',
                         'queue': {'target_count': 1, 'ready_count': int(key == 'beta'),
                                   'cooldown_count': int(key == 'alpha'), 'next_send_in_s': 7200},
                         'run': {'completed_at': 1793556099, 'reason': 'chat_blocked',
                                 'outcome': {'code': 'failed', 'label': f'{key}: отправка не выполнена', 'kind': 'bad'}}}
+            elif path == '/api/profile-action' and payload.get('action') == 'start':
+                data = {'running': True, 'queued': False, 'pid': 321}
             elif path == '/api/profile-messages':
                 key = payload.get('profile_key', key)
-                data = {'text': payload.get('text', 'Own text'), 'revision': 'rev-' + key, 'source': 'personal'}
+                data = {'text': payload.get('text', 'Own text'), 'revision': 'rev-' + key,
+                        'source': 'personal', 'profile_key': key}
             elif path == '/api/checks':
                 data = {'profile_key': key, 'profiles': profiles,
                         'checks': [{'key': 'text', 'status': 'warning', 'action': 'messages'}]}
@@ -156,11 +161,13 @@ def test_resume_button_sends_only_the_displayed_queue_token():
                                     resume_token='waiting-only', cancel_token='all-jobs')
         page.evaluate('refresh()')
         page.click('[data-view="profiles"]')
-        page.click('#worker-queue-resume', timeout=2500)
+        with page.expect_response('**/api/worker-queue/resume'):
+            page.click('#worker-queue-resume', timeout=2500)
         assert ('POST', '/api/worker-queue/resume', {'resume_token': 'waiting-only'}) in calls
+        # The POST starts its own read. Wait until it has applied before simulating a stop.
+        page.locator('#worker-queue-resume:enabled').wait_for(timeout=2500)
         diag['state']['stop_requested'] = True
-        page.wait_for_function('!state.refreshInFlight')
-        page.evaluate('refresh()')
+        page.evaluate('refresh({full:true, waitForResult:true})')
         assert page.locator('#worker-queue-resume').is_hidden()
 
 
@@ -263,10 +270,12 @@ def test_revisiting_message_scope_ignores_delayed_response_and_locks_edits_durin
         with page.expect_request('**/api/profile-messages**'):
             selector.select_option('beta')
         assert editor.is_disabled()
-        pending[1].fulfill(json={'ok': True, 'data': {'text': 'Current', 'revision': 'new'}})
+        pending[1].fulfill(json={'ok': True, 'data': {'text': 'Current', 'revision': 'new',
+                                                     'source': 'personal', 'profile_key': 'beta'}})
         editor.fill('Draft')
         with page.expect_request_finished(lambda req: req == pending[0].request):
-            pending[0].fulfill(json={'ok': True, 'data': {'text': 'Obsolete', 'revision': 'old'}})
+            pending[0].fulfill(json={'ok': True, 'data': {'text': 'Obsolete', 'revision': 'old',
+                                                         'source': 'personal', 'profile_key': 'beta'}})
         page.click('#message-save')
         assert editor.is_disabled() and selector.is_disabled()
         assert pending[2].request.post_data_json['text'] == 'Draft'
@@ -377,3 +386,108 @@ def test_home_profile_selection_and_personal_text_do_not_change_schedule(tmp_pat
         assert page.locator('details #worker-queue-resume').count() == 0
         page.evaluate("renderProfileSelectors({...state.diagnostics, state:{stop_requested:true}})")
         assert 'Остановка' in page.locator('#home-queue-status').inner_text()
+
+
+def test_recovery_result_shown_once_without_overwriting_subsequent_updates():
+    with desktop_page() as (page, calls, diag):
+        page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
+        notice = 'Прерванное обновление отменено. Восстановлена версия 2.9.9.'
+        diag['recovery_notice'] = notice
+        page.evaluate('refresh({full:true})')
+        assert page.text_content('#toast') == notice
+        assert page.text_content('#update-message') == notice
+        page.evaluate('toast("Готово"); $("#update-message").textContent = "Проверено"')
+        page.evaluate('refresh({full:true})')
+        assert page.text_content('#toast') == 'Готово'
+        assert page.text_content('#update-message') == 'Проверено'
+        assert not any('/api/updates/' in path for _, path, _ in calls)
+
+
+def test_profile_restore_notice_shown_once_without_changing_updates():
+    with desktop_page() as (page, calls, diag):
+        page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
+        before = page.text_content('#update-message')
+        notice = 'Профиль «alpha». Восстановление из копии прервалось. Возвращены исходные файлы.'
+        diag['profile_restore_notice'] = notice
+        page.evaluate('refresh({full:true})')
+        assert page.text_content('#toast') == notice
+        page.evaluate('toast("Готово")')
+        page.evaluate('refresh({full:true})')
+        assert page.text_content('#toast') == 'Готово'
+        assert page.text_content('#update-message') == before
+        assert not any(method == 'POST' for method, *_ in calls)
+
+
+@pytest.mark.parametrize('failed', [False, True])
+def test_first_home_actions_do_not_wait_for_schedule(failed):
+    with desktop_page() as (page, calls, diag):
+        page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
+        pending = []
+        initial = {**diag, 'worker_schedule': {'state': 'pending'}}
+        page.route('**/api/live?startup=1&*', lambda r: r.fulfill(json={'ok': True, 'data': initial}))
+        page.route('**/api/diagnostics?fresh=1&*', lambda r: pending.append(r))
+        with page.expect_request('**/api/diagnostics?fresh=1&*', timeout=4000):
+            page.reload()
+        page.wait_for_function('document.querySelector("#launch-selected").dataset.launchRevision === "rev-alpha"', timeout=4000)
+        assert page.locator('#launch-selected').is_enabled()
+        assert 'Проверяем' in page.inner_text('#schedule-value')
+        assert page.locator('#schedule-save').is_disabled()
+        assert page.locator('#schedule-enabled').is_disabled()
+        page.wait_for_function('state.refreshInFlight')
+        assert len(pending) == 1
+        if failed:
+            pending.pop().fulfill(status=500, json={'ok': False, 'error': 'Нет данных'})
+        else:
+            pending.pop().fulfill(json={'ok': True, 'data': diag})
+        page.wait_for_function('!state.refreshInFlight', timeout=4000)
+        assert page.inner_text('#schedule-value') == ('Нет данных' if failed else 'Включён')
+        assert page.locator('#schedule-save').is_disabled() == failed
+        assert page.locator('#raw-diagnostics').count() == 0
+        assert not any(method == 'POST' for method, *_ in calls)
+
+
+def test_home_login_keeps_selected_profile_when_full_diagnostics_arrive_late():
+    with desktop_page() as (page, calls, diag):
+        page.set_default_timeout(5000)
+        page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
+        diag['worker_queue']['awaiting_login'] = [{'profile': 'beta', 'can_resume': False}]
+        pending = []
+        page.route('**/api/diagnostics?*', lambda route: pending.append(route), times=1)
+        with page.expect_request('**/api/diagnostics?*'):
+            page.reload()
+        page.select_option('#launch-profile', 'beta')
+        page.get_by_role('button', name='Войти в TikTok', exact=True).click()
+        page.locator('#view-browser').wait_for(state='visible')
+        assert page.input_value('#bot-profile') == 'beta'
+        pending.pop().fulfill(json={'ok': True, 'data': diag})
+        page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
+        assert page.input_value('#bot-profile') == page.input_value('#launch-profile') == 'beta'
+        page.wait_for_function("state.selectedBrowserProfile?.profile_key === 'beta'")
+        assert not any(method == 'POST' for method, *_ in calls)
+
+
+@pytest.mark.parametrize('theme,width', [('dark', 1280), ('light', 420)])
+def test_disconnected_bot_still_can_be_stopped_and_restores_without_a_second_start(theme, width):
+    from yara_app.telegram_errors import POLLING_ISSUES
+
+    with desktop_page() as (page, calls, diag):
+        page.set_viewport_size({'width': width, 'height': 820})
+        page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
+        page.evaluate('t=>applyTheme(t)', theme)
+        diag['telegram_ready'] = True
+        diag['telegram_bot'] = {'running': True}
+        for issue in ('offline', None, 'token', 'conflict'):
+            running = issue not in ('token', 'conflict')
+            status = diag['telegram_bot']
+            status['running'] = running
+            title, detail = POLLING_ISSUES.get(issue, ('Бот включён', 'Кнопки в чате работают'))
+            status['issue'] = {'title': title, 'detail': detail} if issue else None
+            page.evaluate('refresh({silent:true})')
+            assert page.text_content('#home-bot-status') == page.text_content('#telegram-state') == title
+            assert detail in page.text_content('#telegram-guide')
+            assert page.get_attribute('#home-telegram', 'data-action') == ('stop_telegram' if running else 'start_telegram')
+            assert page.get_attribute('#telegram-toggle', 'data-action') == ('stop_telegram' if running else 'start_telegram')
+            page.click('[data-view="services"]')
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 1')
+            page.click('[data-view="overview"]')
+        assert not any(method == 'POST' for method, *_ in calls)

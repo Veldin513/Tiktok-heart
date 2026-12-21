@@ -12,22 +12,61 @@ from yara_app.redaction import redact_secrets
 _ROTATE_BYTES = 1024 * 1024
 
 
+def _pending(path: Path) -> Path:
+    return path.with_name(path.name + '.pending')
+
+
+def pending_events(path: Path) -> bool:
+    try:
+        return _pending(path).stat().st_size > 0
+    except OSError:
+        return False
+
+
+def rotate_if_full(path: Path) -> None:
+    with suppress(OSError):
+        if path.stat().st_size >= _ROTATE_BYTES:
+            for index in (3, 2, 1):
+                previous = path if index == 1 else path.with_name(f'{path.name}.{index - 1}')
+                if previous.exists():
+                    previous.replace(path.with_name(f'{path.name}.{index}'))
+
+
+def _write(path: Path, data: bytes) -> None:
+    rotate_if_full(path)
+    with path.open('ab') as stream:
+        stream.write(data)
+
+
+def _drain(path: Path) -> None:
+    """The main journal lock must be held before taking the pending lock."""
+    if not pending_events(path):
+        return
+    pending = _pending(path)
+    with file_lock(pending, timeout=0.1), pending.open('r+b') as stream:
+        backlog = stream.read(_ROTATE_BYTES + 1)
+        if not backlog or len(backlog) > _ROTATE_BYTES:
+            return
+        _write(path, backlog)
+        stream.truncate(0)
+
+
 def append_event(path: Path, message: str, level: str = 'INFO') -> None:
-    """Write one complete UTF-8 line. Never fail an action because its log is busy."""
+    """Keep short, masked records across a busy journal and process restarts."""
     stamp = time.strftime('%d.%m.%Y %H:%M:%S')
     text = ' '.join(redact_secrets(message).splitlines())[:2000]
     data = f'{stamp} [{level}] {text}\n'.encode('utf-8', errors='replace')
     try:
         with file_lock(path, timeout=0.25):
-            # A redirected Windows console may still hold the previous file open.
-            with suppress(OSError):
-                if path.stat().st_size >= _ROTATE_BYTES:
-                    path.replace(path.with_name(path.name + '.1'))
-            with path.open('ab') as stream:
-                stream.write(data)
+            _drain(path)
+            _write(path, data)
     except (OSError, RuntimeError):
-        # Never pass the failed message, paths or an exception to stderr.
-        return
+        # The producer may be a short-lived worker. Never wait for another
+        # process indefinitely or send arbitrary errors to stderr.
+        pending = _pending(path)
+        with suppress(OSError, RuntimeError), file_lock(pending, timeout=0.1), pending.open('ab') as stream:
+            if stream.tell() + len(data) <= _ROTATE_BYTES:
+                stream.write(data)
 
 
 def login_event(profile_root: Path, message: str, level: str = 'INFO') -> None:

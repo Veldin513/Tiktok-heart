@@ -3,11 +3,14 @@ from __future__ import annotations
 import io
 import json
 import os
+import time
 import urllib.error
 from types import SimpleNamespace
 
 import pytest
 
+from yara_app.interactive_login import LoginSession
+from yara_app.native_login import LOGIN_PENDING, read_login_attempt
 from yara_app.notifications import notify_worker_result
 from yara_app.project_adapter import ProjectAdapter, WorkerStatus
 from yara_app.telegram_control_bot import TelegramAPI, TelegramControlBot
@@ -62,6 +65,14 @@ def start_data(bot, user, key):
     profile = next(p for p in bot.adapter.get_profiles() if p.key == key)
     bot._send_profile_panel(user, profile)
     return button_data(bot, ':start:')
+
+
+def show_pending_login(bot, key, **data):
+    pending = bot.adapter._bot_profile_root(key) / 'browser' / LOGIN_PENDING
+    pending.parent.mkdir(parents=True, exist_ok=True)
+    pending.write_text(json.dumps(data))
+    bot.process_update(callback(200, f'p:{profile_token(key)}:open'))
+    return pending
 
 
 def owned_key(bot, user_id):
@@ -121,6 +132,53 @@ def test_telegram_delete_is_confirmed_and_old_button_cannot_delete_new_recipient
     assert len(next(p for p in bot.adapter.get_profiles() if p.key == key).raw['targets']) == 1
 
 
+@pytest.mark.parametrize('interruption', ['cancel', 'reinvite', 'new_prompt'])
+def test_delete_confirmation_does_not_survive_interruption(bot, interruption):
+    key = add_recipient(bot, 200, 'recipient')
+    bot.process_update(callback(200, f'p:{profile_token(key)}:open'))
+    remove = button_data(bot, ':remove:')
+    bot.process_update(callback(200, remove))
+    old = button_data(bot, ':delete:')
+    if interruption == 'reinvite':
+        bot.process_update(message(100, '/revoke 200'))
+        bot.process_update(message(100, '/user 200'))
+        assert owned_key(bot, 200) == key
+    elif interruption == 'cancel':
+        bot.process_update(callback(200, f'p:{profile_token(key)}:open'))
+    else:
+        bot.process_update(callback(200, remove))
+        fresh = button_data(bot, ':delete:')
+    before = bot.adapter.profiles_path.read_bytes()
+    bot.process_update(callback(200, old))
+    assert bot.adapter.profiles_path.read_bytes() == before
+    if interruption != 'new_prompt':
+        bot.process_update(callback(200, remove))
+        fresh = button_data(bot, ':delete:')
+    assert len(fresh.encode()) <= 64
+    bot.process_update(callback(200, fresh))
+    assert not next(p for p in bot.adapter.get_profiles() if p.key == key).raw['targets']
+
+
+def test_profile_disappearing_after_target_removal_does_not_break_callback(bot, monkeypatch):
+    from contextlib import contextmanager
+
+    key = add_recipient(bot, 200, 'recipient')
+    bot.process_update(callback(200, f'p:{profile_token(key)}:open'))
+    bot.process_update(callback(200, button_data(bot, ':remove:')))
+    command = button_data(bot, ':delete:')
+    change = bot._local_change
+
+    @contextmanager
+    def remove_profile_after_unlock(chat_id):
+        with change(chat_id):
+            yield
+        change_profile_access(bot, key, 'deleted')
+
+    monkeypatch.setattr(bot, '_local_change', remove_profile_after_unlock)
+    bot.process_update(callback(200, command))
+    assert 'недоступен' in bot.api.messages[-1][1]
+
+
 def test_each_allowed_user_gets_one_profile_with_id_and_nick(bot):
     active = bot.adapter.get_control_state()['active_profile']
     alice = owned_key(bot, 200)
@@ -155,6 +213,18 @@ def test_user_cannot_use_any_foreign_profile_button(bot, monkeypatch, action):
     assert 'недоступен' in bot.api.messages[-1][1]
 
 
+def test_unreadable_streak_is_reported_as_unavailable_in_personal_profile(bot):
+    key = add_recipient(bot, 200, 'alice_target')
+    profile = next(p for p in bot.adapter.get_profiles() if p.key == key)
+    stats = bot.adapter._iter_target_state_paths('alice_target', key)['stats'][0]
+    stats.parent.mkdir(exist_ok=True, parents=True)
+    stats.write_text('broken|2026-03-10')
+    bot._send_profile_panel(200, profile)
+    _, text, _ = bot.api.messages[-1]
+    assert 'серия недоступна' in text and 'None' not in text
+    assert stats.read_text() == 'broken|2026-03-10'
+
+
 def test_only_own_recipient_and_streak_are_changed(bot):
     alice = add_recipient(bot, 200, 'alice_target')
     bob = add_recipient(bot, 300, 'bob_target')
@@ -182,13 +252,18 @@ def test_own_profile_operations_keep_exact_profile_key(bot, monkeypatch, operati
         calls.append(profile)
         if operation == 'start':
             assert options == {'ignore_cooldown': True, 'requester_id': 200}
+        elif operation in {'verify', 'cancel_login'}:
+            assert options == {'expected_revision': read_login_attempt(pending)[1]}
         return SimpleNamespace(running=True) if operation in {'start', 'stop'} else {'ok': True}
     monkeypatch.setattr(bot.adapter, method, action)
     command = f'p:{profile_token(key)}:{operation}'
     if operation == 'start':
         command = start_data(bot, 200, key)
+    elif operation in {'verify', 'cancel_login'}:
+        pending = show_pending_login(bot, key, mode='active')
+        command = button_data(bot, f':{operation}:')
     elif operation == 'stop':
-        monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=456))
+        monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=456, started_at=2))
         monkeypatch.setattr(bot.adapter, '_running_worker_profile', lambda _status: key)
         bot.process_update(callback(200, 'nav:main'))
         command = button_data(bot, ':stop:')
@@ -298,6 +373,41 @@ def test_queue_menu_hides_other_profiles_and_scopes_cancel(bot, monkeypatch):
     assert not bot.adapter.worker_queue().read()['waiting']
 
 
+@pytest.mark.parametrize(('actor', 'confirmed'), [(200, True), (100, False)])
+@pytest.mark.parametrize('pending', ['waiting', 'awaiting_login'])
+def test_changed_queue_access_offers_cancellation_in_profile_and_queue(bot, monkeypatch, actor, confirmed, pending):
+    from yara_app.worker_queue import cancellation_token
+
+    key = add_recipient(bot, 200, 'recipient')
+    bot.adapter.save_profile_messages(key, 'Hello')
+    bot.adapter.update_control_state({'paused': False, 'stop_requested': False})
+    held = [{'id': 'job', 'profile': key, 'label': 'Alice', 'access_changed': True, 'can_resume': False}]
+    token = cancellation_token(held)
+
+    def cancel(profile, *, expected_token):
+        assert profile == key and expected_token == token
+        held.clear()
+        return True
+
+    held[0]['position'] = 1
+    snapshot = {'waiting': [], 'awaiting_login': [], 'paused': False, 'resume_token': 'resume'}
+    snapshot[pending] = held
+    queue = SimpleNamespace(cancel=cancel, snapshot=lambda: snapshot)
+    monkeypatch.setattr(bot.adapter, 'worker_queue', lambda: queue)
+    monkeypatch.setattr(bot.adapter, 'profile_login_confirmed', lambda _key: confirmed)
+    command = f'q:{profile_token(key)}:cancel:{token}'
+    for route in [f'p:{profile_token(key)}:open', 'nav:queue']:
+        bot.process_update(callback(actor, route))
+        text = bot.api.messages[-1][1]
+        assert 'Права Telegram изменились. Отмените заявку.' in text
+        assert 'вход' not in text.lower()
+        assert command in [item['callback_data'] for item in buttons(bot)]
+        assert not any(part in item['callback_data'] for item in buttons(bot)
+                       for part in (':login', ':verify', ':start:', 'q:resume:'))
+    bot.process_update(callback(actor, command))
+    assert not held and 'Права Telegram изменились' not in bot.api.messages[-1][1]
+
+
 def test_login_wait_menu_hides_other_users_and_cancels_only_own_job(bot, monkeypatch):
     from yara_app.worker_queue import WorkerQueue
 
@@ -333,7 +443,7 @@ def test_login_wait_menu_hides_other_users_and_cancels_only_own_job(bot, monkeyp
 def test_reports_go_to_admin_and_own_user_only(bot, monkeypatch):
     monkeypatch.delenv('TG_DISABLE_NOTIFICATIONS', raising=False)
     calls = []
-    monkeypatch.setattr(TelegramSetup, '_call', lambda self, method, payload: calls.append(payload['chat_id']) or {'message_id': 1})
+    monkeypatch.setattr(TelegramSetup, '_call', lambda self, method, payload, token: calls.append(payload['chat_id']) or {'message_id': 1})
     notify_worker_result(bot.adapter, {'profile_name': owned_key(bot, 200), 'results': []}, status='failed', reason='offline')
     assert calls == [100, 200]
 
@@ -451,6 +561,122 @@ def test_personal_menu_opens_directly_without_repeating_home(bot, monkeypatch):
     assert 'Запустить отправку' in bot.api.messages[-1][1]
 
 
+def test_telegram_history_has_one_result_per_attempt_and_includes_skips_and_warnings(bot):
+    from yara_app.run_activity import profile_activity
+
+    key = owned_key(bot, 200)
+    path = bot.adapter._bot_profile_root(key) / 'artifacts' / 'run_history.jsonl'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    records = [
+        {'run_id': 'a', 'event': 'target_result', 'success': True, 'confirmation': 'server_ack', 'target': 'Alice'},
+        {'run_id': 'a', 'event': 'target_result', 'success': False, 'reason': 'send_rejected', 'target': 'Bob'},
+        {'run_id': 'a', 'event': 'run_finished', 'status': 'partial', 'total_targets': 2, 'success_count': 1},
+        {'run_id': 'b', 'event': 'run_skipped', 'reason': 'cooldown'},
+        {'run_id': 'b', 'event': 'run_finished', 'status': 'skipped', 'reason': 'cooldown'},
+        {'run_id': 'c', 'event': 'target_result', 'target': 'Carol', 'success': True, 'confirmation': 'server_ack',
+         'reason': 'guard_write_failed', 'error': 'internal-test-data'},
+        {'run_id': 'c', 'event': 'run_finished', 'status': 'success', 'reason': 'guard_write_failed', 'success_count': 1},
+        {'run_id': 'd', 'event': 'run_finished', 'status': 'skipped', 'reason': 'dry_run', 'dry_run': True},
+        {'run_id': 'e', 'event': 'run_failed', 'reason': 'offline', 'profile_name': 'another'},
+    ]
+    path.write_text(''.join(json.dumps({'profile_name': key, 'timestamp': 1760000000 + i, **row}) + '\n'
+                            for i, row in enumerate(records)), encoding='utf8')
+    bot.process_update(callback(200, f'p:{profile_token(key)}:history'))
+    text = bot.api.messages[-1][1]
+    rows = profile_activity(bot.adapter, key)['runs']
+    assert len(rows) == 4
+    for row in rows:
+        assert row['outcome']['label'] in text
+        assert text.count(time.strftime('%d.%m.%Y %H:%M:%S', time.localtime(row['at']))) == 1
+    assert text.count('Повтор заблокирован') == text.count('пауза между отправками') == 1
+    assert '1 из 2' in text and 'Alice' in text and 'Bob' in text
+    assert 'internal-test-data' not in text and 'Не было соединения' not in text
+
+
+def test_telegram_history_prioritizes_warning_among_many_recipients(bot):
+    key = owned_key(bot, 200)
+    path = bot.adapter._bot_profile_root(key) / 'artifacts' / 'run_history.jsonl'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    records = []
+    for i in range(6):
+        common = {'profile_name': key, 'run_id': str(i), 'timestamp': 1760000000 + i}
+        records.extend({**common, 'event': 'target_result', 'target': '🙂' * 160,
+                        'success': True, 'confirmation': 'server_ack'} for _ in range(5))
+        records.append({**common, 'event': 'target_result', 'target': f'check-{i}', 'success': False,
+                        'reason': 'delivery_unconfirmed'})
+        records.append({**common, 'event': 'run_finished', 'status': 'partial', 'total_targets': 6,
+                        'success_count': 5, 'failed_count': 1})
+    path.write_text(''.join(json.dumps(row) + '\n' for row in records))
+    bot.process_update(callback(200, f'p:{profile_token(key)}:history'))
+    text = bot.api.messages[-1][1]
+    assert 'check-5' in text and 'проверьте чат' in text.lower()
+    assert len(text.encode('utf-16-le')) <= 3800 * 2
+    assert 'журнале приложения' in text
+
+
+def test_telegram_history_still_displays_legacy_receipt_without_run_id(bot):
+    key = owned_key(bot, 200)
+    path = bot.adapter._bot_profile_root(key) / 'artifacts' / 'run_history.jsonl'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({'profile_name': key, 'event': 'target_result', 'target': 'Alice',
+                                'success': True, 'confirmation': 'server_ack', 'message': 'hello sessionid=only-test'}))
+    bot.process_update(callback(200, f'p:{profile_token(key)}:history'))
+    text = bot.api.messages[-1][1]
+    assert 'Alice' in text and 'hello' in text and 'only-test' not in text
+
+
+def change_profile_access(bot, key, change):
+    if change == 'deleted':
+        profiles = json.loads(bot.adapter.profiles_path.read_text('utf8'))
+        del profiles[key]
+        bot.adapter.profiles_path.write_text(json.dumps(profiles))
+    else:
+        config = json.loads(bot.adapter.telegram_config_path.read_text('utf8'))
+        if change == 'transfer':
+            config['profile_owners'][key] = [300]
+        else:
+            config['admin_chat_ids'] = [300]
+        bot.adapter.telegram_config_path.write_text(json.dumps(config))
+
+
+@pytest.mark.parametrize('point', ['render', 'retry'])
+@pytest.mark.parametrize('change', ['transfer', 'deleted', 'demoted'])
+def test_history_rechecks_profile_before_delivery(bot, monkeypatch, change, point):
+    key = owned_key(bot, 200)
+    actor = 100 if change == 'demoted' else 200
+    path = bot.adapter._bot_profile_root(key) / 'artifacts' / 'run_history.jsonl'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({'profile_name': key, 'event': 'target_result', 'target': 'private-recipient',
+                                'success': True, 'confirmation': 'server_ack', 'message': 'private-message'}))
+    changed = []
+
+    def remove_access():
+        changed.append(point)
+        change_profile_access(bot, key, change)
+
+    render = bot._profile_history_text
+
+    def history(profile):
+        text = render(profile)
+        assert 'private-recipient' in text
+        remove_access()
+        return text
+
+    def missing(*_args):
+        remove_access()
+        raise TelegramAPIError('editMessageText', 400, 'message to edit not found')
+
+    if point == 'render':
+        monkeypatch.setattr(bot, '_profile_history_text', history)
+    else:
+        monkeypatch.setattr(bot.api, 'edit_message_text', missing)
+    bot.api.messages.clear()
+    bot.process_update(callback(actor, f'p:{profile_token(key)}:history'))
+    assert changed == [point]
+    assert 'private-' not in str(bot.api.messages)
+    assert '⚠' in bot.api.messages[-1][1]
+
+
 def test_profile_text_preview_cancel_and_stale_return_to_shared(bot):
     key = owned_key(bot, 200)
     prefix = f'p:{profile_token(key)}:'
@@ -465,6 +691,8 @@ def test_profile_text_preview_cancel_and_stale_return_to_shared(bot):
     assert bot.adapter.get_profile_messages(key)['text'] == 'New text'
     bot.process_update(callback(200, prefix + 'messages'))
     bot.process_update(callback(200, button_data(bot, ':shared_messages:')))
+    assert bot.adapter.get_profile_messages(key)['text'] == 'New text'
+    bot.process_update(callback(200, button_data(bot, ':shared_apply:')))
     assert bot.adapter.get_profile_messages(key)['source'] == 'shared'
 
 
@@ -650,7 +878,7 @@ def test_cancel_queue_button_cannot_stop_a_job_that_started(bot, monkeypatch):
 
 def test_current_profile_can_stop_even_if_message_list_is_unreadable(bot, monkeypatch):
     key = owned_key(bot, 200)
-    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=456))
+    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=456, started_at=2))
     monkeypatch.setattr(bot.adapter, '_running_worker_profile', lambda _status: key)
 
     def broken(_key):
@@ -739,6 +967,187 @@ def test_last_admin_is_protected_through_buttons_too(bot):
     assert 'последнего' in bot.api.messages[-1][1]
 
 
+@pytest.mark.parametrize('change', ['revoke', 'transfer'])
+def test_access_change_while_waiting_for_telegram_ack(bot, monkeypatch, change):
+    key = owned_key(bot, 200)
+    bot.adapter.save_profile_messages(key, 'private preview')
+    setup = TelegramSetup(bot.adapter)
+    monkeypatch.setattr(bot.adapter, 'get_telegram_bot_status', lambda: WorkerStatus(running=False, pid=None))
+    data = f'p:{profile_token(key)}:messages'
+    bot.process_update(callback(200, data))
+    assert 200 in bot.pending_profile_inputs
+    bot.api.messages.clear()
+
+    def acknowledge(*args):
+        if change == 'revoke':
+            setup.change_access(100, 200, 'revoke')
+        else:
+            setup.save({'profile_owners': {**bot.settings.profile_owners, key: [300]}})
+
+    monkeypatch.setattr(bot.api, 'answer_callback', acknowledge)
+    bot.process_update(callback(200, data))
+    assert 'private preview' not in str(bot.api.messages)
+    assert 200 not in bot.pending_profile_inputs
+
+
+@pytest.mark.parametrize('role', ['revoke', 'admin'])
+def test_stale_confirmation_never_restores_or_removes_changed_access(bot, role):
+    action = 'admin' if role == 'revoke' else 'revoke'
+    bot.process_update(callback(100, f'access:role:200:{action}'))
+    confirm = button_data(bot, 'access:confirm:')
+    TelegramSetup(bot.adapter).change_access(100, 200, role)
+    expected = bot.adapter.telegram_config_path.read_bytes()
+    bot.process_update(callback(100, confirm))
+    assert bot.adapter.telegram_config_path.read_bytes() == expected
+    assert 100 not in bot.access_confirmations
+    assert 'устарело' in bot.api.messages[-1][1]
+
+
+def test_cannot_use_an_old_invitation_to_demote_a_new_admin(bot):
+    bot.process_update(callback(100, 'access:add'))
+    bot.process_update(message(100, '400'))
+    confirm = button_data(bot, 'access:confirm:')
+    TelegramSetup(bot.adapter).change_access(100, 400, 'admin')
+    bot.process_update(callback(100, confirm))
+    assert bot._is_admin(400)
+    assert 'устарело' in bot.api.messages[-1][1]
+
+
+@pytest.mark.parametrize('press_while_demoted', [True, False])
+def test_admin_cannot_reuse_confirmation_after_losing_and_regaining_role(bot, press_while_demoted):
+    setup = TelegramSetup(bot.adapter)
+    setup.change_access(100, 300, 'admin')
+    bot.process_update(callback(300, 'access:role:200:admin'))
+    confirm = button_data(bot, 'access:confirm:')
+    setup.change_access(100, 300, 'user')
+    if press_while_demoted:
+        bot.process_update(callback(300, confirm))
+    setup.change_access(100, 300, 'admin')
+    bot.process_update(callback(300, confirm))
+    assert not bot._is_admin(200)
+
+
+@pytest.mark.parametrize('change', ['invite_revoke', 'revoke_reinvite', 'transfer_back'])
+def test_old_confirmation_rejected_after_access_changes_back(bot, monkeypatch, change):
+    app = bot.adapter
+    setup = TelegramSetup(app)
+    monkeypatch.setattr(app, 'get_telegram_bot_status', lambda: WorkerStatus(running=False, pid=None))
+    if change == 'invite_revoke':
+        bot.process_update(callback(100, 'access:add'))
+        bot.process_update(message(100, '400'))
+        confirm = button_data(bot, 'access:confirm:')
+        setup.change_access(100, 400, 'user')
+        setup.change_access(100, 400, 'revoke')
+    else:
+        bot.process_update(callback(100, 'access:role:200:admin'))
+        confirm = button_data(bot, 'access:confirm:')
+        if change == 'revoke_reinvite':
+            setup.save({'allowed_chat_ids': [300]})
+            setup.save({'allowed_chat_ids': [200, 300]})
+        else:
+            owners = bot.settings.profile_owners
+            setup.save({'profile_owners': {**owners, owned_key(bot, 200): [300]}})
+            setup.save({'profile_owners': owners})
+    before = app.telegram_config_path.read_bytes()
+    bot.process_update(callback(100, confirm))
+    assert app.telegram_config_path.read_bytes() == before
+    assert 'устарело' in bot.api.messages[-1][1]
+
+
+@pytest.mark.parametrize('transfer', [True, False])
+def test_confirmation_rechecks_only_affected_assignments(bot, monkeypatch, transfer):
+    setup = TelegramSetup(bot.adapter)
+    monkeypatch.setattr(bot.adapter, 'get_telegram_bot_status', lambda: WorkerStatus(running=False, pid=None))
+    bot.process_update(callback(100, 'access:role:200:admin'))
+    confirm = button_data(bot, 'access:confirm:')
+    key = owned_key(bot, 200 if transfer else 300)
+    setup.save({'profile_owners': {**bot.settings.profile_owners, key: []}})
+    bot.process_update(callback(100, confirm))
+    assert bot._is_admin(200) is not transfer
+
+
+def test_access_change_records_expire_on_next_save_and_do_not_block_new_buttons(bot, monkeypatch):
+    app = bot.adapter
+    setup = TelegramSetup(app)
+    monkeypatch.setattr(app, 'get_telegram_bot_status', lambda: WorkerStatus(running=False, pid=None))
+    setup.change_access(100, 200, 'revoke')
+    setup.change_access(100, 200, 'user')
+    bot.process_update(callback(100, 'access:role:200:admin'))
+    bot.process_update(callback(100, button_data(bot, 'access:confirm:')))
+    assert bot._is_admin(200)
+    config = json.loads(app.telegram_config_path.read_text())
+    config['access_changed_ns']['200'] = time.time_ns() - 601_000_000_000
+    app.telegram_config_path.write_text(json.dumps(config))
+    setup.save({'admin_name': 'Owner'})
+    assert '200' not in json.loads(app.telegram_config_path.read_text()).get('access_changed_ns', {})
+
+
+def test_admin_invitation_input_expires_after_demotion_and_return(bot):
+    setup = TelegramSetup(bot.adapter)
+    setup.change_access(100, 300, 'admin')
+    bot.process_update(callback(300, 'access:add'))
+    setup.change_access(100, 300, 'user')
+    setup.change_access(100, 300, 'admin')
+    bot.process_update(message(300, '400'))
+    assert 300 not in bot.access_confirmations and 300 not in bot.pending_access_inputs
+    assert 'устарел' in bot.api.messages[-1][1]
+
+
+def test_profile_edit_survives_another_users_access_change(bot):
+    key = owned_key(bot, 200)
+    bot.process_update(callback(200, f'p:{profile_token(key)}:messages'))
+    TelegramSetup(bot.adapter).change_access(100, 300, 'revoke')
+    bot.process_update(message(200, 'updated text'))
+    assert bot.adapter.get_profile_messages(key)['text'] == 'updated text'
+
+
+@pytest.mark.parametrize('operation', ['text', 'shared', 'delete'])
+def test_pending_profile_edit_expires_after_transfer_and_return(bot, monkeypatch, operation):
+    key = add_recipient(bot, 200, 'recipient')
+    app = bot.adapter
+    app.save_profile_messages(key, 'Mine')
+    app.save_message_pool_text_raw('Shared')
+    if operation == 'delete':
+        bot.process_update(callback(200, button_data(bot, ':remove:')))
+        submit = callback(200, button_data(bot, ':delete:'))
+    else:
+        bot.process_update(callback(200, f'p:{profile_token(key)}:messages'))
+        submit = message(200, 'late text')
+        if operation == 'shared':
+            bot.process_update(callback(200, button_data(bot, ':shared_messages:')))
+            submit = callback(200, button_data(bot, ':shared_apply:'))
+    setup = TelegramSetup(app)
+    monkeypatch.setattr(app, 'get_telegram_bot_status', lambda: WorkerStatus(running=False, pid=None))
+    owners = bot.settings.profile_owners
+    setup.save({'profile_owners': {**owners, key: [300]}})
+    setup.save({'profile_owners': owners})
+    before = app.profiles_path.read_bytes()
+    bot.process_update(submit)
+    assert app.get_profile_messages(key)['text'] == 'Mine'
+    assert app.profiles_path.read_bytes() == before
+    assert 200 not in bot.pending_profile_inputs
+    bot.process_update(callback(200, f'p:{profile_token(key)}:messages'))
+    bot.process_update(message(200, 'new text'))
+    assert app.get_profile_messages(key)['text'] == 'new text'
+
+
+def test_owner_change_while_waiting_for_worker_status_cancels_pending_text(bot, monkeypatch):
+    key = owned_key(bot, 200)
+    setup = TelegramSetup(bot.adapter)
+    monkeypatch.setattr(bot.adapter, 'get_telegram_bot_status', lambda: WorkerStatus(running=False, pid=None))
+    before = bot.adapter.get_profile_messages(key)
+    bot.process_update(callback(200, f'p:{profile_token(key)}:messages'))
+
+    def transfer(profile):
+        setup.save({'profile_owners': {**bot.settings.profile_owners, profile: [300]}})
+        return WorkerStatus(running=False, pid=None)
+
+    monkeypatch.setattr(bot.adapter, 'get_profile_worker_status', transfer)
+    bot.process_update(message(200, 'late personal text'))
+    assert bot.adapter.get_profile_messages(key) == before
+    assert 200 not in bot.pending_profile_inputs
+
+
 @pytest.mark.parametrize('data', ['access:add', 'access:role:300:admin', 'access:user:300', 'access:confirm:fake'])
 def test_regular_user_cannot_manage_access_via_buttons(bot, data):
     before = bot.adapter.telegram_config_path.read_bytes()
@@ -756,6 +1165,96 @@ def test_cancel_or_navigation_stops_old_recipient_input(bot):
         assert 200 not in bot.pending_profile_inputs
         bot.process_update(message(200, '@not_a_new_recipient'))
         assert not next(p for p in bot.adapter.get_profiles() if p.key == key).raw['targets']
+
+
+@pytest.mark.parametrize('point', ['render', 'retry'])
+def test_private_preview_not_resent_to_former_owner(bot, monkeypatch, point):
+    key = owned_key(bot, 200)
+    bot.adapter.save_profile_messages(key, 'only-for-current-owner')
+    setup = TelegramSetup(bot.adapter)
+    monkeypatch.setattr(bot.adapter, 'get_telegram_bot_status', lambda: WorkerStatus(running=False, pid=None))
+    original = bot.adapter.get_profile_messages
+    calls = []
+
+    def transfer():
+        calls.append(point)
+        setup.save({'profile_owners': {**bot.settings.profile_owners, key: [300]}})
+
+    def read(*args, **kwargs):
+        data = original(*args, **kwargs)
+        transfer()
+        return data
+
+    def missing(*_args):
+        transfer()
+        raise TelegramAPIError('editMessageText', 400, 'message to edit not found')
+
+    if point == 'render':
+        monkeypatch.setattr(bot.adapter, 'get_profile_messages', read)
+    else:
+        monkeypatch.setattr(bot.api, 'edit_message_text', missing)
+    bot.api.messages.clear()
+    bot.process_update(callback(200, f'p:{profile_token(key)}:messages'))
+    assert calls == [point]
+    assert 'only-for-current-owner' not in str(bot.api.messages)
+    assert 200 not in bot.pending_profile_inputs
+
+
+def test_transfer_during_message_lookup_blocks_return_to_shared_text(bot, monkeypatch):
+    key = owned_key(bot, 200)
+    bot.adapter.save_profile_messages(key, 'Personal draft')
+    bot.process_update(callback(200, f'p:{profile_token(key)}:messages'))
+    data = button_data(bot, ':shared_messages:')
+    setup = TelegramSetup(bot.adapter)
+    monkeypatch.setattr(bot.adapter, 'get_telegram_bot_status', lambda: WorkerStatus(running=False, pid=None))
+    original = bot.adapter.get_profile_messages
+
+    def transfer(*args, **kwargs):
+        current = original(*args, **kwargs)
+        monkeypatch.setattr(bot.adapter, 'get_profile_messages', original)
+        setup.save({'profile_owners': {**bot.settings.profile_owners, key: [300]}})
+        return current
+
+    monkeypatch.setattr(bot.adapter, 'get_profile_messages', transfer)
+    bot.process_update(callback(200, data))
+    assert original(key)['text'] == 'Personal draft'
+    assert 200 not in bot.pending_profile_inputs
+
+
+@pytest.mark.parametrize('command', ['/diag', '/status'])
+def test_private_command_does_not_return_data_after_admin_demotion(bot, monkeypatch, command):
+    def demote(*_args):
+        path = bot.adapter.telegram_config_path
+        config = json.loads(path.read_text())
+        config['admin_chat_ids'] = [300]
+        path.write_text(json.dumps(config))
+        return 'private-admin-report'
+
+    if command == '/diag':
+        monkeypatch.setattr(bot.adapter, 'render_diagnostics_text', demote)
+    else:
+        monkeypatch.setattr(bot, '_view_status', demote)
+    bot.api.messages.clear()
+    bot.process_update(message(100, command))
+    assert 'private-admin-report' not in str(bot.api.messages)
+
+
+def test_pending_streak_does_not_replace_a_more_recent_count(bot):
+    key = add_recipient(bot, 200, 'target')
+    bot.adapter.set_target_streak('target', 7, key)
+    bot.process_update(callback(200, button_data(bot, ':streak:0:')))
+    bot.adapter.set_target_streak('target', 8, key)
+    bot.process_update(message(200, '12'))
+    assert bot.adapter.get_target_state('target', key)['streak_count'] == 8
+    assert 200 not in bot.pending_profile_inputs
+    assert 'изменилась' in bot.api.messages[-1][1]
+    bot.process_update(message(200, '12'))
+    assert bot.adapter.get_target_state('target', key)['streak_count'] == 8
+    bot.process_update(callback(200, f'p:{profile_token(key)}:open'))
+    bot.process_update(callback(200, button_data(bot, ':streak:0:')))
+    assert '8' in bot.api.messages[-1][1]
+    bot.process_update(message(200, '12'))
+    assert bot.adapter.get_target_state('target', key)['streak_count'] == 12
 
 
 def test_failed_input_can_be_corrected_without_reopening_form(bot):
@@ -782,15 +1281,112 @@ def test_login_button_opens_instructions_before_any_chrome_window(bot, monkeypat
     assert any(item['callback_data'].endswith(':login') for item in buttons(bot))
 
 
-def test_pending_login_has_clear_finish_and_cancel_buttons(bot):
-    from yara_app.native_login import LOGIN_PENDING
+def test_old_chrome_open_button_leaves_current_qr_login_intact(bot, monkeypatch):
     key = owned_key(bot, 200)
-    pending = bot.adapter._bot_profile_root(key) / 'browser' / LOGIN_PENDING
-    pending.parent.mkdir(parents=True, exist_ok=True)
-    pending.write_text('{}')
-    bot.process_update(callback(200, f'p:{profile_token(key)}:open'))
-    assert any(item['callback_data'].endswith(':verify') for item in buttons(bot))
-    assert any(item['callback_data'].endswith(':cancel_login') for item in buttons(bot))
+    current = LoginSession('current', key, 200, 'qr')
+    bot.login.sessions[current.id] = current
+    monkeypatch.setattr(bot.adapter, 'begin_dedicated_login', lambda *_a: pytest.fail('unexpected Chrome launch'))
+    bot.process_update(callback(200, f'p:{profile_token(key)}:login'))
+    assert not current.stop.is_set()
+    assert 'Вход уже начат' in bot.api.messages[-1][1]
+
+
+@pytest.mark.parametrize('operation', ['login', 'verify', 'cancel_login', 'cancel_qr'])
+@pytest.mark.parametrize('change', ['transfer', 'deleted', 'demoted'])
+def test_login_buttons_cannot_modify_a_profile_after_losing_access(bot, monkeypatch, operation, change):
+    key = owned_key(bot, 200)
+    actor = 100 if change == 'demoted' else 200
+    session = LoginSession('current', key, 200, 'qr')
+    if operation == 'login':
+        command = f'p:{profile_token(key)}:login'
+    else:
+        if operation == 'cancel_qr':
+            bot.login.sessions[session.id] = session
+            show_pending_login(bot, key, flow='telegram', id=session.id)
+        else:
+            show_pending_login(bot, key, mode='active')
+        command = button_data(bot, ':verify:' if operation == 'verify' else ':cancel_login:')
+    original = bot._login_attempt
+    changed = []
+
+    def read_attempt(profile):
+        attempt = original(profile)
+        change_profile_access(bot, profile, change)
+        changed.append(profile)
+        return attempt
+
+    monkeypatch.setattr(bot, '_login_attempt', read_attempt)
+    calls = []
+    for action in ('begin_dedicated_login', 'finish_dedicated_login', 'cancel_dedicated_login'):
+        monkeypatch.setattr(bot.adapter, action, lambda profile, **_kw: calls.append(profile) or {})
+    bot.process_update(callback(actor, command))
+    assert changed == [key]
+    assert not calls and not session.stop.is_set()
+
+
+def test_cancel_interrupted_telegram_login_after_bot_restart(bot, monkeypatch):
+    key = owned_key(bot, 200)
+    pending = show_pending_login(bot, key, mode='staged', flow='telegram', id='abandoned')
+    monkeypatch.setattr('yara_app.project_adapter.chrome_profile_running', lambda _p: False)
+    command = button_data(bot, ':cancel_login:')
+    bot.process_update(callback(200, command))
+    assert not pending.exists()
+    bot.process_update(callback(200, command))
+    assert 'устарела' in bot.api.messages[-1][1]
+
+
+def test_pending_login_has_clear_finish_and_cancel_buttons(bot):
+    key = owned_key(bot, 200)
+    pending = show_pending_login(bot, key)
+    _, revision = read_login_attempt(pending)
+    for operation in ('verify', 'cancel_login'):
+        command = button_data(bot, f':{operation}:')
+        assert command == f'p:{profile_token(key)}:{operation}:{revision}'
+        assert len(command.encode()) <= 64
+
+
+@pytest.mark.parametrize('operation', ['verify', 'cancel_login'])
+def test_stale_login_button_cannot_change_a_new_chrome_attempt(bot, monkeypatch, operation):
+    key = owned_key(bot, 200)
+    pending = show_pending_login(bot, key, mode='active', id='old')
+    command = button_data(bot, f':{operation}:')
+    for method in ('finish_dedicated_login', 'cancel_dedicated_login'):
+        monkeypatch.setattr(bot.adapter, method, lambda *_a, **_kw: pytest.fail('unexpected Chrome action'))
+    bot.process_update(callback(200, command.rsplit(':', 1)[0]))
+    assert 'устарела' in bot.api.messages[-1][1]
+    pending.write_text(json.dumps({'mode': 'active', 'id': 'new'}))
+    bot.process_update(callback(200, command))
+    assert 'устарела' in bot.api.messages[-1][1]
+    pending.unlink()
+    bot.process_update(callback(200, command))
+    assert 'устарела' in bot.api.messages[-1][1]
+
+
+@pytest.mark.parametrize('change', ['none', 'marker', 'session', 'during_cancel'])
+def test_login_panel_cancels_only_matching_telegram_session(bot, monkeypatch, change):
+    key = owned_key(bot, 200)
+    original = LoginSession('old', key, 200, 'qr')
+    replacement = LoginSession('new', key, 200, 'qr')
+    bot.login.sessions[original.id] = original
+    pending = show_pending_login(bot, key, flow='telegram', id=original.id)
+    command = button_data(bot, ':cancel_login:')
+    assert all(':verify' not in button['callback_data'] for button in buttons(bot))
+    monkeypatch.setattr(bot.adapter, 'cancel_dedicated_login', lambda *_a, **_kw: pytest.fail('Chrome action'))
+    if change == 'marker':
+        pending.write_text(json.dumps({'flow': 'telegram', 'id': replacement.id}))
+    elif change == 'session':
+        bot.login.sessions = {replacement.id: replacement}
+    elif change == 'during_cancel':
+        def replace_before_cancel(profile):
+            assert profile == key
+            bot.login.sessions = {replacement.id: replacement}
+            return original
+        monkeypatch.setattr(bot.login, 'for_profile', replace_before_cancel)
+    bot.process_update(callback(200, command))
+    assert not replacement.stop.is_set()
+    assert original.stop.is_set() == (change == 'none')
+    if change != 'none':
+        assert 'устарела' in bot.api.messages[-1][1]
 
 
 def test_many_profiles_and_recipients_are_reachable_through_pages(bot):
@@ -908,6 +1504,56 @@ def test_admin_stale_worker_button_does_not_change_any_run(bot, monkeypatch, ope
         worker.started_at = 2
     bot.process_update(callback(100, command))
     assert 'устарела' in bot.api.messages[-1][1]
+
+
+@pytest.mark.parametrize('admin', [False, True])
+def test_stop_rechecks_actor_rights_after_wait_for_worker(bot, monkeypatch, admin):
+    key = owned_key(bot, 200)
+    worker = WorkerStatus(running=True, pid=456, started_at=1)
+    setup = TelegramSetup(bot.adapter)
+    if admin:
+        setup.change_access(100, 200, 'admin')
+    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: worker)
+    monkeypatch.setattr(bot.adapter, '_running_worker_profile', lambda _status: key)
+    bot.process_update(callback(200, 'nav:control' if admin else 'nav:main'))
+    command = button_data(bot, ':stop:')
+    stopped = []
+    monkeypatch.setattr(bot.adapter, 'stop_profile_worker', lambda key: stopped.append(key) or worker)
+    monkeypatch.setattr(bot.adapter, 'stop_worker', lambda: stopped.append('all') or worker)
+
+    def wait_for_status(*_args):
+        setup.change_access(100, 200, 'user' if admin else 'revoke')
+        return worker
+
+    monkeypatch.setattr(bot.adapter, 'get_worker_status' if admin else 'get_profile_worker_status', wait_for_status)
+    bot.process_update(callback(200, command))
+    assert not stopped
+
+
+@pytest.mark.parametrize('change', ['transfer', 'delete'])
+def test_long_validation_does_not_show_panel_to_former_owner(bot, monkeypatch, change):
+    key = owned_key(bot, 200)
+    setup = TelegramSetup(bot.adapter)
+    monkeypatch.setattr(bot.adapter, 'get_telegram_bot_status', lambda: WorkerStatus(running=False, pid=None))
+
+    pending = show_pending_login(bot, key, mode='active')
+    command = button_data(bot, ':verify:')
+
+    def validate(profile, *, expected_revision):
+        assert expected_revision == read_login_attempt(pending)[1]
+        if change == 'transfer':
+            setup.save({'profile_owners': {**bot.settings.profile_owners, profile: [300]}})
+        else:
+            data = json.loads(bot.adapter.profiles_path.read_text())
+            del data[profile]
+            bot.adapter.profiles_path.write_text(json.dumps(data))
+        return {'verified': True, 'message': 'private result'}
+
+    monkeypatch.setattr(bot.adapter, 'finish_dedicated_login', validate)
+    bot.api.messages.clear()
+    bot.process_update(callback(200, command))
+    assert 'private result' not in str(bot.api.messages)
+    assert 'недоступен' in bot.api.messages[-1][1]
 
 
 def test_old_profile_stop_cannot_cancel_later_run_or_queue_entry(bot, monkeypatch):
@@ -1049,3 +1695,400 @@ def test_stop_button_after_quick_exit_only_edits_current_authorized_menu(bot, mo
         assert ('nav:control' if admin else f'p:{profile_token(key)}:open') in commands
     else:
         assert not edits
+
+
+@pytest.mark.parametrize('owners', [[], [300]])
+def test_previous_owner_cannot_reclaim_profile_by_message_or_start(bot, monkeypatch, owners):
+    adapter = bot.adapter
+    monkeypatch.setattr(adapter, 'get_telegram_bot_status', lambda: WorkerStatus(running=False, pid=None))
+    key = owned_key(bot, 200)
+    command = f'p:{profile_token(key)}:messages'
+    bot.process_update(callback(200, command))
+    assert 200 in bot.pending_profile_inputs
+    before = adapter.get_profile_messages(key)
+    profiles = adapter.profiles_path.read_bytes()
+    setup = TelegramSetup(adapter)
+    setup.save({'profile_owners': {**bot.settings.profile_owners, key: owners}})
+    bot.process_update(message(200, 'must not be saved', 'changed'))
+    assert adapter.get_profile_messages(key) == before
+    assert 200 not in bot.pending_profile_inputs
+    bot.process_update(message(200, '/start', 'changed'))
+    assert adapter.profiles_path.read_bytes() == profiles
+    assert bot.settings.profile_owners.get(key, []) == owners
+    bot.process_update(callback(200, command))
+    assert 200 not in bot.pending_profile_inputs
+    assert not bot._login_allowed(200, key)
+    with pytest.raises(PermissionError):
+        adapter.worker_queue().authorize(key, 200)
+    if owners:
+        bot.process_update(callback(300, command))
+        bot.process_update(message(300, 'new owner', 'bob'))
+        assert adapter.get_profile_messages(key)['text'] == 'new owner'
+
+
+@pytest.mark.parametrize('desktop', [False, True])
+def test_admin_can_reinvite_user_to_unassigned_personal_profile(bot, monkeypatch, desktop):
+    adapter = bot.adapter
+    setup = TelegramSetup(adapter)
+    monkeypatch.setattr(adapter, 'get_telegram_bot_status', lambda: WorkerStatus(running=False, pid=None))
+    key = add_recipient(bot, 200, 'kept_target')
+    setup.change_access(100, 200, 'revoke')
+    if desktop:
+        setup.save({'allowed_chat_ids': [200, 300]})
+    else:
+        setup.change_access(100, 200, 'user')
+    bot.process_update(message(200, '/start', 'alice'))
+    assert owned_key(bot, 200) == key
+    assert next(p for p in adapter.get_profiles() if p.key == key).raw['targets'][0]['name'] == 'kept_target'
+
+
+def test_revocation_discard_pending_input_and_other_admin_confirmation(bot):
+    key = owned_key(bot, 200)
+    before = bot.adapter.get_profile_messages(key)
+    bot.process_update(message(100, '/admin 300'))
+    bot.process_update(callback(300, 'access:role:200:admin'))
+    confirm = button_data(bot, 'access:confirm:')
+    bot.process_update(callback(200, f'p:{profile_token(key)}:messages'))
+    assert 200 in bot.pending_profile_inputs
+    bot.process_update(message(100, '/revoke 200'))
+    notice = bot.api.messages[-1][1].lower()
+    bot.process_update(callback(300, confirm))
+    assert 200 not in bot.settings.allowed_chat_ids
+    assert 'отозван' in notice
+    bot.process_update(message(100, '/user 200'))
+    bot.process_update(message(200, 'late message'))
+    assert bot.adapter.get_profile_messages(key) == before
+
+
+def test_add_existing_admin_shows_current_permissions_without_demoting(bot):
+    bot.process_update(message(100, '/admin 300'))
+    bot.process_update(callback(100, 'access:add'))
+    bot.process_update(message(100, '300'))
+    assert 'администратор' in bot.api.messages[-1][1].lower()
+    assert 100 not in bot.access_confirmations
+    assert bot._is_admin(300)
+
+
+def test_returning_user_cannot_reclaim_reassigned_profile(bot, monkeypatch):
+    setup = TelegramSetup(bot.adapter)
+    monkeypatch.setattr(bot.adapter, 'get_telegram_bot_status', lambda: WorkerStatus(running=False, pid=None))
+    key = owned_key(bot, 200)
+    setup.change_access(100, 200, 'revoke')
+    setup.save({'profile_owners': {key: [300]}})
+    setup.change_access(100, 200, 'user')
+    bot.process_update(message(200, '/start', 'alice'))
+    assert bot.settings.profile_owners[key] == [300]
+    assert 'администратору' in bot.api.messages[-1][1].lower()
+    assert key not in bot.api.messages[-1][1]
+    bot.process_update(message(200, '/status', 'alice'))
+    assert 'администратору' in bot.api.messages[-1][1].lower()
+
+
+@pytest.mark.parametrize('release', ['unassign', 'revoke', 'remove_from_desktop'])
+@pytest.mark.parametrize('desktop', [False, True])
+def test_former_creator_cannot_reclaim_released_profile_after_transfer(bot, monkeypatch, release, desktop):
+    app = bot.adapter
+    monkeypatch.setattr(app, 'get_telegram_bot_status', lambda: WorkerStatus(running=False, pid=None))
+    setup = TelegramSetup(app)
+    key = add_recipient(bot, 200, 'kept_target')
+    bob = owned_key(bot, 300)
+    before = app.profiles_path.read_bytes()
+    setup.change_access(100, 200, 'revoke')
+    setup.save({'profile_owners': {key: [300], bob: [300]}})
+    if release == 'unassign':
+        setup.save({'profile_owners': {bob: [300]}})
+    elif release == 'revoke':
+        setup.change_access(100, 300, 'revoke')
+    else:
+        setup.save({'allowed_chat_ids': [100]})
+    if desktop:
+        setup.save({'allowed_chat_ids': [100, 200, 300]})
+    else:
+        setup.change_access(100, 200, 'user')
+        setup.change_access(100, 300, 'user')
+    bot.process_update(message(200, '/start', 'alice'))
+    assert not bot._can_access_profile(200, key)
+    assert bot._can_access_profile(100, key)
+    assert bot._can_access_profile(300, bob)
+    assert app.profiles_path.read_bytes() == before
+    setup.save({'profile_owners': {key: [200], bob: [300]}})
+    setup.change_access(100, 200, 'revoke')
+    setup.change_access(100, 200, 'user')
+    bot.process_update(message(200, '/start', 'alice'))
+    assert bot._can_access_profile(200, key)
+
+
+def test_reinviting_user_preserves_explicit_profile_removal(bot, monkeypatch):
+    app = bot.adapter
+    monkeypatch.setattr(app, 'get_telegram_bot_status', lambda: WorkerStatus(running=False, pid=None))
+    setup = TelegramSetup(app)
+    key = owned_key(bot, 200)
+    setup.save({'profile_owners': {**bot.settings.profile_owners, key: []}})
+    setup.change_access(100, 200, 'revoke')
+    setup.change_access(100, 200, 'user')
+    bot.process_update(message(200, '/start', 'alice'))
+    assert not bot._can_access_profile(200, key)
+
+
+@pytest.mark.parametrize('released', [False, True])
+def test_reinvitation_after_profile_case_change_cannot_claim_transferred_profile(bot, monkeypatch, released):
+    app = bot.adapter
+    setup = TelegramSetup(app)
+    monkeypatch.setattr(app, 'get_telegram_bot_status', lambda: WorkerStatus(running=False, pid=None))
+    key = owned_key(bot, 200)
+    bob = owned_key(bot, 300)
+    setup.change_access(100, 200, 'revoke')
+    setup.save({'profile_owners': {key: [300], bob: [300]}})
+    if released:
+        setup.save({'profile_owners': {bob: [300]}})
+    raw = json.loads(app.profiles_path.read_text())
+    raw[key.upper()] = raw.pop(key)
+    app.profiles_path.write_text(json.dumps(raw))
+    setup.change_access(100, 200, 'user')
+    bot.process_update(message(200, '/start', 'ALICE'))
+    assert not bot._can_access_profile(200, key.upper())
+    assert bot._can_access_profile(300, bob)
+
+
+@pytest.mark.parametrize('desktop', [False, True])
+def test_removing_current_owner_does_not_restore_stale_creator_grant(bot, monkeypatch, desktop):
+    app = bot.adapter
+    setup = TelegramSetup(app)
+    monkeypatch.setattr(app, 'get_telegram_bot_status', lambda: WorkerStatus(running=False, pid=None))
+    key = owned_key(bot, 200)
+    config = json.loads(app.telegram_config_path.read_text())
+    config['allowed_chat_ids'].remove(200)
+    config['profile_owners'][key] = '200, 300'
+    app.telegram_config_path.write_text(json.dumps(config))
+    if desktop:
+        setup.save({'allowed_chat_ids': [100]})
+    else:
+        setup.change_access(100, 300, 'revoke')
+    setup.change_access(100, 200, 'user')
+    bot.process_update(message(200, '/start', 'alice'))
+    assert not bot._can_access_profile(200, key)
+
+
+def test_old_string_owner_mapping_consistent_across_menu_login_and_queue(bot):
+    adapter = bot.adapter
+    key = owned_key(bot, 200)
+    config = json.loads(adapter.telegram_config_path.read_text())
+    config['profile_owners'][key] = '200'
+    adapter.telegram_config_path.write_text(json.dumps(config))
+    bot.process_update(callback(200, f'p:{profile_token(key)}:open'))
+    assert bot._can_access_profile(200, key)
+    assert bot._login_allowed(200, key)
+    adapter.worker_queue().authorize(key, 200)
+
+
+@pytest.mark.parametrize('desktop', [False, True])
+def test_invitation_does_not_restore_stale_assignment_to_someone_elses_profile(bot, monkeypatch, desktop):
+    adapter = bot.adapter
+    mine, foreign = owned_key(bot, 200), owned_key(bot, 300)
+    config = json.loads(adapter.telegram_config_path.read_text())
+    config['allowed_chat_ids'].remove(200)
+    config['profile_owners'][foreign] = '200, 300'
+    adapter.telegram_config_path.write_text(json.dumps(config))
+    setup = TelegramSetup(adapter)
+    if desktop:
+        monkeypatch.setattr(adapter, 'get_telegram_bot_status', lambda: WorkerStatus(running=False, pid=None))
+        setup.save({'allowed_chat_ids': [200, 300]})
+    else:
+        setup.change_access(100, 200, 'user')
+    bot.process_update(message(200, '/start', 'alice'))
+    assert bot.settings.profile_owners[foreign] == [300]
+    assert bot.settings.profile_owners[mine] == [200]
+    assert not bot._login_allowed(200, foreign)
+    with pytest.raises(PermissionError):
+        adapter.worker_queue().authorize(foreign, 200)
+
+
+def test_login_result_cannot_cross_a_bot_replacement(bot, monkeypatch):
+    key = owned_key(bot, 200)
+    session = SimpleNamespace(owner=200, stage='done', profile=key)
+    assert bot._login_allowed(200, key)
+    data = json.loads(bot.adapter.telegram_config_path.read_text())
+    data['token'] = 'test-replacement-token'
+    bot.adapter.telegram_config_path.write_text(json.dumps(data))
+    bot.api.messages.clear()
+    monkeypatch.setattr(TelegramSetup, '_call', lambda *_a, **_kw: pytest.fail('unexpected upload'))
+    assert not bot._login_allowed(200, key)
+    bot._login_event(session, 'private-login-result')
+    bot._login_event(session, 'private-login-result', photo='test-only')
+    assert not bot.api.messages
+
+
+@pytest.mark.parametrize('change', ['cancel', 'profile', 'shared', 'expired', 'other_user', 'text_input'])
+def test_return_to_shared_requires_current_consent(bot, change):
+    key = owned_key(bot, 200)
+    bot.adapter.save_profile_messages(key, 'Mine')
+    bot.adapter.save_message_pool_text_raw('Private pool text')
+    bot.process_update(callback(200, f'p:{profile_token(key)}:messages'))
+    bot.process_update(callback(200, button_data(bot, ':shared_messages:')))
+    apply = button_data(bot, ':shared_apply:')
+    assert 'Private pool text' not in bot.api.messages[-1][1]
+    assert 'удалён' in bot.api.messages[-1][1] and len(apply.encode()) <= 64
+    if change == 'cancel':
+        bot.process_update(callback(200, 'input:cancel'))
+    elif change == 'profile':
+        bot.adapter.save_profile_messages(key, 'Updated')
+    elif change == 'shared':
+        bot.adapter.save_message_pool_text_raw('Another pool')
+    elif change == 'expired':
+        bot.pending_profile_inputs[200]['created_at'] -= 601
+    elif change == 'text_input':
+        bot.process_update(message(200, 'Do not replace my text'))
+        assert bot.adapter.get_profile_messages(key)['text'] == 'Mine'
+        bot.process_update(callback(200, 'input:cancel'))
+    bot.process_update(callback(300 if change == 'other_user' else 200, apply))
+    assert bot.adapter.get_profile_messages(key)['text'] == ('Updated' if change == 'profile' else 'Mine')
+
+
+def test_unpause_from_control_rechecks_the_waiting_queue(bot, monkeypatch):
+    key = add_recipient(bot, 200, 'recipient')
+    profile = next(p for p in bot.adapter.get_profiles() if p.key == key)
+    queue = bot.adapter.worker_queue()
+    calls = []
+    monkeypatch.setattr(bot.adapter, 'resume_worker_queue', lambda: calls.append(True) or True)
+    bot.process_update(callback(100, 'act:pause:on'))
+    empty = button_data(bot, 'act:pause:off:')
+    queue.enqueue_locked(profile, requester=200)
+    bot.process_update(callback(100, 'nav:control'))
+    old = button_data(bot, 'act:pause:off:')
+    queue.cancel(key)
+    queue.enqueue_locked(profile, requester=200)
+    for command in [empty, old, 'act:pause:off']:
+        bot.process_update(callback(100, command))
+        assert not calls and bot.adapter.get_control_state()['paused']
+    bot.process_update(callback(100, 'nav:control'))
+    current = button_data(bot, 'act:pause:off:')
+    assert len(current.encode()) <= 64
+    bot.process_update(callback(100, current))
+    assert calls == [True] and not bot.adapter.get_control_state()['paused']
+
+
+@pytest.mark.parametrize('admin', [True, False])
+def test_stop_rejects_reused_pid_without_launch_time(bot, monkeypatch, admin):
+    import hashlib
+
+    key = add_recipient(bot, 200, 'recipient')
+    bot.adapter.set_active_profile_key(key)
+    worker = WorkerStatus(running=True, pid=456, started_at=None)
+    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: worker)
+    monkeypatch.setattr(bot.adapter, '_running_worker_profile', lambda _status: key)
+    calls = []
+    monkeypatch.setattr(bot.adapter, 'stop_worker', lambda: calls.append('all') or worker)
+    monkeypatch.setattr(bot.adapter, 'stop_profile_worker', lambda *_: calls.append('profile') or worker)
+    chat_id = 100 if admin else 200
+    # A previous version offered this button even when the start time was missing.
+    old = hashlib.sha256(repr((456, None)).encode()).hexdigest()[:16]
+    prefix = 'act:worker:' if admin else f'p:{profile_token(key)}:'
+    bot.process_update(callback(chat_id, prefix + 'stop:' + old))
+    assert not calls
+    bot.process_update(callback(chat_id, 'nav:control' if admin else 'nav:main'))
+    assert 'время запуска' in bot.api.messages[-1][1].lower()
+    assert not any(':stop:' in b['callback_data'] or ':restart:' in b['callback_data'] for b in buttons(bot))
+
+
+def test_admin_sees_recovery_reason_before_unpausing(bot):
+    add_recipient(bot, 200, 'recipient')
+    bot.process_update(callback(100, 'act:pause:on'))
+    old = button_data(bot, 'act:pause:off:')
+    bot.adapter.control_state_path.unlink()
+    bot.process_update(callback(100, old))
+    assert bot.adapter.get_control_state()['paused']
+    bot.process_update(callback(100, 'nav:control'))
+    text = bot.api.messages[-1][1]
+    assert 'Прежние настройки' in text and 'профиль расписания' in text
+    assert 'Режим: проверка' in text
+    assert not any(b['callback_data'].startswith('act:worker:') for b in buttons(bot))
+    current = button_data(bot, 'act:pause:off:')
+    assert current != old and len(current.encode()) <= 64
+    bot.process_update(callback(100, current))
+    state = bot.adapter.get_control_state()
+    assert state['dry_run'] and not state['paused'] and not state.get('settings_recovered_at')
+
+
+@pytest.mark.parametrize('change', ['revoke', 'transfer'])
+def test_profile_list_repair_keeps_current_telegram_access(bot, change):
+    from yara_app.project_adapter import DamagedSettings
+
+    app = bot.adapter
+    key = add_recipient(bot, 200, 'recipient')
+    app.create_auth_backup(key)
+    setup = TelegramSetup(app)
+    if change == 'revoke':
+        setup.change_access(100, 200, 'revoke')
+    else:
+        setup.save({'profile_owners': {**bot.settings.profile_owners, key: [300]}})
+    current = app.telegram_config_path.read_bytes()
+    app.profiles_path.write_text('{private-marker')
+    with pytest.raises(DamagedSettings) as failure:
+        app.ensure_runtime_files()
+    choice, = app.backups.profile_recovery_choices()
+    app.recover_damaged_settings(failure.value.revision, profile_copy=choice['id'])
+    assert app.telegram_config_path.read_bytes() == current
+    assert app.get_control_state()['dry_run'] and app.get_control_state()['paused']
+    bot.process_update(callback(200, f'p:{profile_token(key)}:open'))
+    assert not bot._can_access_profile(200, key)
+    assert bot._can_access_profile(100, key)
+    assert bot._can_access_profile(300, key) is (change == 'transfer')
+
+
+@pytest.mark.parametrize('release_after_repair', [False, True])
+def test_profile_list_repair_does_not_restore_former_creator_on_reinvite(bot, monkeypatch, release_after_repair):
+    from yara_app.project_adapter import DamagedSettings
+
+    app = bot.adapter
+    monkeypatch.setattr(app, 'get_telegram_bot_status', lambda: WorkerStatus(running=False, pid=None))
+    key = add_recipient(bot, 200, 'kept_target')
+    bob = owned_key(bot, 300)
+    app.create_auth_backup(key)
+    setup = TelegramSetup(app)
+    setup.change_access(100, 200, 'revoke')
+    setup.save({'profile_owners': {key: [300], bob: [300]}})
+    if not release_after_repair:
+        setup.save({'profile_owners': {bob: [300]}})
+    app.profiles_path.write_bytes(b'{damaged')
+    with pytest.raises(DamagedSettings) as failure:
+        app.ensure_runtime_files()
+    choice, = app.backups.profile_recovery_choices()
+    app.recover_damaged_settings(failure.value.revision, profile_copy=choice['id'])
+    if release_after_repair:
+        setup.save({'profile_owners': {bob: [300]}})
+    setup.change_access(100, 200, 'user')
+    before = app.profiles_path.read_bytes()
+    for nick in ('alice', 'ALICE'):
+        bot.process_update(message(200, '/start', nick))
+        assert not bot._can_access_profile(200, key)
+        assert app.profiles_path.read_bytes() == before
+    records = {p.key: p.raw['source'] for p in app.get_profiles()}
+    assert records[key]['targets'][0]['name'] == 'kept_target'
+    assert records[bob]['telegram_owner_id'] == 300
+
+
+def test_telegram_creation_cannot_claim_folder_missing_from_old_profile_list(bot):
+    app = bot.adapter
+    key = owned_key(bot, 200)
+    home = app.base_dir / 'profiles' / key
+    home.mkdir(parents=True, exist_ok=True)
+    (home / 'marker').write_bytes(b'kept')
+    setup = TelegramSetup(app)
+    setup.change_access(100, 200, 'revoke')
+    app.profiles_path.write_text('{"default": []}')
+    setup.change_access(100, 200, 'user')
+    bot.process_update(message(200, '/start', 'alice'))
+    assert not bot._can_access_profile(200, key)
+    assert (home / 'marker').read_bytes() == b'kept'
+
+
+def test_telegram_creation_cannot_replace_damaged_profile_list(bot):
+    from yara_app.project_adapter import DamagedSettings
+
+    app = bot.adapter
+    current = app.telegram_config_path.read_bytes()
+    app.profiles_path.write_bytes(b'{damaged')
+    with pytest.raises(DamagedSettings):
+        TelegramSetup(app).ensure_user_profile(200, 'alice')
+    assert app.profiles_path.read_bytes() == b'{damaged'
+    assert app.telegram_config_path.read_bytes() == current

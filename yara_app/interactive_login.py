@@ -224,12 +224,16 @@ class InteractiveLogin:
             session.inbox.put_nowait((stage, text if stage == 'password' else text.strip()))
         return True
 
-    def cancel(self, owner: int) -> None:
-        session = self.current(owner)
-        if session:
+    def cancel(self, owner: int, *, expected_session: LoginSession | None = None) -> None:
+        with self.lock:
+            session = self.current(owner)
+            if expected_session is not None and session is not expected_session:
+                raise ValueError('Кнопка устарела. Откройте профиль заново.')
+            if not session:
+                return
             session.stop.set()
-            if session.thread and session.thread is not threading.current_thread():
-                session.thread.join(timeout=5)
+        if session.thread and session.thread is not threading.current_thread():
+            session.thread.join(timeout=5)
 
     def close(self) -> None:
         with self.lock:

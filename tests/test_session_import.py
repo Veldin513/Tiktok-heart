@@ -103,7 +103,7 @@ def test_verified_session_promotes_with_backup_and_clears_pause(tmp_path, monkey
 def test_busy_worker_rejects_before_browser_launch(tmp_path, monkeypatch):
     adapter, old, pause = adapter_fixture(tmp_path, monkeypatch)
     monkeypatch.setattr(adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=123))
-    with pytest.raises(RuntimeError, match='worker'):
+    with pytest.raises(RuntimeError, match='Дождитесь окончания отправки или проверки'):
         adapter.import_chrome_request(request_text=REQUEST, bot_profile_key='main')
     assert (old / 'old-session').exists() and pause.exists()
 

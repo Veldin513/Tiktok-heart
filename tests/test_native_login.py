@@ -10,7 +10,13 @@ from types import SimpleNamespace
 import pytest
 
 from yara_app.auth_flow import _launch_persistent_chromium
-from yara_app.native_login import LOGIN_PENDING, browser_lease, mark_google_chrome, uses_google_chrome
+from yara_app.native_login import (
+    LOGIN_PENDING,
+    browser_lease,
+    mark_google_chrome,
+    read_login_attempt,
+    uses_google_chrome,
+)
 from yara_app.project_adapter import ProjectAdapter, WorkerStatus
 
 
@@ -59,7 +65,7 @@ def test_failed_verification_or_open_chrome_never_replaces_profile(setup_login, 
     monkeypatch.setattr('yara_app.project_adapter.verify_chrome_session', lambda path: checked.append(path))
     monkeypatch.setattr('yara_app.project_adapter.chrome_profile_running', lambda _path: True)
     with pytest.raises(RuntimeError, match='Закройте'):
-        adapter.finish_dedicated_login('main')
+        adapter.finish_dedicated_login('main', expected_revision=read_login_attempt(active.parent / LOGIN_PENDING)[1])
     assert not checked
     monkeypatch.setattr('yara_app.project_adapter.chrome_profile_running', lambda _path: False)
 
@@ -68,7 +74,7 @@ def test_failed_verification_or_open_chrome_never_replaces_profile(setup_login, 
 
     monkeypatch.setattr('yara_app.project_adapter.verify_chrome_session', fail)
     with pytest.raises(RuntimeError, match='not verified'):
-        adapter.finish_dedicated_login('main')
+        adapter.finish_dedicated_login('main', expected_revision=read_login_attempt(active.parent / LOGIN_PENDING)[1])
     assert (active / 'old-session').exists() and (state / 'auth_backoff.json').exists()
     assert (active.parent / LOGIN_PENDING).exists()
 
@@ -77,7 +83,7 @@ def test_verified_login_promotes_then_reauthentication_reuses_profile(setup_logi
     adapter, active, state, calls = setup_login
     adapter.begin_dedicated_login('main')
     monkeypatch.setattr('yara_app.project_adapter.verify_chrome_session', lambda _path: None)
-    result = adapter.finish_dedicated_login('main')
+    result = adapter.finish_dedicated_login('main', expected_revision=read_login_attempt(active.parent / LOGIN_PENDING)[1])
     assert result['verified'] and uses_google_chrome(active)
     assert (Path(result['backup']) / 'old-session').exists()
     assert not (state / 'session_import_required.json').exists()
@@ -91,7 +97,7 @@ def test_verified_login_promotes_then_reauthentication_reuses_profile(setup_logi
     cmd = next(call[1] for call in calls if call[0] == 'launch')
     assert f'--user-data-dir={active}' in cmd
     assert (active / 'device-storage').read_text() == 'same-device'
-    adapter.cancel_dedicated_login('main')
+    adapter.cancel_dedicated_login('main', expected_revision=read_login_attempt(active.parent / LOGIN_PENDING)[1])
     assert (state / 'session_import_required.json').exists()
 
 
@@ -101,9 +107,35 @@ def test_cancel_staged_login_preserves_previous_guards_and_no_relaunch(setup_log
     assert adapter.begin_dedicated_login('main')['already_open']
     assert not calls
     monkeypatch.setattr('yara_app.project_adapter.chrome_profile_running', lambda _path: False)
-    adapter.cancel_dedicated_login('main')
+    adapter.cancel_dedicated_login('main', expected_revision=read_login_attempt(active.parent / LOGIN_PENDING)[1])
     assert not (active.parent / LOGIN_PENDING).exists()
     assert (active / 'old-session').exists() and (state / 'session_import_required.json').exists()
+
+
+@pytest.mark.parametrize('action', ['finish_dedicated_login', 'cancel_dedicated_login'])
+def test_older_or_missing_login_revision_cannot_change_current_attempt(setup_login, monkeypatch, action):
+    adapter, active, state, _calls = setup_login
+    monkeypatch.setattr('yara_app.project_adapter.verify_chrome_session', lambda _p: pytest.fail('stale verification'))
+    pending = active.parent / LOGIN_PENDING
+    pending.write_text('{"mode":"staged"}')
+    previous = adapter.browser_profile_live_status('main')['manual_login_revision']
+    assert previous
+    adapter.begin_dedicated_login('main')
+    current = adapter.browser_profile_live_status('main')['manual_login_revision']
+    assert current and current != previous
+    for stale in (previous, ''):
+        with pytest.raises(ValueError, match='устарела'):
+            getattr(adapter, action)('main', expected_revision=stale)
+        assert current == read_login_attempt(pending)[1]
+    monkeypatch.setattr('yara_app.project_adapter.chrome_profile_running', lambda _p: True)
+    assert adapter.begin_dedicated_login('main')['already_open']
+    assert current == read_login_attempt(pending)[1]
+    monkeypatch.setattr('yara_app.project_adapter.chrome_profile_running', lambda _p: False)
+    adapter.cancel_dedicated_login('main', expected_revision=current)
+    assert (state / 'auth_backoff.json').exists()
+    assert not adapter.browser_profile_live_status('main')['manual_login_revision']
+    with pytest.raises(ValueError, match='устарела'):
+        getattr(adapter, action)('main', expected_revision=current)
 
 
 def test_lease_blocks_parallel_browser_mutations_and_is_released(setup_login):
@@ -142,7 +174,7 @@ def test_browser_lease_is_released_by_os_after_process_crash(tmp_path):
 def test_busy_worker_prevents_manual_login(setup_login, monkeypatch):
     adapter, active, _state, calls = setup_login
     monkeypatch.setattr(adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=123))
-    with pytest.raises(RuntimeError, match='worker'):
+    with pytest.raises(RuntimeError, match='Дождитесь окончания отправки или проверки'):
         adapter.begin_dedicated_login('main')
     assert not calls and not (active.parent / LOGIN_PENDING).exists()
 
@@ -211,6 +243,12 @@ def test_dedicated_profile_compaction_preserves_site_state(setup_login):
         path.write_bytes(b'synthetic-persistent-state')
     before = (active / 'Default/Network/Cookies').read_bytes()
     adapter.compact_browser_profile('main')
+    log = (adapter._bot_profile_root('main') / 'logs/auth_debug.log').read_text('utf8')
+    assert log.count('Кэш браузера очищен.') == 1 and 'Восстановление из резервной копии' not in log
+    with pytest.raises(RuntimeError), browser_lease(active.parent):
+        adapter.compact_browser_profile('main')
+    log = (adapter._bot_profile_root('main') / 'logs/auth_debug.log').read_text('utf8')
+    assert log.count('Не удалось очистить кэш браузера') == 1 and 'восстановить копию' not in log
     assert not (active / 'Default/Cache').exists()
     assert (active / 'Default/Service Worker/db').exists()
     assert (active / 'Default/IndexedDB/https_other_0/db').exists()

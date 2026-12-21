@@ -6,8 +6,12 @@ import logging
 import re
 import time
 import unicodedata
-from collections.abc import Iterable
-from contextlib import suppress
+from collections.abc import Callable, Iterable
+from contextlib import contextmanager, suppress
+from urllib.parse import urlsplit
+
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 from yara_app.auth_flow import explicitly_logged_out
 from yara_app.delivery import (
@@ -133,7 +137,7 @@ def dismiss_chat_notice(page) -> None:
                 close.click(timeout=1500)
                 overlay.wait_for(state='hidden', timeout=2000)
                 closed = True
-                logger.info('Информационное окно TikTok закрыто кнопкой закрытия.')
+                logger.debug('Информационное окно TikTok закрыто кнопкой закрытия.')
                 break
             except Exception:
                 continue
@@ -204,7 +208,7 @@ def _open_modern_chat(page, target_name: str, profile_url: str | None) -> bool |
     if not _chat_profile_verified(page, profile_url):
         logger.warning('Открытый чат не совпал с @username адресата. Отправка через список отменена.')
         return False
-    logger.info('✅ Чат открыт через список сообщений; адресат проверен.')
+    logger.debug('✅ Чат открыт через список сообщений; адресат проверен.')
     return True
 
 
@@ -245,32 +249,12 @@ def _open_chat_by_strict_list(page, target_name: str) -> bool:
     Also tries scrolling the inbox list to reveal virtualised rows that
     are not yet in the DOM (TikTok uses a windowed list).
     """
-    try:
-        page.locator(INBOX_ITEM_SELECTOR).first.wait_for(state='attached', timeout=5000)
-    except Exception:
-        return False
-
-    def _any_match(candidate_text: str) -> bool:
-        return _names_match(target_name, candidate_text)
-
-    def _scan_current_rows() -> bool:
-        for locator in _iter_inbox_items(page, visible_first=True):
-            try:
-                candidate_text = locator.inner_text()
-            except Exception:
-                continue
-            if _item_is_activity(candidate_text):
-                continue
-            if not _any_match(candidate_text):
-                continue
-            _dom_click(locator)
-            if _wait_for_editor(page, 2500):
-                return True
+    if not _inbox_items_attached(page, timeout_ms=5000):
         return False
 
     # First pass on current rows
-    if _scan_current_rows():
-        logger.info('✅ Чат найден в списке (строгий скан, 1-й проход)!')
+    if _open_chat_from_inbox_items(page, target_name):
+        logger.debug('✅ Чат найден в списке (строгий скан, 1-й проход)!')
         return True
 
     # Try scrolling inbox to load more virtualised rows (up to 3 scroll attempts)
@@ -281,8 +265,8 @@ def _open_chat_by_strict_list(page, target_name: str) -> bool:
             try:
                 inbox_list.evaluate('el => el.scrollBy(0, 400)')
                 _soft_wait(page, 400)
-                if _scan_current_rows():
-                    logger.info('✅ Чат найден в списке после прокрутки!')
+                if _open_chat_from_inbox_items(page, target_name):
+                    logger.debug('✅ Чат найден в списке после прокрутки!')
                     return True
             except Exception:
                 break
@@ -292,12 +276,12 @@ def _open_chat_by_strict_list(page, target_name: str) -> bool:
     return False
 
 
-def _open_chat_from_inbox_items(page, target_name: str, *, visible: bool) -> bool:
-    """Try inbox rows with the requested visibility without changing click logic."""
+def _open_chat_from_inbox_items(page, target_name: str, *, visible: bool | None = None) -> bool:
+    """Without a filter, scan all rows in visible-first order after scrolling."""
 
-    for locator in _iter_inbox_items(page, visible_first=visible):
+    for locator in _iter_inbox_items(page, visible_first=visible is not False):
         try:
-            if locator.is_visible() != visible:
+            if visible is not None and locator.is_visible() != visible:
                 continue
             candidate_text = locator.inner_text()
         except Exception:
@@ -345,7 +329,7 @@ def _ensure_messages_tab(page) -> None:
             if el.is_visible():
                 _dom_click(el)
                 _soft_wait(page, 600)
-                logger.info('Messages tab clicked via %s', sel)
+                logger.debug('Messages tab clicked via %s', sel)
                 return
         except Exception:
             continue
@@ -378,7 +362,7 @@ def _ensure_messages_tab(page) -> None:
         """)
         if js_result and js_result.startswith('clicked:'):
             _soft_wait(page, 700)
-            logger.info('Messages tab clicked via JS: %s', js_result)
+            logger.debug('Messages tab clicked via JS: %s', js_result)
             return
     except Exception:
         pass
@@ -390,10 +374,106 @@ def _ensure_messages_tab(page) -> None:
             el.wait_for(state='visible', timeout=1000)
             _dom_click(el)
             _soft_wait(page, 600)
-            logger.info('Messages tab clicked via text "%s"', text_frag)
+            logger.debug('Messages tab clicked via text "%s"', text_frag)
             return
         except Exception:
             continue
+
+
+class InboxUnavailable(RuntimeError):
+    """The inbox or the conversation could not be refreshed before submission."""
+
+
+_REFRESH_FAILED = 'Не удалось обновить сообщения TikTok. Проверьте соединение и повторите позже.'
+_CHAT_READ = re.compile(r'/(?:messages?|conversations?)/(?:list|history|sync|refresh)/?$', re.I)
+
+
+def require_inbox_available(page) -> None:
+    evaluate = getattr(page, 'evaluate', None)
+    if not callable(evaluate):
+        return
+    # Inspect only visible status notices, never ordinary chat text or the draft.
+    problem = evaluate(r"""() => {
+        if (!navigator.onLine) return 'offline';
+        const scope = '[data-e2e="dm-new-chatbox"]';
+        const notices = document.querySelectorAll(scope + ' :is([role="alert"], [role="status"])');
+        for (const node of notices) {
+            if (node.closest('[contenteditable], [role="log"], [aria-hidden="true"], [data-e2e="dm-new-conversation-item"]') ||
+                !node.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) continue;
+            const text = node.innerText.trim();
+            if (/^(?:failed to (?:load|refresh) messages|could not load messages|network error|не удалось (?:загрузить|обновить) сообщения|ошибка сети)(?:[.!]|$)/i.test(text)) return 'refresh';
+        }
+        return '';
+    }""")
+    if problem == 'offline':
+        raise InboxUnavailable('Нет подключения к сети. Сообщения TikTok недоступны. Повторите после восстановления связи.')
+    if problem == 'refresh':
+        raise InboxUnavailable(_REFRESH_FAILED)
+
+
+@contextmanager
+def watch_chat_updates(page):
+    """Observe only inbox reads begun for this recipient. Do not retry or inspect payloads."""
+    if not callable(getattr(page, 'on', None)):
+        yield lambda *, wait=False: None
+        return
+    inbox = urlsplit(MESSAGES_URL)
+    pending = set()
+    error = None
+
+    def started(request):
+        if request.resource_type in ('fetch', 'xhr'):
+            url = urlsplit(request.url.partition('?')[0])
+            if url.netloc == inbox.netloc and url.scheme == inbox.scheme and _CHAT_READ.search(url.path):
+                pending.add(request)
+
+    def answered(response):
+        nonlocal error
+        if response.request in pending and response.status >= 400:
+            error = f'Не удалось обновить сообщения TikTok (HTTP {response.status}). Повторите позже.'
+
+    def failed(request):
+        nonlocal error
+        if request in pending:
+            pending.discard(request)
+            if request.failure != 'net::ERR_ABORTED':
+                error = _REFRESH_FAILED
+
+    def finished(request):
+        pending.discard(request)
+
+    def check(*, wait=False):
+        if error:
+            raise InboxUnavailable(error)
+        if not wait or not pending:
+            return
+        # A cached editor can appear while its conversation is still loading.
+        with suppress(PlaywrightTimeout):
+            page.wait_for_event('requestfinished', predicate=lambda _: not pending or bool(error), timeout=2000)
+        require_inbox_available(page)
+        if error:
+            raise InboxUnavailable(error)
+        if pending:
+            raise InboxUnavailable('Не удалось дождаться обновления сообщений TikTok. Повторите проверку позже.')
+
+    events = (('request', started), ('response', answered), ('requestfailed', failed), ('requestfinished', finished))
+    try:
+        for name, listener in events:
+            page.on(name, listener)
+        yield check
+    finally:
+        for name, listener in events:
+            with suppress(PlaywrightError):
+                page.remove_listener(name, listener)
+
+
+def goto_inbox(page, **options) -> None:
+    try:
+        response = page.goto(MESSAGES_URL, wait_until='domcontentloaded', **options)
+    except (OSError, PlaywrightError):
+        raise InboxUnavailable('Не удалось открыть сообщения TikTok. Проверьте соединение и повторите позже.') from None
+    if response is not None and response.status >= 400:
+        raise InboxUnavailable(f'Раздел сообщений TikTok недоступен (HTTP {response.status}). Повторите позже.')
 
 
 def open_messages(page) -> None:
@@ -403,7 +483,7 @@ def open_messages(page) -> None:
     We navigate there, wait for the page to fully settle, then switch
     to the DM sub-tab if needed.
     """
-    page.goto(MESSAGES_URL, wait_until='domcontentloaded')
+    goto_inbox(page)
     _soft_wait(page, 700)  # let the page fully render before probing tabs
 
     # Modern DMs coexist with hidden legacy notification rows. Do not mistake
@@ -425,7 +505,7 @@ def open_messages(page) -> None:
     try:
         first_text = page.locator(INBOX_ITEM_SELECTOR).first.inner_text()
         if _item_is_activity(first_text):
-            logger.info('Activity tab detected — switching to Messages.')
+            logger.debug('Activity tab detected — switching to Messages.')
             _ensure_messages_tab(page)
             # Give the DM list time to load after tab switch
             _soft_wait(page, 500)
@@ -475,7 +555,7 @@ def open_chat_by_list(page, target_name: str, profile_url: str | None = None) ->
     name_nfkc = _ud.normalize('NFKC', target_name)
 
     _soft_wait(page, 350)
-    logger.info('Ищу %s в списке слева...', target_name)
+    logger.debug('Ищу %s в списке слева...', target_name)
 
     # Preserve the old text-node click, including decorated nicknames. In the
     # new layout restrict it to nickname nodes so message previews/notifications
@@ -494,7 +574,7 @@ def open_chat_by_list(page, target_name: str, profile_url: str | None = None) ->
             loc = _name_locator(_name).filter(visible=True)
             if _try_open_locator(loc, page, wait_timeout_ms=1500, editor_timeout_ms=3000,
                                  profile_url=profile_url, unique=modern_layout):
-                logger.info('✅ Чат найден в списке (visible exact, вариант «%s»)!', _name)
+                logger.debug('✅ Чат найден в списке (visible exact, вариант «%s»)!', _name)
                 return True
         except SendNotAttempted:
             raise
@@ -507,7 +587,7 @@ def open_chat_by_list(page, target_name: str, profile_url: str | None = None) ->
             loc = _name_locator(_name)
             if _try_open_locator(loc, page, wait_timeout_ms=1500, editor_timeout_ms=2500,
                                  profile_url=profile_url, unique=modern_layout):
-                logger.info('✅ Чат найден в списке (broad, вариант «%s»)!', _name)
+                logger.debug('✅ Чат найден в списке (broad, вариант «%s»)!', _name)
                 return True
         except SendNotAttempted:
             raise
@@ -527,26 +607,26 @@ def open_chat_by_list(page, target_name: str, profile_url: str | None = None) ->
     # still works.
     if _inbox_items_attached(page):
         if _open_chat_from_inbox_items(page, target_name, visible=True):
-            logger.info('✅ Чат найден в списке (DOM visible)!')
+            logger.debug('✅ Чат найден в списке (DOM visible)!')
             return True
         if _open_chat_from_inbox_items(page, target_name, visible=False):
-            logger.info('✅ Чат найден в списке (DOM hidden)!')
+            logger.debug('✅ Чат найден в списке (DOM hidden)!')
             return True
 
         # Step 5: strict normalised fallback (with ASCII slug matching)
         if _open_chat_by_strict_list(page, target_name):
             return True
     else:
-        logger.info('Inbox data-e2e rows are not attached; profile fallback is allowed only after name lookup failed.')
+        logger.debug('Inbox data-e2e rows are not attached; profile fallback is allowed only after name lookup failed.')
 
-    logger.info('План А не сработал. Использую план Б: прямой переход...')
+    logger.debug('План А не сработал. Использую план Б: прямой переход...')
     return False
 
 
 def open_chat_by_profile(page, profile_url: str) -> bool:
     final_url = profile_url if profile_url.startswith('http') else f'https://www.tiktok.com/{profile_url}'
     page.goto(final_url, wait_until='domcontentloaded')
-    logger.info("Ищу кнопку 'Сообщение' в профиле...")
+    logger.debug("Ищу кнопку 'Сообщение' в профиле...")
     opened = False
     for selector in ('[data-e2e="message-button"]', 'button[data-e2e*="message"]'):
         try:
@@ -574,56 +654,78 @@ def open_chat_by_profile(page, profile_url: str) -> bool:
     if not _wait_for_chat_after_profile_click(page):
         raise RuntimeError('Profile message button was clicked, but chat editor did not become ready.')
     dismiss_chat_notice(page)
-    logger.info('✅ Успешно вошли в чат через профиль!')
+    logger.debug('✅ Успешно вошли в чат через профиль!')
     return True
 
 
-def send_message(page, text: str, *, confirmation_timeout_ms: int = 15000) -> SendReceipt:
-    tracker = attach_delivery_tracker(page)
-    logger.info('Ожидание поля ввода...')
-    input_box = page.locator(EDITOR_SELECTOR)
-    input_box.wait_for(state='visible', timeout=15000)
-    dismiss_chat_notice(page)
-    if input_box.inner_text(timeout=2000).strip():
-        raise SendNotAttempted('В поле ввода есть черновик. Отправка не выполнялась.')
+def send_message(
+    page, text: str, before_submit: Callable[[], None] | None = None, *, confirmation_timeout_ms: int = 15000,
+) -> SendReceipt:
+    failure = None
+    typed = submitted = False
     try:
-        input_box.click(timeout=5000)
-    except Exception:
-        raise SendNotAttempted('Поле ввода TikTok недоступно или перекрыто. Отправка не начиналась.') from None
-    page.keyboard.insert_text(text)
-    if input_box.inner_text(timeout=2000).strip() != text.strip():
-        raise SendNotAttempted('Текст не появился в поле ввода. Отправка не выполнялась.')
-    tracker.begin(text)
-    try:
+        tracker = attach_delivery_tracker(page)
+        logger.debug('Ожидание поля ввода...')
+        input_box = page.locator(EDITOR_SELECTOR)
+        input_box.wait_for(state='visible', timeout=15000)
+        dismiss_chat_notice(page)
+        if input_box.inner_text(timeout=2000).strip():
+            raise SendNotAttempted('В поле ввода есть черновик. Отправка не выполнялась.')
+        try:
+            input_box.click(timeout=5000)
+        except Exception:
+            raise SendNotAttempted('Поле ввода TikTok недоступно или перекрыто. Отправка не начиналась.') from None
+        typed = True
+        page.keyboard.insert_text(text)
+        if input_box.inner_text(timeout=2000).strip() != text.strip():
+            raise SendNotAttempted('Текст не появился в поле ввода. Отправка не выполнялась.')
         send_button = page.locator('[data-e2e="message-send"]:visible').first
-        if send_button.count():
-            if not send_button.is_enabled():
-                raise SendNotAttempted('Кнопка отправки недоступна. Отправка не выполнялась.')
+        use_button = bool(send_button.count())
+        if use_button and not send_button.is_enabled():
+            raise SendNotAttempted('Кнопка отправки недоступна. Отправка не выполнялась.')
+        if before_submit is not None:
+            before_submit()
+        tracker.begin(text)
+        # A click/keypress can reach TikTok even if the browser disconnects during the call.
+        submitted = True
+        if use_button:
             send_button.click(timeout=3000)
         else:
             page.keyboard.press('Enter')
         deadline = time.monotonic() + confirmation_timeout_ms / 1000
-        while time.monotonic() < deadline:
-            if tracker.rejection:
-                raise DeliveryRejected(tracker.rejection)
-            if tracker.receipt is not None:
-                return tracker.receipt
+        # Browser callbacks can deliver the receipt during the final wait,
+        # during the logout check, or just before a disconnect. Allow the
+        # whole confirmation window for a fallback request after a refusal.
+        while tracker.receipt is None and time.monotonic() < deadline:
             if explicitly_logged_out(page):
-                raise DeliveryUnconfirmed('Вход потерян во время отправки. Приём сообщения не подтверждён.')
+                failure = 'Вход потерян во время отправки. Приём сообщения не подтверждён.'
+                break
             page.wait_for_timeout(200)
-        raise DeliveryUnconfirmed('TikTok не подтвердил приём сообщения. Результат неизвестен; успех не записан.')
-    except (DeliveryUnconfirmed, DeliveryRejected, SendNotAttempted):
+    except SendNotAttempted:
         raise
-    except Exception:
-        raise DeliveryUnconfirmed('Не удалось проверить результат отправки; успех не записан.') from None
+    except Exception as exc:
+        if not submitted:
+            if isinstance(exc, InboxUnavailable):
+                raise
+            raise SendNotAttempted('Не удалось подготовить сообщение. Отправка не начиналась.') from None
+        failure = 'Не удалось проверить результат отправки. Проверьте чат TikTok.'
     finally:
-        if tracker.receipt is None:
+        if typed and (not submitted or tracker.receipt is None):
             # Remove only the exact text this attempt put into an initially
             # empty composer. Do not erase a different/user-authored draft.
             with suppress(Exception):
                 if input_box.inner_text(timeout=1000).strip() == text.strip():
-                    input_box.fill('')
-        tracker.end()
+                    input_box.fill('', timeout=1000)
+        if submitted:
+            # Even clearing the composer pumps browser events. A retry or its
+            # acknowledgement can supersede an earlier refusal during that call.
+            receipt, rejection = tracker.receipt, tracker.rejection
+            tracker.end()
+    if receipt is not None:
+        return receipt
+    if not failure and rejection:
+        raise DeliveryRejected(rejection)
+    raise DeliveryUnconfirmed(failure or 'TikTok не подтвердил приём сообщения. Проверьте чат перед повтором.')
 
 
 __all__ = [

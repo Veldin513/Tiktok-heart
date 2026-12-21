@@ -100,11 +100,88 @@ def test_run_level_error_does_not_inflate_failed_recipient_count():
     assert 'Нужно снова войти' in text
 
 
+def test_inbox_failure_after_ack_is_explained_once_with_total_and_http_status():
+    summary = {'total_targets': 2, 'success_count': 1, 'failed_count': 1, 'results': [
+        {'target': 'alice', 'success': True, 'confirmation': 'server_ack'},
+        {'target': '__run__', 'success': False, 'reason': 'inbox_unavailable',
+         'error': 'Раздел сообщений TikTok недоступен (HTTP 503). Повторите позже.'}]}
+    text = report_text(summary, status='failed', reason='inbox_unavailable')
+    assert 'Отправлено не всё' in text
+    assert 'Подтверждено TikTok: 1 из 2' in text and 'Ошибок адресатов: 0' in text
+    assert text.count('Раздел сообщений TikTok недоступен') == 1
+    assert 'HTTP 503' in text and 'войти' not in text.lower()
+
+
+def test_report_keeps_unconfirmed_recipient_before_long_details_and_run_failure():
+    results = [{'target': f'chat-{i}', 'success': False, 'reason': 'chat_not_ready',
+                'error': 'Длинная ошибка ' * 120} for i in range(12)]
+    results.append({'target': 'alice', 'success': False, 'reason': 'delivery_unconfirmed'})
+    results.append({'target': '__run__', 'success': False, 'reason': 'inbox_unavailable',
+                    'error': 'Раздел сообщений TikTok недоступен (HTTP 429). Повторите позже.'})
+    text = report_text({'results': results, 'failed_count': 14}, status='failed', reason='inbox_unavailable')
+    assert text.startswith('⚠️ Результат отправки требует проверки')
+    assert 'alice' in text and 'проверьте чат' in text.lower() and 'повтор заблокирован' in text
+    assert 'HTTP 429' in text and 'Ошибок адресатов: 13' in text
+    assert len(text.encode('utf-16-le')) <= 8000
+
+
+def test_report_keeps_the_affected_recipient_when_local_confirmation_fails():
+    targets = [{'target': f'user-{i}', 'success': True, 'confirmation': 'server_ack'} for i in range(20)]
+    targets[-1]['reason'] = 'guard_write_failed'
+    text = report_text({'total_targets': 20, 'success_count': 20, 'results': targets}, status='success')
+    assert text.startswith('⚠️ TikTok подтвердил отправку')
+    assert '20 из 20' in text and 'user-19:' in text
+    assert text.count('Повтор заблокирован') == 1
+    assert 'user-18:' not in text
+
+
+def test_report_without_saved_receipts_warns_before_retry():
+    text = report_text({'success_count': 1, 'results': []}, status='success')
+    assert 'проверьте чат' in text.lower() and 'повтор' in text.lower()
+
+
 def test_report_uses_saved_dry_run_without_requiring_separate_flag():
     text = report_text({'dry_run': True, 'results': []}, status='skipped')
     assert 'Проверочный запуск' in text and 'отправка отключена' in text
     failed = report_text({'results': []}, status='failed', reason='offline', dry_run=True)
     assert 'Проверка не выполнена' in failed and 'отправка отключена' in failed
+
+
+def test_check_report_counts_verified_chats_and_preserves_cooldown_reason():
+    summary = {'total_targets': 2, 'skipped_count': 2, 'results': [
+        {'target': 'alice', 'reason': 'dry_run', 'skipped': True},
+        {'target': 'bob', 'reason': 'cooldown', 'skipped': True},
+    ]}
+    text = report_text(summary, status='skipped')
+    assert 'Проверено чатов: 1 из 2' in text and 'Подтверждено TikTok' not in text
+    assert 'bob: Ещё не прошла пауза' in text and 'Ошибок адресатов: 0' in text
+
+
+def test_check_report_keeps_target_and_run_errors_separate():
+    summary = {'total_targets': 2, 'dry_run': True, 'failed_count': 2, 'results': [
+        {'target': 'alice', 'reason': 'dry_run', 'skipped': True},
+        {'target': 'bob', 'reason': 'chat_not_ready', 'error': 'Нет чата'},
+        {'target': '__run__', 'reason': 'offline', 'error': 'Связь потеряна'},
+    ]}
+    text = report_text(summary, status='failed')
+    assert 'Проверено чатов: 1 из 2' in text and 'Ошибок адресатов: 1' in text
+    assert 'Причина (bob): Нет чата' in text and 'Причина: Связь потеряна' in text
+
+
+@pytest.mark.parametrize('results', [[], [{'target': '__run__', 'reason': 'dry_run'}]])
+def test_check_report_without_target_results_omits_unknown_count(results):
+    text = report_text({'total_targets': 2, 'skipped_count': 2, 'results': results},
+                       status='skipped', dry_run=True)
+    assert 'Проверено чатов' not in text and 'Подтверждено TikTok' not in text
+    assert 'отправка отключена' in text
+
+
+def test_check_report_never_counts_process_events_or_guesses_total():
+    text = report_text({'results': [
+        {'target': 'alice', 'reason': 'cooldown', 'skipped': True},
+        {'target': '__run__', 'reason': 'dry_run', 'skipped': True},
+    ]}, status='skipped', dry_run=True)
+    assert 'Проверено чатов: 0' in text.splitlines()
 
 
 @pytest.mark.parametrize('manual_bot_running', [False, True])
@@ -120,7 +197,7 @@ def test_report_is_one_shot_and_never_changes_manual_bot(tmp_path, monkeypatch, 
     monkeypatch.setattr(adapter, 'start_telegram_bot', lambda: pytest.fail('controller started'))
     monkeypatch.setattr(adapter, 'stop_telegram_bot', lambda: pytest.fail('manual controller stopped'))
     calls = []
-    monkeypatch.setattr(TelegramSetup, '_call', lambda self, method, payload: calls.append((method, payload)) or {'message_id': 1})
+    monkeypatch.setattr(TelegramSetup, '_call', lambda self, method, payload, token: calls.append((method, payload)) or {'message_id': 1})
     result = notify_worker_result(adapter, {'profile_name': 'test', 'results': []}, status='failed', reason='offline')
     assert result == {'ok': True, 'sent_count': 1, 'failed_count': 0}
     assert [method for method, _ in calls] == ['sendMessage']
@@ -132,7 +209,7 @@ def test_report_failure_does_not_raise_or_repeat_message(tmp_path, monkeypatch):
     config = tmp_path / 'telegram.json'
     config.write_text(json.dumps({'token': TOKEN, 'allowed_chat_ids': [123]}))
     calls = []
-    def fail(self, method, payload):
+    def fail(self, method, payload, token):
         calls.append(method)
         raise OSError('network unavailable')
     monkeypatch.setattr(TelegramSetup, '_call', fail)
@@ -146,8 +223,8 @@ def test_test_button_sends_explicit_telegram_test_only(tmp_path, monkeypatch):
     config.write_text(json.dumps({'token': TOKEN, 'allowed_chat_ids': [123]}))
     setup = TelegramSetup(SimpleNamespace(telegram_config_path=config))
     calls = []
-    monkeypatch.setattr(setup, '_call', lambda method, payload: calls.append((method, payload)) or {'message_id': 1})
-    assert setup.test_notification() == {'delivered_count': 1}
+    monkeypatch.setattr(setup, '_call', lambda method, payload, token: calls.append((method, payload)) or {'message_id': 1})
+    assert setup.test_notification(setup.public_settings()['revision']) == {'delivered_count': 1}
     assert calls[0][0] == 'sendMessage'
     assert 'TikTok не запускался' in calls[0][1]['text']
 
@@ -301,7 +378,7 @@ def test_revoked_owner_gets_no_reports_even_with_stale_string_mapping(tmp_path, 
     saved['profile_owners'] = config['profile_owners']
     adapter.telegram_config_path.write_text(json.dumps(saved))
     sent = []
-    monkeypatch.setattr(TelegramSetup, '_call', lambda self, method, data: sent.append(data['chat_id']) or {'message_id': 1})
+    monkeypatch.setattr(TelegramSetup, '_call', lambda self, method, data, token: sent.append(data['chat_id']) or {'message_id': 1})
     notify_worker_result(adapter, {'profile_name': 'alpha'}, status='failed')
     assert sent == [100]
 
@@ -317,3 +394,55 @@ def test_unknown_and_login_images_are_never_uploaded(tmp_path):
         path.write_bytes(b'private')
         entries.append({'target': 'alice', 'reason': reason, 'screenshot_path': str(path)})
     assert not error_photos(adapter, {'profile_name': 'test', 'results': entries})
+
+
+
+def test_report_without_authorized_recipients_skips_delivery_and_identifies_the_reason(tmp_path, monkeypatch):
+    from yara_app.diagnostic_service import _notification_details
+    from yara_app.project_adapter import ProjectAdapter
+
+    monkeypatch.delenv('TG_DISABLE_NOTIFICATIONS', raising=False)
+    adapter = ProjectAdapter(tmp_path)
+    monkeypatch.setattr(TelegramSetup, '_read', lambda _: {
+        'token': TOKEN, 'admin_chat_ids': [], 'allowed_chat_ids': [222], 'profile_owners': {'other': [222]}})
+    monkeypatch.setattr(TelegramSetup, '_call', lambda *_args, **_kw: pytest.fail('unexpected Telegram request'))
+    result = notify_worker_result(adapter, {'profile_name': 'test', 'results': []}, status='failed')
+    assert result == {'ok': False, 'reason': 'no_recipients', 'sent_count': 0, 'failed_count': 0}
+    assert 'не было доступных получателей' in _notification_details(result)
+
+
+@pytest.mark.parametrize('change', ['transfer', 'revoke', 'disable', 'token'])
+def test_report_rechecks_access_before_each_chat_and_photo(tmp_path, monkeypatch, change):
+    monkeypatch.delenv('TG_DISABLE_NOTIFICATIONS', raising=False)
+    adapter = SimpleNamespace(telegram_config_path=tmp_path / 'bot.json')
+    config = {'token': TOKEN, 'admin_chat_ids': [300], 'allowed_chat_ids': [100, 200, 300],
+              'profile_owners': {'alpha': ['100', '200']}}
+    adapter.telegram_config_path.write_text(json.dumps(config))
+    monkeypatch.setattr('yara_app.notifications.error_photos', lambda *_: [(tmp_path / 'unused.png', 'test')])
+    calls = []
+
+    def request(self, method, data, **kwargs):
+        calls.append((method, data['chat_id']))
+        if len(calls) == 1:
+            if change == 'transfer':
+                config['profile_owners'] = {'alpha': [400]}
+                config['allowed_chat_ids'].append(400)
+            elif change == 'revoke':
+                config['allowed_chat_ids'] = [300]
+            elif change == 'disable':
+                config['notify_worker_results'] = False
+            else:
+                config['token'] = 'another-test-bot'
+            adapter.telegram_config_path.write_text(json.dumps(config))
+        return {'message_id': len(calls)}
+
+    monkeypatch.setattr(TelegramSetup, '_call', request)
+    result = notify_worker_result(adapter, {'profile_name': 'alpha'}, status='failed')
+    expected = [('sendMessage', 100)]
+    if change in {'transfer', 'revoke'}:
+        expected += [('sendMessage', 300), ('sendPhoto', 300)]
+    assert calls == expected
+    assert result['sent_count'] == len(expected) // 2 + 1
+    assert result['failed_count'] == 0
+    assert result['photos']['sent_count'] == len(expected) // 2
+    assert result['photos']['failed_count'] == 0

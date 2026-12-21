@@ -9,15 +9,13 @@ from pathlib import Path
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.build_update_manifest import _PLATFORM, build_manifest
+from scripts.build_update_manifest import PLATFORM_FILES, RUNTIME_SCRIPTS, build_manifest
 from yara_app import source_updates as updates
 
 SHELL = 'src-tauri/target/release/yara-control.exe'
-DOCS = ('README.md', 'INSTALL.md', 'CHANGELOG.md', 'LICENSE')
-LAUNCHERS = ('Install.bat', 'start_app.bat', 'start_app.vbs', 'recover_profiles.vbs',
-             'scripts/windows/install.ps1', 'scripts/windows/runtime.lock',
-             'scripts/windows/python_env.bat', 'scripts/windows/start_app_shell.bat',
-             'scripts/windows/start_worker.vbs', 'scripts/windows/start_worker.ps1')
+DOCS = ('README.md', 'INSTALL.md', 'CHANGELOG.md', 'LICENSE', 'SECURITY.md',
+        'docs/CHROME_SESSION_IMPORT.md', 'docs/CODE_REVIEW_2026-10-25.md')
+LAUNCHERS = RUNTIME_SCRIPTS + PLATFORM_FILES
 
 
 def package(project: Path, shell: Path, destination: Path) -> None:
@@ -26,16 +24,11 @@ def package(project: Path, shell: Path, destination: Path) -> None:
         raise ValueError('Пересоберите UPDATE_MANIFEST.json после изменений.')
     files = updates._read_sources(project, updates._parse(raw))
     files[updates.MANIFEST] = raw
-    for name in DOCS:
+    missing = [name for name in LAUNCHERS if not (project / name).is_file()]
+    if missing:
+        raise ValueError('Не хватает файлов установки. ' + ', '.join(missing))
+    for name in DOCS + PLATFORM_FILES:
         files[name] = updates._read(updates._path(project, name))
-    for pattern in _PLATFORM:
-        if pattern.startswith('src-tauri/'):
-            continue
-        for path in project.glob(pattern):
-            name = path.relative_to(project).as_posix()
-            files[name] = updates._read(updates._path(project, name))
-    if set(LAUNCHERS).difference(files):
-        raise ValueError('Не хватает файлов установки.')
     with shell.open('rb') as binary:
         if binary.read(2) != b'MZ':
             raise ValueError('Укажите собранную оболочку Windows.')

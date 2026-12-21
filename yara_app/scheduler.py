@@ -116,7 +116,7 @@ class WorkerScheduleService:
         first_run_at = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(due))
         command = r"""
 $ErrorActionPreference = 'Stop'
-$task = Get-ScheduledTask -TaskName '__TASK_NAME__' -ErrorAction Stop
+$task = Get-ScheduledTask -TaskPath '\' -TaskName '__TASK_NAME__' -ErrorAction Stop
 if ([string]$task.State -eq 'Disabled') { exit 0 }
 $changed = $false
 foreach ($trigger in @($task.Triggers)) {
@@ -126,7 +126,7 @@ foreach ($trigger in @($task.Triggers)) {
     }
 }
 if ($changed) {
-    Set-ScheduledTask -TaskName '__TASK_NAME__' -Trigger @($task.Triggers) -ErrorAction Stop | Out-Null
+    Set-ScheduledTask -TaskPath '\' -TaskName '__TASK_NAME__' -Trigger @($task.Triggers) -ErrorAction Stop | Out-Null
 }
 """
         command = command.replace('__TASK_NAME__', self.task_name.replace("'", "''")).replace('__FIRST_RUN__', first_run_at)
@@ -136,7 +136,7 @@ if ($changed) {
 
     def status_cached(self, *, max_age_seconds: float = 60.0) -> dict[str, Any]:
         timestamp, cached = self._status_cache
-        if cached and (time.time() - timestamp) <= max_age_seconds:
+        if cached and max_age_seconds > 0 and 0 <= time.time() - timestamp <= max_age_seconds:
             return dict(cached)
         status = self.status()
         self._status_cache = (time.time(), dict(status))
@@ -159,12 +159,18 @@ if ($changed) {
         for task in (tasks.get("repeat"), tasks.get("startup"), status):
             if not task or not task.get("installed"):
                 continue
-            args = str(task.get("action_arguments") or "").strip()
-            match = re.match(r'^"?(.+?[\\/]start_worker\.(?:vbs|ps1|bat))"?(?:\s|$)', args, re.I)
-            if match and ntpath.isabs(match[1]):
+            # Older tasks can invoke the script directly or place PowerShell,
+            # WScript or Python flags in front of its absolute path.
+            command = f'"{task.get("action_execute") or ""}" {task.get("action_arguments") or ""}'
+            match = re.search(
+                r'(?:^|[\s"])((?:[A-Za-z]:)?[\\/][^":\r\n]*?[\\/]start_worker(?:\.(?:vbs|ps1|bat)|_once\.py))(?=["\s]|$)',
+                command, re.I,
+            )
+            if match:
                 path = ntpath.normcase(ntpath.normpath(match[1]))
                 root = ntpath.normcase(ntpath.normpath(str(self.adapter.base_dir)))
-                if ntpath.dirname(path) not in (root, ntpath.join(root, 'scripts', 'windows')):
+                scripts = ntpath.join(root, 'scripts')
+                if ntpath.dirname(path) not in (root, scripts, ntpath.join(scripts, 'windows')):
                     return {**self._missing_status(state="other_installation"),
                             "other_installation": True, "schedule_warning": OTHER_INSTALLATION}
         normalized = dict(status)
@@ -484,7 +490,7 @@ function Read-WorkerTask($taskName) {
         return
     }
 
-    $info = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
+    $info = Get-ScheduledTaskInfo -TaskPath '\' -TaskName $taskName -ErrorAction SilentlyContinue
     $triggers = @()
     $atStartup = $false
     $atLogon = $false

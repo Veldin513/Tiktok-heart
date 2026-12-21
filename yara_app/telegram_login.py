@@ -5,7 +5,7 @@ import logging
 
 from yara_app.interactive_login import InteractiveLogin
 from yara_app.telegram_profiles import keyboard, profile_token
-from yara_app.telegram_setup import TelegramSetup, parse_chat_ids
+from yara_app.telegram_setup import TelegramSetup, profile_chat_ids
 
 logger = logging.getLogger(__name__)
 
@@ -16,13 +16,13 @@ class TelegramLoginControls:
 
     def _login_allowed(self, owner: int, profile: str) -> bool:
         config = TelegramSetup(self.adapter)._read()
-        allowed = parse_chat_ids(config.get('allowed_chat_ids', []))
-        admins = parse_chat_ids(config.get('admin_chat_ids', allowed))
-        owners = (config.get('profile_owners') or {}).get(profile, [])
-        return (owner in set(allowed) | set(admins) and (owner in admins or owner in owners)
+        return (str(config.get('token') or '').strip() == self.settings.token
+                and owner in profile_chat_ids(config, profile)
                 and any(p.key == profile for p in self.adapter.get_profiles()))
 
     def _login_event(self, session, text: str, photo=None):
+        if not self._login_allowed(session.owner, session.profile):
+            return
         if session.stage in {'done', 'failed', 'cancelled'}:
             rows = [[('К профилю', f'p:{profile_token(session.profile)}:open')]]
             if session.stage == 'failed':
@@ -36,7 +36,7 @@ class TelegramLoginControls:
                 rows.insert(0, [('Получить код', f'auth:{session.id}:request_code')])
         if photo:
             result = TelegramSetup(self.adapter)._call('sendPhoto', {
-                'chat_id': session.owner, 'caption': text, 'reply_markup': keyboard(rows)}, photo_path=photo)
+                'chat_id': session.owner, 'caption': text, 'reply_markup': keyboard(rows)}, token=self.settings.token, photo_path=photo)
             if not result.get('message_id'):
                 raise RuntimeError('QR photo was not acknowledged')
         else:

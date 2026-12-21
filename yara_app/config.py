@@ -10,7 +10,6 @@ from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
 BASE_DIR = Path(os.getenv("YARA_BASE_DIR", str(APP_DIR.parent))).resolve()
-BOT_NAME = 'tiktok_heart_bot'
 
 # Keep a project-local browser installation usable outside packaged app sandboxes.
 _LOCAL_BROWSERS_DIR = BASE_DIR / '.playwright-browsers'
@@ -21,7 +20,6 @@ if _LOCAL_BROWSERS_DIR.is_dir():
 DEFAULT_COOLDOWN_HOURS = 12
 TIKTOK_BROWSER_CHANNEL = os.getenv('TIKTOK_BROWSER_CHANNEL', '').strip()
 WORK_BROWSER_HEADLESS = os.getenv('WORK_BROWSER_HEADLESS', '1') == '1'
-AUTH_BROWSER_HEADLESS = os.getenv('AUTH_BROWSER_HEADLESS', '0') == '1'
 
 # Telegram
 def _csv_env(name: str) -> list[str]:
@@ -53,7 +51,7 @@ MESSAGE_POOL_FILE = BASE_DIR / 'message_pool.txt'
 # Defaults used to seed file-based stores
 DEFAULT_PROFILE_NAME = os.getenv('TIKTOK_DEFAULT_PROFILE', 'default').strip() or 'default'
 DEFAULT_PROFILES = {
-    DEFAULT_PROFILE_NAME: [{'name': 'sample_target', 'url': '@sample_target'}],
+    DEFAULT_PROFILE_NAME: [],
 }
 
 DEFAULT_MESSAGES = [

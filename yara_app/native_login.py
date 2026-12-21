@@ -1,6 +1,7 @@
 """A manual login in installed Chrome, without copying another browser's cookies."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -10,6 +11,39 @@ from pathlib import Path
 
 BROWSER_MARKER = '.heart-browser.json'
 LOGIN_PENDING = '.manual_login.json'
+
+
+def read_login_attempt(pending: Path) -> tuple[dict, str]:
+    """Read the marker and its UI revision from the same file, including pre-ID markers."""
+    try:
+        with pending.open('rb') as stream:
+            stat = os.fstat(stream.fileno())
+            raw = stream.read(8192)
+    except FileNotFoundError:
+        return {}, ''
+    identity = f'{pending}:{stat.st_ino}:{stat.st_mtime_ns}:{stat.st_size}:'.encode()
+    revision = hashlib.blake2s(identity + raw, digest_size=8).hexdigest()
+    try:
+        data = json.loads(raw) if stat.st_size <= len(raw) else {}
+    except (ValueError, RecursionError):
+        data = {}
+    return data if isinstance(data, dict) else {}, revision
+
+
+def login_attempt_status(browser_dir: Path) -> dict:
+    try:
+        _, revision = read_login_attempt(browser_dir / LOGIN_PENDING)
+    except OSError:
+        # Keep diagnostics available but never allow actions on an unreadable marker.
+        return {'manual_login_pending': True, 'manual_login_revision': ''}
+    return {'manual_login_pending': bool(revision), 'manual_login_revision': revision}
+
+
+def require_login_attempt(pending: Path, expected_revision: str) -> dict:
+    data, revision = read_login_attempt(pending)
+    if not revision or revision != expected_revision:
+        raise ValueError('Кнопка устарела. Обновите профиль и проверьте состояние входа.')
+    return data
 
 
 def uses_google_chrome(user_data_dir: Path) -> bool:
@@ -27,6 +61,19 @@ def mark_google_chrome(user_data_dir: Path) -> None:
     )
 
 
+def _restore_pending(browser: Path) -> bool:
+    if browser.name != 'browser' or browser.parent.parent.name != 'profiles':
+        return False
+    from yara_app.restore_transaction import MARKER, RestoreTransaction
+    root = browser.parents[2]
+    if not (root / 'control' / MARKER).exists():
+        return False
+    try:
+        return RestoreTransaction.load(root).profile.casefold() == browser.parent.name.casefold()
+    except (OSError, ValueError, TypeError, KeyError):
+        return True
+
+
 @dataclass
 class BrowserLease:
     fd: int | None
@@ -35,7 +82,7 @@ class BrowserLease:
     def release(self) -> None:
         if self.fd is not None:
             try:
-                if self.browser_dir is not None:
+                if self.browser_dir is not None and not _restore_pending(self.browser_dir):
                     from yara_app.profile_vault import seal_browser
                     seal_browser(self.browser_dir)
             except Exception:
@@ -48,7 +95,7 @@ class BrowserLease:
                 self.fd = None
 
 
-def acquire_browser_lease(browser_dir: Path) -> BrowserLease:
+def acquire_browser_lease(browser_dir: Path, *, recovering=False) -> BrowserLease:
     browser_dir.mkdir(parents=True, exist_ok=True)
     # Keep this tiny file in place: unlinking an advisory lock can let another
     # process lock a different inode. Ownership is an OS lock, not a saved PID.
@@ -67,8 +114,11 @@ def acquire_browser_lease(browser_dir: Path) -> BrowserLease:
         os.close(fd)
         raise RuntimeError('Профиль браузера занят входом, проверкой или worker. Дождитесь завершения.') from None
     try:
-        from yara_app.profile_vault import unseal_browser
-        unseal_browser(browser_dir)
+        if not recovering:
+            if _restore_pending(browser_dir):
+                raise RuntimeError('Восстановление входа прервано. Перезапустите приложение.')
+            from yara_app.profile_vault import unseal_browser
+            unseal_browser(browser_dir)
     except BaseException:
         os.close(fd)
         raise
@@ -76,8 +126,8 @@ def acquire_browser_lease(browser_dir: Path) -> BrowserLease:
 
 
 @contextmanager
-def browser_lease(browser_dir: Path):
-    lease = acquire_browser_lease(browser_dir)
+def browser_lease(browser_dir: Path, *, recovering=False):
+    lease = acquire_browser_lease(browser_dir, recovering=recovering)
     try:
         yield
     finally:

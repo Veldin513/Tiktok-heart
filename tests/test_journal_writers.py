@@ -40,9 +40,10 @@ def test_chrome_log_uses_displayed_profile_without_exposing_errors(adapter, monk
 
     monkeypatch.setattr('yara_app.project_adapter.verify_chrome_session', verify)
     adapter.begin_dedicated_login('beta')
+    revision = adapter.browser_profile_live_status('beta')['manual_login_revision']
     with pytest.raises(RuntimeError, match='private exception'):
-        adapter.finish_dedicated_login('beta')
-    adapter.cancel_dedicated_login('beta')
+        adapter.finish_dedicated_login('beta', expected_revision=revision)
+    adapter.cancel_dedicated_login('beta', expected_revision=revision)
     alpha = adapter.log_files('alpha')['auth_debug']
     assert not alpha.exists() or alpha.stat().st_size == 0
     data = adapter.log_files('beta')['auth_debug'].read_text(encoding='utf-8')
@@ -147,3 +148,55 @@ def test_locked_journal_does_not_break_queue_actions(adapter, monkeypatch):
     assert queue.enqueue_locked(profile) == 1
     assert queue.cancel('beta') == 1
     assert queue.read()['waiting'] == []
+
+
+def test_worker_capture_avoids_second_copy_of_log_messages(tmp_path, monkeypatch):
+    import yara_app.runtime_paths as paths
+    from yara_app.runtime_paths import configure_logging
+
+    root = logging.Logger('test-root')
+    auth = logging.Logger('test-auth')
+    console = io.StringIO()
+    monkeypatch.setattr(paths, 'sys', SimpleNamespace(stdout=console))
+    monkeypatch.setattr(paths, 'logging', SimpleNamespace(
+        INFO=logging.INFO, getLogger=lambda name=None: auth if name == 'auth_debug' else root))
+    monkeypatch.setenv('YARA_WORKER_CAPTURED', '1')
+    logger = configure_logging(SimpleNamespace(logs_dir=tmp_path))
+    logger.info('Один запуск')
+    assert console.getvalue() == ''
+    assert (tmp_path / 'tiktok_bot.log').read_text('utf8').count('Один запуск') == 1
+    monkeypatch.delenv('YARA_WORKER_CAPTURED')
+    configure_logging(SimpleNamespace(logs_dir=tmp_path)).info('Консоль')
+    assert console.getvalue().count('Консоль') == 1
+
+
+def test_busy_log_preserves_masked_record_until_next_writer(tmp_path):
+    from yara_app.fileio import file_lock
+    from yara_app.journal_writer import pending_events
+
+    path = tmp_path / 'log'
+    with file_lock(path), ThreadPoolExecutor(1) as pool:
+        pool.submit(append_event, path, 'Первая cookie=private-marker').result(timeout=3)
+    assert pending_events(path)
+    assert b'private-marker' not in (tmp_path / 'log.pending').read_bytes()
+    append_event(path, 'Вторая')
+    append_event(path, 'Третья')
+    assert not pending_events(path)
+    text = path.read_text('utf8')
+    assert text.count('Первая') == 1 and 'private-marker' not in text
+    assert text.index('Первая') < text.index('Вторая') < text.index('Третья')
+
+
+def test_bot_start_failure_keeps_one_safe_message(tmp_path, monkeypatch):
+    from yara_app.telegram_control_bot import main
+
+    def reject_settings(_bot):
+        raise ValueError('private-test-marker')
+
+    monkeypatch.setattr(TelegramControlBot, '_load_settings', reject_settings)
+    with pytest.raises(SystemExit) as stopped:
+        main(tmp_path)
+    assert stopped.value.code == 1
+    line, = ProjectAdapter(tmp_path).telegram_log_path.read_text(encoding='utf-8').splitlines()
+    assert '[ERROR]' in line and 'перезапустите' in line
+    assert 'private-test-marker' not in line

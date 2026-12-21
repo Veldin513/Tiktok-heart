@@ -124,6 +124,61 @@ def test_first_run_prompts_to_create_a_profile_without_posting(panel):
     assert page.locator('#new-profile-key').evaluate('el => document.activeElement === el')
 
 
+@pytest.mark.parametrize(('width', 'height', 'theme', 'mode'), [
+    (360, 640, 'light', 'simple'), (490, 340, 'dark', 'advanced'), (426, 273, 'dark', 'simple'),
+    (640, 410, 'light', 'advanced'), (653, 453, 'dark', 'simple'),
+])
+def test_compact_first_setup_shows_the_next_control_after_each_step(monkeypatch, width, height, theme, mode):
+    browsers = WEB.parents[1] / '.playwright-browsers'
+    if not browsers.exists():
+        pytest.skip('local Chromium not installed')
+    monkeypatch.setenv('PLAYWRIGHT_BROWSERS_PATH', str(browsers))
+    with desktop_page() as (page, calls, diag):
+        page.set_default_timeout(4000)
+        page.set_viewport_size({'width': width, 'height': height})
+        page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
+        page.evaluate('args => {applyTheme(args[0]); applyUiMode(args[1]);}', [theme, mode])
+        diag.update(profiles={'items': [], 'total': 0}, state={}, browser_profile={})
+        page.evaluate('refresh({full:true})')
+        profile = {'key': 'demo', 'label': 'demo', 'active': True, 'enabled': True, 'targets': [], 'target_count': 0}
+
+        def add(route):
+            if route.request.url.endswith('profile-action'):
+                diag.update(profiles={'items': [profile], 'total': 1}, state={'active_profile': 'demo'},
+                            browser_profile={'profile_key': 'demo'})
+            else:
+                profile.update(target_count=1, targets=[{'name': 'Пример', 'url': 'https://www.tiktok.com/@demo',
+                                                         'state': {'streak_count': 0, 'ready': True}}])
+            route.fulfill(json={'ok': True, 'data': {'key': 'demo'}})
+
+        def visible(selector):
+            assert page.locator(selector).evaluate("""el => {
+                const r = el.getBoundingClientRect();
+                const top = parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 0;
+                return r.width > 0 && r.left >= 0 && r.right <= innerWidth && r.top >= top && r.bottom <= innerHeight;
+            }"""), selector
+
+        page.route('**/api/profile-action', add)
+        page.route('**/api/target-action', add)
+        visible('#home-next-step')
+        page.click('#home-next-step')
+        visible('#create-profile-form button')
+        page.keyboard.type('demo')
+        page.click('#create-profile-form button')
+        page.locator('[data-profile-select="demo"]').wait_for()
+        assert page.evaluate('document.activeElement.id') == 'new-target-name'
+        visible('#new-target-name')
+        visible('#add-target-form button')
+        page.fill('#new-target-name', 'Пример')
+        page.fill('#new-target-url', '@demo')
+        page.click('#add-target-form button')
+        page.locator('.target-item').wait_for()
+        assert page.evaluate('document.activeElement.id') == 'profile-import-shortcut'
+        visible('#profile-import-shortcut')
+        visible('#target-create-status')
+        assert not any(method == 'POST' for method, *_ in calls)
+
+
 def test_queue_warning_takes_priority_over_saved_waiting_entry(panel):
     page, diag, _ = panel
     diag['worker_queue'].update(waiting=[{'profile': 'beta', 'position': 1}], paused=True)

@@ -7,16 +7,21 @@ import sys
 import time
 
 from yara_app.fileio import atomic_write_text, file_lock, read_json, read_text
-from yara_app.log_events import classify_log_line
-from yara_app.profile_settings import effective_messages, messages_revision, profile_record, shared_message_lines
+from yara_app.log_events import classify_log_line, diagnostic_worker_lines, visible_worker_lines
+from yara_app.profile_settings import RECOVERY_NOTICE, effective_messages, messages_revision, profile_record
 from yara_app.redaction import redact_value
+from yara_app.run_activity import display_run
+from yara_app.run_results import PREVIOUS_UNCONFIRMED, RUN_UNREADABLE, SAVE_WARNINGS
 from yara_app.scheduler import schedule_enabled
+from yara_app.telegram_errors import polling_issue
 from yara_app.ttbot.models import parse_cooldown_hours
-from yara_app.worker_queue import LONG_RUN_SECONDS, targets_fingerprint
+from yara_app.worker_queue import LONG_RUN_SECONDS, QueueAccessChanged, targets_fingerprint
 
 
 def _attempt_details(run, view):
     """Keep only fixed descriptions and counts. Never export recipient names or text."""
+    if run.get('reason') == 'run_unreadable':
+        return RUN_UNREADABLE
     code = view.get('code')
     confirmed = view.get('confirmed_count', 0)
     total = run.get('total_targets', 0)
@@ -26,6 +31,29 @@ def _attempt_details(run, view):
     parts = []
     if confirmed:
         parts.append(f'TikTok принял: {confirmed} из {total}.' if total >= confirmed else f'TikTok принял: {confirmed}.')
+    if 'stop_requested' in reasons:
+        parts.append('Запуск остановлен пользователем.')
+    elif 'paused' in reasons:
+        parts.append('Во время запуска была включена общая пауза.')
+    if 'send_rejected' in reasons:
+        parts.append('TikTok отклонил сообщение.')
+    parts.extend(text for reason, text in SAVE_WARNINGS.items() if reason in reasons)
+    if 'inbox_unavailable' in reasons:
+        parts.append('Раздел сообщений TikTok был недоступен. Проверьте соединение и повторите позже.')
+    if 'auth_check_inconclusive' in reasons:
+        parts.append('Не удалось проверить страницу TikTok. Потеря входа не подтверждена.')
+    if 'session_unavailable' in reasons:
+        parts.append('Windows не открыла сеанс. Данные входа сохранены. Проверьте доступ на этом ПК.')
+    if 'offline' in reasons:
+        parts.append('Во время запуска не было связи с TikTok.')
+    if 'previous_unconfirmed' in reasons:
+        parts.append(PREVIOUS_UNCONFIRMED)
+    if 'send_not_attempted' in reasons:
+        parts.append('Не удалось подготовить сообщение. Проверьте доступность чата.')
+    if 'run_incomplete' in reasons:
+        parts.append('Процесс не найден, итог запуска не записан.')
+    if 'queue_interrupted' in reasons:
+        parts.append('Процесс завершился без сохранённого итога.')
     if code == 'unknown' or (code == 'partial' and reasons.intersection({'delivery_unconfirmed', 'send_failed'})):
         parts.append('Перед повтором проверьте чат в TikTok. Завершение процесса не подтверждает доставку.')
     elif code == 'partial':
@@ -35,12 +63,18 @@ def _attempt_details(run, view):
             parts.append(f"Ошибок: {run['failed_count']}.")
     elif code == 'skipped' and ('dry_run' in reasons or summary.get('dry_run')):
         parts.append('Это была проверка без отправки.')
-    elif code == 'skipped' and reasons.intersection({'cooldown', 'recent_guard'}):
+    if 'no_targets' in reasons:
+        parts.append('В профиле не было адресатов. Добавьте адресата в разделе «Профили и очередь».')
+    if reasons.intersection({'cooldown', 'recent_guard'}):
         parts.append('На момент запуска ещё не прошла пауза между отправками.')
-    elif code == 'failed' and reasons.intersection({'chat_not_ready', 'chat_blocked', 'chat_not_confirmed'}):
+    if reasons.intersection({'chat_not_ready', 'chat_blocked', 'chat_not_confirmed'}):
         parts.append('Не удалось открыть или подтвердить чат. Проверьте адресата.')
-    elif code == 'failed' and reasons.intersection({'auth_failed', 'session_import_required'}):
+    if reasons.intersection({'auth_failed', 'session_import_required'}):
         parts.append('Во время запуска требовался вход в TikTok. Текущее состояние входа показано отдельно.')
+    if 'unhandled_exception' in reasons:
+        parts.append('Запуск прервался из-за ошибки. Проверьте технические подробности в журнале.')
+    elif 'target_error' in reasons:
+        parts.append('Не удалось обработать адресата. Проверьте подробности в журнале.')
     if not parts:
         parts.append('Итог прошлой попытки не определяет готовность к следующей. Подробности есть в журнале.')
     return ' '.join(parts)
@@ -49,6 +83,8 @@ def _attempt_details(run, view):
 def _notification_details(report):
     if not isinstance(report, dict):
         return ''
+    if report.get('reason') == 'no_recipients':
+        return 'Для отчёта Telegram не было доступных получателей.'
     if report.get('reason') in {'disabled', 'not_configured'}:
         return 'На момент запуска уведомления Telegram были выключены или не настроены.'
     parts = []
@@ -179,18 +215,25 @@ class DiagnosticService:
 
         check('process', 'Рабочий процесс', 'services', process)
 
-        def protection():
-            from yara_app.profile_keys import ProfileProtection
-            status = ProfileProtection(adapter.base_dir).status()
-            if status.get('enabled') and not status.get('key_available'):
-                return result('error', 'Нужна проверка защиты', 'Не удаляйте ключ и профили. Откройте раздел «Защита» и проверьте восстановление.', True)
-            if status.get('problem_profiles'):
-                return result('warning', 'Есть проблема с защитой профилей',
-                              'Откройте «Защита». Проблема другого профиля не означает, что выбранный профиль недоступен.')
-            return result('ok', 'Ключ доступен', 'Защита включена. Секретная фраза и содержимое ключа в отчёт не записываются.') if status.get('enabled') else result(
-                'info', 'Защита не включена', 'При необходимости включите её в разделе «Защита». Это не ошибка запуска.')
+        from yara_app.profile_keys import ProfileProtection
+        legacy = ProfileProtection(adapter.base_dir)
+        if legacy.path.exists():
+            def legacy_access():
+                status = legacy.status()
+                if status.get('automatic'):
+                    if not status.get('key_available'):
+                        return result('error', 'Нет доступа к сеансу на этом ПК',
+                                      'Проверьте доступность исходного компьютера и TPM. Сохраните папку приложения.', True)
+                    return result('ok', 'Сеансы доступны на этом ПК', 'Привязка сеансов проверена.')
+                if not status.get('key_available'):
+                    return result('error', 'Нет доступа к прежним профилям',
+                                  'Сохраните файл восстановления и откройте раздел «Браузер».', True)
+                if status.get('problem_profiles'):
+                    return result('warning', 'Не все прежние профили доступны',
+                                  'Проверьте нужный профиль в разделе «Браузер».')
+                return result('ok', 'Прежние профили доступны', 'Ключ найден.')
 
-        check('protection', 'Защита профилей', 'protection', protection, essential=True)
+            check('legacy_access', 'Доступ к сеансам', 'browser', legacy_access, essential=True)
         if profile is not None:
             key = profile.key
 
@@ -207,9 +250,8 @@ class DiagnosticService:
             check('recipients', 'Профиль и адресаты', 'profiles', recipients, essential=True)
 
             def messages():
-                shared = read_text(adapter.message_pool_path) if adapter.message_pool_path.is_file() else ''
                 source, values = effective_messages(profile_record(context['raw_profiles'], key),
-                                                     shared_message_lines(shared))
+                                                     lambda: read_text(adapter.message_pool_path))
                 context['message_revision'] = messages_revision(source, values)
                 if not values:
                     return result('error', 'Нет текста', 'Добавьте хотя бы одно сообщение для этого профиля.', True)
@@ -222,8 +264,8 @@ class DiagnosticService:
                 browser = adapter.browser_profile_live_status(key)
                 if browser.get('protection_error'):
                     return {**result('error', 'Не читается защита профиля',
-                                     'Сохраните прежний ключ и файлы восстановления. Проверьте раздел «Защита».', True),
-                            'action': 'protection'}
+                                     'Сохраните прежний ключ и файлы восстановления. Проверьте раздел «Браузер».', True),
+                            'action': 'browser'}
                 if browser.get('manual_login_pending'):
                     return result('warning', 'Вход ещё не завершён', 'Завершите вход в разделе «Браузер». Другие профили могут работать.', True)
                 if browser.get('needs_recovery'):
@@ -249,7 +291,7 @@ class DiagnosticService:
                            cooldown_hours=cooldown)
                            for t in profile.raw.get('targets') or []]
                 if any(t.get('delivery_unconfirmed') for t in targets):
-                    return result('warning', 'Есть неподтверждённая отправка',
+                    return result('warning', 'Предыдущая отправка требует проверки',
                                   'Проверьте чат TikTok и данные адресата перед повторным запуском.', True)
                 ready = sum(bool(t.get('ready')) for t in targets)
                 if not ready:
@@ -268,23 +310,22 @@ class DiagnosticService:
                 check('timing', 'Интервал отправки', 'profiles', timing, essential=True)
 
             def delivery():
-                run = adapter.get_current_run_snapshot(key)
+                run = display_run(adapter, adapter.get_current_run_snapshot(key), context.get('worker_profile') == key)
                 view = run.get('outcome') or {}
-                if not run.get('state_exists') and not run.get('summary_exists'):
+                if not run.get('state_exists') and not run.get('summary_exists') and not run.get('run_id'):
                     return result('info', 'Отправок пока нет', 'Это не ошибка. Диагностика не отправляет тестовое сообщение.')
                 if run.get('is_active'):
-                    if context.get('worker_profile') != key:
-                        return {**result('info', 'Осталась незавершённая запись',
-                                         'Работа этого профиля не подтверждена. Перед повтором проверьте чат TikTok и журнал.'),
-                                'outcome': 'unknown', 'attempt_at': run.get('updated_at')}
                     return result('info', 'Итог попытки ещё не записан',
                                   'Состояние настоящего процесса указано в карточке «Рабочий процесс». Незавершённая запись не подтверждает отправку.')
                 if view.get('code') in {None, 'idle'}:
                     return {**result('info', 'Итог не удалось прочитать',
                                      'Файл попытки есть, но в нём нет распознаваемого итога. Сверьте журнал и чат перед повтором.'),
                             'outcome': 'unknown'}
-                return {**result('ok' if view.get('code') == 'accepted' else 'info',
-                                 view.get('label') or 'Результат не записан', _attempt_details(run, view)),
+                title = view.get('label') or 'Результат не записан'
+                if run.get('reason') == 'run_incomplete' and not run.get('run_id'):
+                    title = 'Осталась незавершённая запись'
+                return {**result('ok' if view.get('kind') == 'ok' else 'info',
+                                 title, _attempt_details(run, view)),
                         'outcome': view.get('code'), 'notification': _notification_details(run.get('notification')),
                         'attempt_at': run.get('completed_at') or run.get('updated_at')}
 
@@ -296,8 +337,11 @@ class DiagnosticService:
                 return {**result('warning', 'Остановка не завершена',
                                  'Пока остановка не завершена, запуск по расписанию будет пропущен. Если это сообщение остаётся, повторите «Остановить всё» на главной.', True),
                         'action': 'overview'}
+            if state.get('paused') and state.get('settings_recovered_at'):
+                return {**result('warning', 'Настройки запуска сброшены', RECOVERY_NOTICE, True),
+                        'action': 'profiles'}
             if state.get('paused'):
-                return {**result('warning', 'Включена общая пауза', 'Продолжите отправку в разделе «Профили и очередь», когда будете готовы.', True),
+                return {**result('warning', 'Включена общая пауза', 'Снимите паузу в разделе «Профили и очередь», когда будете готовы.', True),
                         'action': 'profiles'}
             if state.get('dry_run'):
                 return {**result('info', 'Режим проверки', 'Сообщения не отправляются. Режим можно изменить в верхней панели расширенного режима.', True),
@@ -325,8 +369,8 @@ class DiagnosticService:
                     if context.get('message_revision') and pending.get('message_revision') != context['message_revision']:
                         changes.append('набор сообщений')
                     try:
-                        worker_queue.authorize(profile.key, pending.get('requester'))
-                    except PermissionError:
+                        worker_queue.check_grant(pending)
+                    except QueueAccessChanged:
                         changes.append('права доступа')
                     if changes:
                         return result('warning', 'Заявка устарела',
@@ -398,6 +442,9 @@ class DiagnosticService:
             pid = state.get('telegram_bot_pid') or adapter._read_pid_file(adapter.telegram_lock_path)
             running = type(pid) is int and adapter._pid_matches_script(pid, adapter.telegram_script_path,
                                                                        started_at=state.get('telegram_bot_started_at'))
+            issue = polling_issue(adapter, pid if running else None)
+            if issue:
+                return result('warning', issue['title'], issue['detail'])
             return result('ok' if running else 'info', 'Управление включено' if running else 'Управление выключено',
                           'Настройки сохранены. Соединение с Telegram не проверялось. Отчёты об отправке могут работать и при выключенном управлении.')
 
@@ -408,17 +455,23 @@ class DiagnosticService:
                 return result('info', 'Профиль не выбран', 'Выберите профиль для проверки его журнала.')
             from yara_app.project_adapter import LOG_NAME, WORKER_STDOUT_NAME
             directory = adapter._bot_profile_root(profile.key) / 'logs'
-            # Both files can contain the same send. Count just one and link to it.
-            for name, source in ((WORKER_STDOUT_NAME, 'worker_stdout'), (LOG_NAME, 'log')):
-                path = directory / name
-                if not path.is_file():
-                    continue
+            # Start-up errors can be older than the most recent normal run.
+            sources = [(directory / LOG_NAME, 'log'), (directory / WORKER_STDOUT_NAME, 'worker_stdout')]
+            existing = [(path, source) for path, source in sources if path.is_file()]
+            for path, source in sorted(existing, key=lambda pair: pair[0].stat().st_mtime_ns, reverse=True):
                 with path.open('rb') as stream:
                     size = stream.seek(0, 2)
                     if not size:
                         continue
-                    stream.seek(max(0, size - 65536))
-                    lines = stream.read(65536).decode('utf-8', errors='replace').splitlines()[-100:]
+                    stream.seek(max(0, size - 65537))
+                    raw = stream.read(65537)
+                    if size > 65536:
+                        raw = raw.partition(b'\n')[2]
+                    lines = raw.decode('utf-8', errors='replace').splitlines()
+                # Legacy workers also wrote technical steps to the summary.
+                lines = diagnostic_worker_lines(visible_worker_lines(lines, 100))
+                if not lines:
+                    continue
                 kinds = [classify_log_line(line) for line in lines]
                 errors, warnings = kinds.count('error'), kinds.count('warning')
                 return {**result('info', f'Ошибок: {errors} · предупреждений: {warnings}',

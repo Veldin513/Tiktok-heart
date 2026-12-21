@@ -66,7 +66,6 @@ def test_browser_self_test_closes_context_before_playwright_stops(monkeypatch, n
 def test_open_logged_in_work_browser_reuses_authorized_context(monkeypatch) -> None:
     context = FakeContext()
 
-    monkeypatch.setattr(checker, "browser_profile_needs_recovery", lambda _paths: False)
     monkeypatch.setattr(checker, "init_work_browser", lambda _playwright, _user_data_dir: context)
     monkeypatch.setattr(checker, "wait_for_authenticated_page", lambda _page: True)
     monkeypatch.setattr(checker, "detect_captcha", lambda *_a, **_kw: {"found": False})
@@ -89,7 +88,6 @@ def test_lost_session_stops_future_browser_attempts_and_preserves_profile(tmp_pa
     state_dir = tmp_path / 'state'
     monkeypatch.setattr(checker, 'PATHS', SimpleNamespace(state_dir=state_dir, user_data_dir=data))
     monkeypatch.setattr(checker, 'AUTH_BACKOFF_FILE', state_dir / 'auth_backoff.json')
-    monkeypatch.setattr(checker, 'browser_profile_needs_recovery', lambda _path: False)
     launches = []
     monkeypatch.setattr(checker, 'init_work_browser', lambda *_a: launches.append(True) or context)
     monkeypatch.setattr(checker, 'detect_captcha', lambda *_a, **_kw: {'found': False})
@@ -132,7 +130,6 @@ def test_missing_metadata_does_not_block_authenticated_browser(tmp_path, monkeyp
     monkeypatch.setattr(checker, 'PATHS', SimpleNamespace(state_dir=tmp_path / 'state', user_data_dir=root))
     monkeypatch.setattr(checker, 'AUTH_BACKOFF_FILE', tmp_path / 'state' / 'auth_backoff.json')
     context = FakeContext()
-    monkeypatch.setattr(checker, 'browser_profile_needs_recovery', lambda _path: False)
     monkeypatch.setattr(checker, 'init_work_browser', lambda *_args: context)
     monkeypatch.setattr(checker, 'detect_captcha', lambda *_a, **_kw: {'found': False})
     monkeypatch.setattr(checker, 'wait_for_authenticated_page', lambda _page: True)
@@ -301,3 +298,41 @@ def test_worker_exit_releases_lock_even_if_state_cleanup_fails(monkeypatch) -> N
         checker.release_worker_run()
 
     assert released == [True]
+
+
+def test_temporary_chrome_key_failure_never_marks_user_logged_out(tmp_path, monkeypatch):
+    from yara_app import auth_flow
+    from yara_app.profile_keys import ProtectionError
+
+    state = tmp_path / 'state'
+    data = tmp_path / 'browser/user_data'
+    state.mkdir()
+    data.mkdir(parents=True)
+    (state / 'session_validation.json').write_text('{"valid":true}')
+    monkeypatch.setattr(checker, 'PATHS', SimpleNamespace(state_dir=state, user_data_dir=data))
+    monkeypatch.setattr(checker, 'AUTH_BACKOFF_FILE', state / 'auth_backoff.json')
+    events = []
+    context = FakeContext()
+    context.on = lambda *args: None
+
+    def acquire(_):
+        events.append('open')
+        return SimpleNamespace(release=lambda: events.append('release'))
+
+    def probe(_):
+        events.append('probe')
+        return events.count('probe') == 1
+
+    monkeypatch.setattr(auth_flow, 'acquire_browser_lease', acquire)
+    monkeypatch.setattr(auth_flow, 'browser_profile_needs_recovery', probe)
+    monkeypatch.setattr(checker, 'detect_captcha', lambda *_a, **_kw: {'found': False})
+    monkeypatch.setattr(checker, 'wait_for_authenticated_page', lambda _: True)
+    playwright = SimpleNamespace(chromium=SimpleNamespace(
+        launch_persistent_context=lambda **_: events.append('browser') or context))
+    with pytest.raises(ProtectionError):
+        checker.open_logged_in_work_browser(playwright)
+    assert events == ['open', 'probe', 'release']
+    assert not (state / 'session_import_required.json').exists()
+    assert (state / 'session_validation.json').read_text() == '{"valid":true}'
+    assert checker.open_logged_in_work_browser(playwright)[0]
+    assert events[-3:] == ['open', 'probe', 'browser']

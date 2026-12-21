@@ -87,7 +87,7 @@ def test_telegram_manual_send_cannot_bypass_unknown_delivery(dispatch, monkeypat
     assert checker.acquire_target_send_guard('alice')[0]
     summary = RunSummary('test', 1)
     assert checker.ready_targets_for_run([Target('alice')], summary) == []
-    assert summary.results[0].reason == 'delivery_unconfirmed'
+    assert summary.results[0].reason == 'previous_unconfirmed'
 
 
 def test_telegram_manual_send_cannot_repeat_recent_confirmed_send(dispatch, monkeypatch):
@@ -151,7 +151,7 @@ def test_unknown_send_stays_blocked_after_guard_ttl_and_can_be_reviewed(dispatch
     assert checker.acquire_target_send_guard('alice')[0] is False
     summary = RunSummary('test', 1)
     assert checker.ready_targets_for_run([Target('alice')], summary) == []
-    assert summary.results[0].reason == 'delivery_unconfirmed'
+    assert summary.results[0].reason == 'previous_unconfirmed'
 
 
 def test_adapter_exposes_unknown_delivery_and_explicit_review_clears_only_guard(tmp_path):
@@ -327,7 +327,7 @@ def test_bad_send_time_blocks_only_affected_recipient(tmp_path, monkeypatch, bad
     summary = RunSummary('alpha', 2)
     ready = checker.ready_targets_for_run([Target('alice'), Target('bob')], summary)
     assert [t.name for t in ready] == ['bob']
-    assert summary.results[0].reason == 'delivery_unconfirmed'
+    assert summary.results[0].reason == 'previous_unconfirmed'
     with pytest.raises(ValueError, match='проверьте чат'):
         adapter.reset_target_cooldown('alice', 'alpha')
     adapter.reset_target_cooldown('alice', 'alpha', reviewed_guard=state['guard_revision'])

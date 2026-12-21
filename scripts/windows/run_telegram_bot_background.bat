@@ -1,24 +1,17 @@
 @echo off
-setlocal
-for %%I in ("%~dp0..\..") do cd /d "%%~fI"
+setlocal EnableExtensions DisableDelayedExpansion
+cd /d "%~dp0..\.." || exit /b 1
 if not exist control mkdir control
 call "%~dp0python_env.bat"
-if defined PYW (
-  start "telegram-bot-v2" /min "%PYW%" -m yara_app.telegram_control_bot
-  goto :done
+if defined PYW set "PY=%PYW%"
+if not defined PY (
+  where.exe /q pythonw.exe || (
+    echo Python is missing. Run Install.bat first.
+    pause
+    exit /b 1
+  )
+  set "PY=pythonw.exe"
 )
-if defined PY (
-  start "telegram-bot-v2" /min "%PY%" -m yara_app.telegram_control_bot
-  goto :done
-)
-where pythonw.exe >nul 2>nul
-if not errorlevel 1 (
-  start "telegram-bot-v2" /min pythonw.exe -m yara_app.telegram_control_bot
-  goto :done
-)
-echo Python executable was not found. Set YARA_PYTHON to a Python with project dependencies.
-pause
-
-:done
-endlocal
-exit /b
+set "YARA_BASE_DIR=%CD%"
+start "telegram-bot-v2" /min "%PY%" -m yara_app.telegram_control_bot
+exit /b %ERRORLEVEL%

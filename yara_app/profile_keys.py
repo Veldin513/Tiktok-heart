@@ -1,4 +1,4 @@
-"""User-scoped Windows key storage and portable, phrase-protected recovery."""
+"""Machine-bound browser sessions and compatibility with earlier user-scoped keys."""
 from __future__ import annotations
 
 import base64
@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import secrets
+from functools import lru_cache
 from pathlib import Path
 
 from yara_app.fileio import atomic_write_text, file_lock
@@ -43,7 +44,7 @@ def normalize_phrase(phrase: str) -> str:
     return value
 
 
-def dpapi(value: bytes, *, decrypt=False) -> bytes:
+def dpapi(value: bytes, *, decrypt=False, machine=False, entropy: bytes = b"") -> bytes:
     if os.name != 'nt':
         raise ProtectionError('Хранение ключа поддерживается в Windows.')
     from ctypes import wintypes
@@ -62,24 +63,19 @@ def dpapi(value: bytes, *, decrypt=False) -> bytes:
     operation.argtypes = [ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.c_void_p,
                           ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(Blob)]
     operation.restype = wintypes.BOOL
-    # User scope; never CRYPTPROTECT_LOCAL_MACHINE. No interactive Windows UI.
-    if not operation(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(target)):
+    # CRYPTPROTECT_UI_FORBIDDEN and, only for new machine-scoped records, CRYPTPROTECT_LOCAL_MACHINE.
+    flags = 1 | (4 if machine and not decrypt else 0)
+    extra = ctypes.create_string_buffer(entropy)
+    binding = Blob(len(entropy), ctypes.cast(extra, ctypes.POINTER(ctypes.c_ubyte)))
+    optional = ctypes.byref(binding) if entropy else None
+    if not operation(ctypes.byref(source), None, optional, None, None, flags, ctypes.byref(target)):
+        if machine:
+            raise ProtectionError('Сеанс не открывается на этом компьютере. Сохраните исходные файлы.')
         raise ProtectionError('Windows не открыла ключ. Восстановите его файлом и секретной фразой.')
     try:
         return ctypes.string_at(target.data, target.size)
     finally:
         free(target.data)
-
-
-def recovery_package(key: bytes, phrase: str) -> dict:
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
-    salt, nonce = secrets.token_bytes(16), secrets.token_bytes(12)
-    wrapping = Scrypt(salt=salt, length=32, n=SCRYPT_N, r=8, p=1).derive(normalize_phrase(phrase).encode())
-    identity = key_id(key)
-    data = AESGCM(wrapping).encrypt(nonce, key, (RECOVERY_FORMAT + identity).encode())
-    return {'format': RECOVERY_FORMAT, 'key_id': identity, 'salt': _b64(salt),
-            'nonce': _b64(nonce), 'data': _b64(data)}
 
 
 def recover_key(package: dict, phrase: str) -> bytes:
@@ -98,6 +94,11 @@ def recover_key(package: dict, phrase: str) -> bytes:
         raise ProtectionError('Файл или секретная фраза не подходят. Данные профилей не изменены.') from None
 
 
+def _validate_identity(identity):
+    if not isinstance(identity, str) or len(identity) != 32 or any(c not in '0123456789abcdef' for c in identity):
+        raise ProtectionError('Идентификатор ключа повреждён. Используйте восстановление.')
+
+
 class KeyStore:
     def __init__(self):
         custom = os.getenv('HEART_KEYS_DIR')
@@ -110,8 +111,7 @@ class KeyStore:
         self.legacy_folders = [] if custom or not local else [Path(local) / 'TikTokHeart' / 'Keys']
 
     def _path(self, identity):
-        if not isinstance(identity, str) or len(identity) != 32 or any(c not in '0123456789abcdef' for c in identity):
-            raise ProtectionError('Идентификатор ключа повреждён. Используйте восстановление.')
+        _validate_identity(identity)
         return self.folder / (identity + '.dpapi')
 
     @staticmethod
@@ -159,38 +159,57 @@ class KeyStore:
         atomic_write_text(self.folder / 'active.json', json.dumps({'key_id': identity}))
         return identity
 
-    def ensure(self, identity=None):
-        with file_lock(self.folder / 'key_store'):
-            active = self.folder / 'active.json'
-            if identity is None and not active.exists():
-                for folder in self.legacy_folders:
-                    previous = folder / 'active.json'
-                    if previous.exists():
-                        try:
-                            identity = json.loads(previous.read_text(encoding='utf-8'))['key_id']
-                        except Exception:
-                            raise ProtectionError('Запись прежнего ключа повреждена. Новый ключ не создаётся.') from None
-                        break
-                if identity is None and (any(self.folder.glob('*.dpapi')) or any(
-                        any(folder.glob('*.dpapi')) for folder in self.legacy_folders)):
-                    raise ProtectionError('Найден прежний ключ без записи выбора. Используйте восстановление; новый ключ не создаётся.')
-            if identity is None and active.exists():
-                try:
-                    identity = json.loads(active.read_text())['key_id']
-                except Exception:
-                    raise ProtectionError('Запись ключа повреждена. Новый ключ автоматически не создаётся.') from None
-            if identity:
-                key, _data = self.load(identity)
-                return key_id(key)
-            key = secrets.token_bytes(32)
-            raw = secrets.token_hex(24)
-            phrase = ' '.join(raw[i:i + 6] for i in range(0, 48, 6))
-            return self._save(key, phrase, recovery_package(key, phrase))
-
     def restore(self, package, phrase):
         key = recover_key(package, phrase)
         with file_lock(self.folder / 'key_store'):
             return self._save(key, ' '.join(normalize_phrase(phrase)[i:i + 6] for i in range(0, 48, 6)), package)
+
+
+@lru_cache(maxsize=1)
+def _device_binding() -> bytes:
+    """The public TPM identity supplements DPAPI. It is not a secret or a key."""
+    if os.name != 'nt':
+        raise ProtectionError('Привязка сеанса доступна только в Windows.')
+    provider = ctypes.c_void_p()
+    ncrypt = ctypes.WinDLL('ncrypt')
+    if ncrypt.NCryptOpenStorageProvider(ctypes.byref(provider), 'Microsoft Platform Crypto Provider', 0):
+        raise ProtectionError('Windows не нашла поставщика TPM.')
+    try:
+        size = ctypes.c_ulong()
+        data = ctypes.create_string_buffer(8192)
+        # NCRYPT_SILENT_FLAG. Neither identity nor digest leaves this process.
+        status = ncrypt.NCryptGetProperty(provider, 'PCP_EKPUB', data, len(data), ctypes.byref(size), 0x40)
+        if status or not 1 <= size.value <= len(data):
+            raise ProtectionError('Не удалось получить привязку TPM.')
+        return hashlib.sha256(b'TikTok Heart session v2\0' + data.raw[:size.value]).digest()
+    finally:
+        ncrypt.NCryptFreeObject(provider)
+
+
+def _machine_key(config):
+    if config['binding'] not in ('tpm', 'windows'):
+        raise ProtectionError('Неизвестный формат привязки сеанса.')
+    entropy = _device_binding() if config['binding'] == 'tpm' else b''
+    key = dpapi(_unb64(config['wrapped']), decrypt=True, machine=True, entropy=entropy)
+    if len(key) != 32 or key_id(key) != config['key_id']:
+        raise ProtectionError('Ключ сеанса не соответствует настройкам.')
+    return key
+
+
+def machine_record(key: bytes, *, require_tpm=False) -> dict:
+    try:
+        entropy = _device_binding()
+    except ProtectionError:
+        if require_tpm or os.name != 'nt':
+            raise
+        # A new Windows installation without TPM still has machine-scoped DPAPI.
+        # An existing record never falls back to another binding.
+        entropy = b''
+    config = {'version': 2, 'enabled': True, 'binding': 'tpm' if entropy else 'windows',
+              'key_id': key_id(key), 'wrapped': _b64(dpapi(key, machine=True, entropy=entropy))}
+    if _machine_key(config) != key:
+        raise ProtectionError('Не удалось проверить сохранение ключа сеанса.')
+    return config
 
 
 class ProfileProtection:
@@ -203,44 +222,60 @@ class ProfileProtection:
             return {}
         try:
             data = json.loads(self.path.read_text(encoding='utf-8'))
-            KeyStore()._path(data['key_id'])
-            if data.get('version') != 1 or data.get('enabled') is not True:
+            _validate_identity(data['key_id'])
+            if data.get('version') not in (1, 2) or data.get('enabled') is not True:
                 raise ValueError('format')
+            if data['version'] == 2 and (data.get('binding') not in ('tpm', 'windows') or not data.get('wrapped')):
+                raise ValueError('binding')
             return data
         except Exception:
             raise ProtectionError('Настройки защиты повреждены. Используйте восстановление профилей.') from None
 
+    def prepare_browser(self):
+        if os.name != 'nt':
+            return
+        with file_lock(self.path):
+            if self.path.exists():
+                self.key()
+                return
+            if any((self.root / 'profiles').glob('*/browser.heart-vault')):
+                raise ProtectionError('Сохранённые сеансы требуют прежнего ключа. Новый ключ не создан.')
+            record = machine_record(secrets.token_bytes(32))
+            atomic_write_text(self.path, json.dumps(record))
+
     def key(self):
-        identity = self.config().get('key_id')
+        config = self.config()
+        if config.get('version') == 2:
+            return _machine_key(config)
+        identity = config.get('key_id')
         if not identity:
-            raise ProtectionError('Защита ещё не включена.')
+            raise ProtectionError('Нет прежней настройки шифрования.')
         return KeyStore().load(identity)[0]
 
     def status(self):
+        automatic = False
         try:
             config = self.config()
+            automatic = config.get('version') == 2
             identity = config.get('key_id')
             available = False
             if identity:
-                KeyStore().load(identity)
+                self.key()
                 available = True
             from yara_app.profile_vault import browser_vault_status
             problems = sum(bool(browser_vault_status(p / 'browser').get('protection_error'))
                            for p in (self.root / 'profiles').iterdir() if p.is_dir()) if (self.root / 'profiles').exists() else 0
-            return {'enabled': bool(config), 'key_id': identity, 'key_available': available, 'problem_profiles': problems}
+            return {'enabled': bool(config), 'automatic': automatic, 'key_id': identity, 'key_available': available, 'problem_profiles': problems}
         except ProtectionError as exc:
-            return {'enabled': self.path.exists(), 'key_available': False, 'error': str(exc)}
-
-    def initialize(self):
-        config = self.config()
-        identity = KeyStore().ensure(config.get('key_id'))
-        atomic_write_text(self.path, json.dumps({'version': 1, 'enabled': True, 'key_id': identity}))
-        return identity
+            return {'enabled': self.path.exists(), 'automatic': automatic, 'key_available': False, 'error': str(exc)}
 
     def recovery(self):
-        identity = self.config().get('key_id')
+        config = self.config()
+        if config.get('version') == 2:
+            raise ProtectionError('Доступ к сеансу привязан к компьютеру.')
+        identity = config.get('key_id')
         if not identity:
-            raise ProtectionError('Сначала включите защиту.')
+            raise ProtectionError('Нет прежней настройки шифрования.')
         _key, data = KeyStore().load(identity)
         folder = Path.home() / 'Downloads'
         folder.mkdir(parents=True, exist_ok=True)
@@ -250,9 +285,12 @@ class ProfileProtection:
 
     def restore(self, package, phrase):
         try:
-            expected = json.loads(self.path.read_text()).get('key_id') if self.path.exists() else None
+            existing = json.loads(self.path.read_text()) if self.path.exists() else {}
         except (OSError, ValueError):
-            expected = None
+            existing = {}
+        if existing.get('version') == 2:
+            raise ProtectionError('Сеанс этого компьютера нельзя заменить прежним ключом.')
+        expected = existing.get('key_id')
         profiles = self.root / 'control/profiles.json'
         raw = json.loads(profiles.read_text(encoding='utf-8-sig')) if profiles.exists() else {}
         if raw.get('format') == CONFIG_FORMAT:
@@ -291,7 +329,7 @@ def encode_profile_config(path, text):
         return text
     manager = ProfileProtection(path.parent.parent)
     config = manager.config()
-    if not config:
+    if not config or config.get("version") == 2:
         return text
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     nonce = secrets.token_bytes(12)

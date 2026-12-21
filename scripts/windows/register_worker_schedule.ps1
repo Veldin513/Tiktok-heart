@@ -104,9 +104,9 @@ function New-WorkerAction {
 function Remove-WorkerTaskIfExists {
     param([string]$Name)
 
-    $existing = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
+    $existing = Get-ScheduledTask -TaskPath '\' -TaskName $Name -ErrorAction SilentlyContinue
     if ($existing) {
-        Unregister-ScheduledTask -TaskName $Name -Confirm:$false
+        Unregister-ScheduledTask -TaskPath '\' -TaskName $Name -Confirm:$false
         Write-Host "Removed scheduled task: $Name"
     }
 }
@@ -116,7 +116,7 @@ function Grant-WorkerTaskAccess {
 
     # Tasks registered once from an elevated window must remain editable by
     # this same user when the app/worker runs with normal privileges.
-    if (-not (Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue)) { return }
+    if (-not (Get-ScheduledTask -TaskPath '\' -TaskName $Name -ErrorAction SilentlyContinue)) { return }
     $service = New-Object -ComObject "Schedule.Service"
     $service.Connect()
     $task = $service.GetFolder("\").GetTask($Name)

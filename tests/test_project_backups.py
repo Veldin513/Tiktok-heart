@@ -5,7 +5,9 @@ import os
 import zipfile
 from pathlib import Path
 
-from yara_app.project_adapter import ProjectAdapter
+import pytest
+
+from yara_app.project_adapter import DamagedSettings, ProjectAdapter
 
 
 def _write(path: Path, text: str = "data") -> None:
@@ -126,18 +128,22 @@ def test_restore_auth_backup_restores_selected_profile_and_makes_pre_restore_bac
     adapter = ProjectAdapter(tmp_path)
     _write(tmp_path / "profiles" / "main" / "browser" / "user_data" / "Local State", "old-local-state")
     _write(tmp_path / "profiles" / "main" / "browser" / "user_data" / "Default" / "Network" / "Cookies", "old-cookies")
-    _write(tmp_path / "profiles" / "main" / "state" / "last_send_sample.txt", "old-state")
+    _write(tmp_path / "profiles" / "main" / "state" / "last_send_sample.txt", "1000")
+    _write(tmp_path / "profiles" / "main" / "state" / "session_validation.json", '{"valid":true}')
 
     backup = adapter.create_auth_backup("main")
     _write(tmp_path / "profiles" / "main" / "browser" / "user_data" / "Local State", "changed")
-    _write(tmp_path / "profiles" / "main" / "state" / "last_send_sample.txt", "changed-state")
+    _write(tmp_path / "profiles" / "main" / "state" / "last_send_sample.txt", "2000")
+    _write(tmp_path / "profiles" / "main" / "state" / "session_validation.json", '{"valid":false}')
 
     result = adapter.restore_auth_backup("main", backup["name"])
 
     assert result["ok"] is True
     assert result["restored_count"] >= 3
     assert (tmp_path / "profiles" / "main" / "browser" / "user_data" / "Local State").read_text(encoding="utf-8") == "old-local-state"
-    assert (tmp_path / "profiles" / "main" / "state" / "last_send_sample.txt").read_text(encoding="utf-8") == "old-state"
+    assert (tmp_path / "profiles" / "main" / "state" / "session_validation.json").read_text() == '{"valid":true}'
+    assert (tmp_path / "profiles" / "main" / "state" / "last_send_sample.txt").read_text() == "2000"
+    assert result["preserved_count"] == 1
     assert Path(result["pre_restore_backup"]["path"]).exists()
 
 
@@ -167,3 +173,58 @@ def test_backup_cleanup_distinguishes_profiles_with_common_prefix(tmp_path):
     assert adapter._auth_backup_files('main_work') == [other]
     adapter.prune_auth_backups('main', keep_latest=0)
     assert other.exists() and not own.exists()
+
+
+@pytest.mark.parametrize('case', ['replaced', 'malformed', 'foreign', 'unsafe_key', 'duplicate_key', 'invalid_id', 'fixed'])
+def test_profile_list_repair_rejects_bad_copy_or_stale_screen(tmp_path, case):
+    app = ProjectAdapter(tmp_path)
+    app.ensure_runtime_files()
+    app.add_target('default', 'Friend', '@test_friend')
+    healthy = app.profiles_path.read_bytes()
+    revision = app.control_state_path.read_bytes()
+    path = Path(app.create_auth_backup('default')['path'])
+    app.profiles_path.write_bytes(b'{damaged')
+    with pytest.raises(DamagedSettings) as failure:
+        app.ensure_runtime_files()
+    if case in {'malformed', 'foreign', 'unsafe_key', 'duplicate_key'}:
+        with zipfile.ZipFile(path, 'w') as archive:
+            archive.writestr('BACKUP_MANIFEST.json', json.dumps({'profile_key': 'foreign' if case == 'foreign' else 'default'}))
+            archive.writestr('control/profiles.json', {'malformed': '{bad',
+                              'duplicate_key': '{"default": [{"name": "Friend"}], "default": []}',
+                              'unsafe_key': '{"default": [], "../outside": []}'}.get(case, healthy))
+    choice, = app.backups.profile_recovery_choices()
+    if case == 'replaced':
+        path.write_bytes(b'changed')
+    if case == 'fixed':
+        app.profiles_path.write_bytes(healthy)
+    token = str(path) if case == 'invalid_id' else choice['id']
+    with pytest.raises(ValueError):
+        app.recover_damaged_settings(failure.value.revision, profile_copy=token)
+    assert app.profiles_path.read_bytes() == (healthy if case == 'fixed' else b'{damaged')
+    assert app.control_state_path.read_bytes() == revision
+    assert not list((tmp_path / 'backups').glob('*_damaged*'))
+
+
+def test_repair_legacy_profile_list_before_control_file_keeps_only_current_grants(tmp_path):
+    app = ProjectAdapter(tmp_path)
+    app.ensure_runtime_files()
+    records = [{'key': 'default', 'telegram_owner_id': 200, 'targets': [{'name': 'Friend'}]},
+               {'key': 'other', 'telegram_owner_id': 300, 'targets': []}]
+    app.profiles_path.write_text(json.dumps(records))
+    app.create_auth_backup('default')
+    config = {'allowed_chat_ids': [100, 300], 'admin_chat_ids': [100],
+              'profile_owners': {'default': '200', 'other': '300'}}
+    app.telegram_config_path.write_text(json.dumps(config))
+    app.profiles_path.write_bytes(b'{damaged profiles')
+    app.control_state_path.write_bytes(b'{damaged control')
+    choice, = app.backups.profile_recovery_choices()
+    for token in (choice['id'], None):
+        with pytest.raises(DamagedSettings) as failure:
+            app.ensure_runtime_files()
+        app.recover_damaged_settings(failure.value.revision, profile_copy=token)
+    del records[0]['telegram_owner_id']
+    assert app._read_json(app.profiles_path, None) == records
+    assert json.loads(app.telegram_config_path.read_text()) == config
+    assert app.get_control_state()['paused'] and app.get_control_state()['dry_run']
+    assert {p.read_bytes() for p in (tmp_path / 'backups').glob('*_damaged*')} == {
+        b'{damaged profiles', b'{damaged control'}

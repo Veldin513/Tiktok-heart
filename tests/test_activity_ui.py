@@ -64,6 +64,8 @@ def test_overview_to_archive(desktop, theme, width):
     assert p.evaluate('document.documentElement.scrollWidth <= innerWidth')
     p.click('#home-all-runs')
     p.wait_for_selector('.run-entry')
+    assert p.locator('#tab-runs').get_attribute('aria-pressed') == 'true'
+    assert 'alpha stopped' in p.inner_text('.run-entry[data-run="alpha2"] summary')
     assert p.locator('.run-entry').count() == 5
     p.select_option('#runs-filter', 'problem')
     assert p.locator('.run-entry').count() == 3
@@ -152,3 +154,64 @@ def test_updates_need_explicit_confirmation(desktop, action):
     assert received == [(first, {}), (action, {'token': action})]
     assert 'Перезапустите' in page.inner_text('#update-message')
     assert not page.locator('#source-updates button:visible').count()
+
+
+def test_home_opens_history_after_process_exits_without_a_final_write(desktop):
+    page = desktop
+    page.route('**/api/run-activity?*', lambda r: r.fulfill(json={
+        'ok': True, 'data': {'profile_key': 'alpha', 'runs': []},
+    }))
+    page.evaluate("""() => {
+        state.launchProfileKey = 'alpha';
+        window.snapshot = {history_revision: 'same', queue:{}, run:{run_id:'alpha0',outcome:{code:'running'}}};
+        return activity.showHome('alpha', snapshot);
+    }""")
+    assert page.is_disabled('#home-last-result')
+    page.route('**/api/run-activity?*', _history)
+    page.evaluate("""() => {
+        snapshot.run.outcome.code = 'unknown';
+        return activity.showHome('alpha', snapshot);
+    }""")
+    assert page.is_enabled('#home-last-result')
+    assert page.get_attribute('#home-last-result', 'data-run') == 'alpha0'
+
+
+@pytest.mark.parametrize(('action', 'http_status'), [
+    pytest.param('status', 500, id='status'),
+    pytest.param('rollback', 400, id='rollback'),
+    pytest.param('rollback', 500, id='rollback-unconfirmed'),
+])
+def test_failed_update_request_clears_previous_actions(desktop, action, http_status):
+    page = desktop
+    received = []
+
+    def respond(route):
+        endpoint = route.request.url.rsplit('/', 1)[-1]
+        received.append(endpoint)
+        if len(received) == 1:
+            token = 'rollback' if action == 'rollback' else ''
+            return route.fulfill(json={'ok': True, 'data': {
+                'current_version': '2.3.1', 'available_version': '2.3.2',
+                'install_token': 'install', 'rollback_token': token, 'rollback_version': '2.3.0' if token else ''}})
+        if len(received) == 2:
+            return route.fulfill(status=http_status, json={'ok': False, 'error': 'Локальная копия изменилась.'})
+        route.fulfill(json={'ok': True, 'data': {'current_version': '2.3.1', 'rollback_token': ''}})
+
+    page.route('**/api/updates/*', respond)
+    page.evaluate('applyUiMode("advanced");activateView("services")')
+    page.click('#update-check')
+    page.wait_for_selector('#update-install')
+    page.click('#update-' + action)
+    if action == 'rollback':
+        page.click('#confirm-accept')
+    if action == 'rollback' and http_status == 500:
+        # A server failure may have happened after the rollback. Only recheck the local state.
+        page.locator('#update-message').get_by_text('Сейчас установлена версия 2.3.1', exact=False).wait_for()
+    else:
+        page.locator('#update-message').get_by_text('Локальная копия изменилась.').wait_for()
+        assert not page.locator('#update-rollback:visible, #update-install:visible').count()
+        assert received == ['check', action]
+        page.click('#update-status')
+    page.wait_for_function("document.querySelector('#update-message').textContent.includes('нет копии')")
+    assert not page.locator('#update-rollback:visible, #update-install:visible').count()
+    assert received == ['check', action, 'status']

@@ -27,12 +27,10 @@ remain in `profiles/`.
 
 ## Chrome session import
 
-The primary login flow launches installed Google Chrome with a separate user-data
-directory and no automation or debugging flags for manual login. Verification and
-routine runs then use the Chrome channel, hidden, with the same saved profile.
-Neither this choice nor browser launch settings guarantee that TikTok will retain
-the session. No unattended password, QR login, or session renewal is attempted.
-The cURL and file-copy importers remain secondary options.
+Open **Браузер** and choose a profile. Use a QR code or an interactive sign-in.
+For a manual login, click **Открыть TikTok** under **В отдельном окне Chrome**.
+This opens a dedicated Chrome profile. Close the window after signing in and
+click **Я вошёл — проверить**. If the session expires, sign in again.
 
 The desktop importer and `scripts/windows/import_chrome_session.bat` use the
 same validation and preserve the current profile if the copy is unusable.
@@ -52,11 +50,7 @@ pytest
 
 ## Config files
 
-Create runtime files from examples in `control/`:
-
-- `profiles.json`
-- `control_state.json`
-- `telegram_bot_v2.json`
-- `ui_state.json`
-
-The repository tracks only `*.example.json` files to avoid leaking private data and secrets.
+On first launch the application creates a default profile and its control
+state. Use the desktop settings to configure Telegram if needed. Keep existing
+runtime files when updating. The examples in the source checkout are reference
+files for development. See the [installation guide](../INSTALL.md).

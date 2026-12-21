@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$SelfTest,
     [switch]$NoBrowser,
     [switch]$BootForce
@@ -16,7 +16,7 @@ New-Item -ItemType Directory -Force -Path $logsDir | Out-Null
 
 function Write-SchedulerLog {
     param([string]$Message)
-    $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $timestamp = Get-Date -Format "dd.MM.yyyy HH:mm:ss"
     $line = "$timestamp $Message"
     $encoding = New-Object System.Text.UTF8Encoding($false)
     for ($attempt = 0; $attempt -lt 5; $attempt++) {
@@ -82,7 +82,6 @@ function Resolve-Python {
 
 try {
     $python = Resolve-Python
-    Write-SchedulerLog "Starting worker via $python"
     $starterArgs = @()
     if ($SelfTest) {
         $starterArgs += "--self-test"
@@ -92,13 +91,13 @@ try {
     }
     if ($BootForce) {
         $starterArgs += "--boot-force"
-        Write-SchedulerLog "Startup cooldown bypass requested by Windows startup task."
     }
     Push-Location $repoRoot
     try {
         $previousErrorActionPreference = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
-        $output = & $python $starter @starterArgs 2>&1
+        $LASTEXITCODE = $null
+        & $python $starter @starterArgs *> $null
         $exitCode = $LASTEXITCODE
         $ErrorActionPreference = $previousErrorActionPreference
     }
@@ -108,16 +107,22 @@ try {
         }
         Pop-Location
     }
-    foreach ($line in $output) {
-        Write-SchedulerLog ([string]$line)
-    }
     if ($null -eq $exitCode) {
-        $exitCode = 0
+        $exitCode = 1
     }
-    Write-SchedulerLog "Starter finished with exit code $exitCode"
+    # Python records normal starts and handled failures (3) directly.
+    if ($SelfTest -and $exitCode -eq 0) {
+        Write-SchedulerLog "[INFO] Самотест запуска пройден. Отправки не было."
+    }
+    elseif ($SelfTest -and $exitCode -eq 2) {
+        Write-SchedulerLog "[WARNING] Самотест не пройден. Откройте раздел «Диагностика»."
+    }
+    elseif ($exitCode -ne 0 -and $exitCode -ne 3) {
+        Write-SchedulerLog "[ERROR] Запуск прерван. Проверьте установку приложения в разделе «Диагностика»."
+    }
     exit $exitCode
 }
 catch {
-    Write-SchedulerLog "ERROR: $($_.Exception.Message)"
+    Write-SchedulerLog "[ERROR] Не удалось запустить приложение. Проверьте установку и права доступа к папке."
     exit 1
 }

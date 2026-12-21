@@ -66,21 +66,22 @@ def test_real_local_output_of_one_off_launch_is_visible_in_its_own_log(journal, 
 def test_source_can_be_changed_after_first_read_failed(journal, window):
     adapter, read = journal
     page, _, _ = window
-    adapter.log_files('alpha')['log'].write_text('fallback event', encoding='utf-8')
+    adapter.log_files('alpha')['auth_debug'].write_text('fallback event', encoding='utf-8')
     def handle(route):
         query = urlparse(route.request.url).query
-        if parse_qs(query)['name'] == ['worker_stdout']:
+        if parse_qs(query)['name'] == ['log']:
             route.fulfill(status=500, json={'ok': False, 'error': 'Ошибка чтения'})
         else:
             route.fulfill(json={'ok': True, 'data': read(query)})
     page.route('**/api/logs?*', handle)
     page.click('#mode-toggle')
     page.click('[data-view="logs"]')
+    page.click('#tab-events')
     page.locator('#logs').get_by_text('Ошибка чтения').wait_for()
     options = page.locator('#log-source option').evaluate_all(
         'opts => opts.map(o => ({value:o.value,label:o.text,profile:o.dataset.profile==="true"}))')
     assert options == read('name=log&profile_key=alpha')['options']
-    page.select_option('#log-source', 'log')
+    page.select_option('#log-source', 'auth_debug')
     page.locator('#logs').get_by_text('fallback event').wait_for()
 
 
@@ -105,9 +106,10 @@ def test_journal_shows_selected_profile_and_common_logs_separately(journal, wind
     page.select_option('#launch-profile', 'beta')
     page.click('#mode-toggle')
     page.click('.home-history [data-open-log-source]')
+    page.click('#log-alternate')
     page.wait_for_function("document.querySelector('#logs').innerText.includes('second beta')")
     assert page.locator('#log-profile').input_value() == 'beta'
-    assert page.locator('.log-line').all_text_contents() == ['second beta', 'first']
+    assert page.locator('.log-line').all_text_contents() == ['first', 'second beta']
     assert 'beta' in page.locator('#log-folder').get_attribute('data-open-path')
     page.select_option('#log-filter', 'errors')
     page.locator('#logs').get_by_text('Совпадений нет', exact=False).wait_for()
@@ -122,7 +124,8 @@ def test_journal_shows_selected_profile_and_common_logs_separately(journal, wind
     page.select_option('#log-source', 'auth_debug')
     page.locator('#logs').get_by_text('ещё не создан', exact=False).wait_for()
     assert page.locator('[data-open-current-log]').is_disabled()
-    page.select_option('#log-source', 'worker_stdout')
+    page.select_option('#log-source', 'log')
+    page.click('#log-alternate')
     page.locator('#logs').get_by_text('second beta').wait_for()
     assert page.locator('#launch-profile').input_value() == 'beta'
     assert not any(method == 'POST' for method, *_ in calls)
@@ -131,7 +134,7 @@ def test_journal_shows_selected_profile_and_common_logs_separately(journal, wind
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
 
 
-def test_automatic_source_keeps_scroll_and_search_until_reset(journal, window):
+def test_events_keep_scroll_search_and_source_when_new_output_arrives(journal, window):
     adapter, read = journal
     page, _, _ = window
     files = adapter.log_files('alpha')
@@ -139,6 +142,7 @@ def test_automatic_source_keeps_scroll_and_search_until_reset(journal, window):
     page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
     page.click('#mode-toggle')
     page.click('[data-view="logs"]')
+    page.click('#tab-events')
     page.locator('#logs').get_by_text('[ERROR] event 129', exact=True).wait_for()
     assert page.input_value('#log-source') == 'log'
     page.eval_on_selector('#logs', 'el => el.scrollTop = 350')
@@ -154,8 +158,11 @@ def test_automatic_source_keeps_scroll_and_search_until_reset(journal, window):
     page.wait_for_function('document.querySelector("#logs-meta").textContent.includes("130 из 130")')
     assert page.input_value('#log-source') == 'log'
     page.click('#log-reset')
+    page.locator('#logs').get_by_text('[ERROR] event 129', exact=True).wait_for()
+    assert page.input_value('#log-source') == 'log'
+    page.click('#log-alternate')
     page.locator('#logs').get_by_text('fresh run').wait_for()
-    assert page.input_value('#log-source') == 'worker_stdout'
+    assert 'Технические подробности' in page.inner_text('#log-events h2')
 
 
 def test_stale_log_response_cannot_overwrite_new_profile(journal, window):
@@ -163,7 +170,7 @@ def test_stale_log_response_cannot_overwrite_new_profile(journal, window):
     page, _, _ = window
     pending = []
     for profile in ('alpha', 'beta'):
-        adapter.log_files(profile)['worker_stdout'].write_text(profile, encoding='utf-8')
+        adapter.log_files(profile)['log'].write_text(profile, encoding='utf-8')
 
     def route(request):
         query = urlparse(request.request.url).query
@@ -175,13 +182,14 @@ def test_stale_log_response_cannot_overwrite_new_profile(journal, window):
     page.route('**/api/logs?*', route)
     page.click('#mode-toggle')
     page.click('[data-view="logs"]')
+    page.click('#tab-events')
     page.locator('#logs').get_by_text('alpha').wait_for()
     with page.expect_request('**/api/logs?*profile_key=beta*'):
         page.select_option('#log-profile', 'beta')
     assert 'alpha' not in page.locator('#logs').inner_text()
     page.select_option('#log-profile', 'alpha')
     page.locator('#logs').get_by_text('alpha').wait_for()
-    pending.pop().fulfill(json={'ok': True, 'data': read('profile_key=beta')})
+    pending.pop().fulfill(json={'ok': True, 'data': read('name=log&profile_key=beta')})
     page.wait_for_load_state('networkidle')
     assert page.locator('#logs').inner_text() == 'alpha'
     assert page.locator('#log-profile').input_value() == 'alpha'
@@ -239,12 +247,24 @@ def test_latest_run_opens_real_events_and_manual_source_stays_selected(journal, 
     page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
     page.click('#mode-toggle')
     page.click('[data-view="logs"]')
+    page.click('#tab-events')
     page.click('#log-latest')
     page.locator('#logs').get_by_text('first', exact=False).wait_for()
     assert page.input_value('#log-source') == 'log'
-    page.select_option('#log-source', 'worker_stdout')
-    page.locator('#logs').get_by_text('ещё не создан', exact=False).wait_for()
-    page.click('#log-alternate')
+    assert page.locator('#log-source option[value="worker_stdout"]').inner_text() == 'Технические'
+    assert page.locator('#log-alternate').is_hidden()
+    adapter.log_files('beta')['worker_stdout'].write_text(
+        'Traceback (most recent call last):\n  File "test.py"\nRuntimeError: example', encoding='utf-8')
+    page.click('#refresh-button')
+    page.get_by_role('button', name='Посмотреть ошибку').click()
+    page.locator('#logs').get_by_text('RuntimeError: example').wait_for()
+    assert page.locator('.log-line').all_text_contents() == [
+        'Traceback (most recent call last):', '  File "test.py"', 'RuntimeError: example']
+    assert page.input_value('#log-profile') == 'beta'
+    page.select_option('#log-filter', 'errors')
+    page.wait_for_function('document.querySelectorAll(".log-line").length === 2')
+    assert page.locator('.log-line.error').last.inner_text() == 'RuntimeError: example'
+    page.get_by_role('button', name='К сводке').click()
     page.locator('#logs').get_by_text('first', exact=False).wait_for()
     assert page.input_value('#log-source') == 'log'
     assert page.input_value('#log-profile') == 'beta'
@@ -281,12 +301,13 @@ def test_newest_profile_output_ignores_stale_or_blank_files(journal):
 def test_open_from_browser_preserves_its_profile(journal, window):
     adapter, read = journal
     page, _, _ = window
-    adapter.log_files('beta')['worker_stdout'].write_text('beta worker', encoding='utf-8')
+    adapter.log_files('beta')['log'].write_text('beta worker', encoding='utf-8')
     page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
     page.click('#mode-toggle')
     page.click('[data-view="browser"]')
     page.select_option('#bot-profile', 'beta')
     page.keyboard.press('Control+8')
+    page.click('#tab-events')
     page.locator('#logs').get_by_text('beta worker').wait_for()
     assert page.input_value('#log-profile') == 'beta'
     assert page.input_value('#launch-profile') == 'alpha'
@@ -312,6 +333,8 @@ def test_worker_exit_refreshes_visible_log_once_without_polling(journal, window)
     page.evaluate('refresh()')
     page.click('#mode-toggle')
     page.click('[data-view="logs"]')
+    page.click('#tab-events')
+    page.click('#log-alternate')
     page.locator('#logs').get_by_text('before').wait_for()
     assert len(pending) == 1
     initial = len(requests)
@@ -356,7 +379,7 @@ def test_log_pages_remain_stable_on_append_but_reset_on_replace_or_profile_switc
 @pytest.mark.parametrize('budget', [18, 19, 20, 33, 64])
 def test_byte_budget_does_not_drop_whole_records_or_split_utf8(journal, monkeypatch, budget):
     adapter, read = journal
-    monkeypatch.setattr('app_shell.server.LOG_PAGE_BYTES', budget)
+    monkeypatch.setattr('yara_app.journal_reader.LOG_PAGE_BYTES', budget)
     rows = [f'{index} привет' for index in range(20)]
     adapter.log_files('alpha')['log'].write_bytes(('\r\n'.join(rows) + '\r\n').encode())
     query = 'name=log&profile_key=alpha'
@@ -393,7 +416,7 @@ def test_mask_before_counting_and_never_render_part_of_oversized_entry(journal, 
     result = read(query + '&search=fakeprivatevalue')
     assert result['shown'] == result['counts']['all'] == 0
     assert 'fakeprivatevalue' not in str(result)
-    monkeypatch.setattr('app_shell.server.LOG_PAGE_BYTES', 50)
+    monkeypatch.setattr('yara_app.journal_reader.LOG_PAGE_BYTES', 50)
     log.write_bytes(b'first\nsessionid=' + b'fakeprivatevalue' * 8 + b'\nlast\n')
     before = ''
     rows, skipped = [], False
@@ -418,36 +441,36 @@ def test_install_log_navigation_and_context(journal, window, theme, width):
     page.evaluate('theme => { state.autoRefresh = false; applyTheme(theme); applyUiMode("advanced"); }', theme)
     page.set_viewport_size({'width': width, 'height': 820})
     page.click('[data-view="logs"]')
+    page.click('#tab-events')
     page.select_option('#log-source', 'installation')
     page.fill('#log-lines', '40')
     page.press('#log-lines', 'Tab')
-    page.wait_for_selector('#log-older:enabled')
+    page.wait_for_function('document.querySelectorAll(".log-line").length === 40')
+    assert page.locator('#log-older, #log-newer, .log-pages').count() == 0
     assert page.is_disabled('#log-profile')
     assert page.locator('.log-line').first.inner_text() == 'Шаг 100'
     page.fill('#log-search', 'Шаг 55')
     page.locator('#logs').get_by_text('Совпадений нет', exact=False).wait_for()
-    page.click('#log-older')
+    page.focus('#logs')
+    page.keyboard.press('PageDown')
     page.locator('.log-line').get_by_text('Шаг 55', exact=True).wait_for()
     assert page.inner_text('.log-line mark') == 'Шаг 55'
     page.click('#log-reset')
-    page.locator('.log-line').first.get_by_text('Шаг 60', exact=True).wait_for()
+    page.wait_for_function('document.querySelectorAll(".log-line").length === 80')
+    assert page.locator('.log-line').first.inner_text() == 'Шаг 100'
     with install.open('ab') as stream:
         stream.write(b'\r\nnew\n')
-    page.evaluate('loadLogs()')
-    assert page.locator('.log-line').first.inner_text() == 'Шаг 60'
+    page.eval_on_selector('#logs', 'box => box.scrollTop = box.scrollHeight')
+    page.wait_for_function('document.querySelectorAll(".log-line").length === 101')
+    assert page.locator('.log-line').all_text_contents() == [f'Шаг {i}' for i in range(100, -1, -1)]
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-    page.click('#log-older')
-    page.locator('#log-page').get_by_text('Страница 3').wait_for()
-    assert page.is_disabled('#log-older')
-    page.click('#log-newer')
-    page.locator('#log-page').get_by_text('Страница 2').wait_for()
-    page.click('#log-newest')
+    page.click('#log-jump')
     page.locator('.log-line').first.get_by_text('new').wait_for()
-    page.click('#log-older')
-    page.locator('#log-page').get_by_text('Страница 2').wait_for()
+    page.eval_on_selector('#logs', 'box => box.scrollTop = box.scrollHeight')
+    page.wait_for_function('document.querySelectorAll(".log-line").length === 80')
     page.select_option('#log-source', 'auth_debug')
     page.locator('#logs').get_by_text('TikTok', exact=False).wait_for()
-    assert page.is_hidden('.log-pages')
+    assert page.is_hidden('#log-extend')
     assert page.input_value('#log-profile') == 'alpha'
     assert not any(method == 'POST' for method, *_ in calls)
 
@@ -464,11 +487,318 @@ def test_refresh_preserves_first_visible_row_even_when_page_size_stays_constant(
     page.eval_on_selector('#logs', 'el => el.scrollTop = 350')
     top = 'el => [...el.children].find(n => n.getBoundingClientRect().bottom > el.getBoundingClientRect().top + 1).textContent'
     anchor = page.eval_on_selector('#logs', top)
+    retained = page.locator('.log-line').nth(12).element_handle()
     with log.open('ab') as stream:
         stream.write(b'[INFO] "row" 250\n[INFO] "row" 251\n')
     page.evaluate('loadLogs()')
     assert page.locator('.log-line').first.inner_text() == '[INFO] "row" 251'
     assert page.eval_on_selector('#logs', top) == anchor
+    assert retained.evaluate('el => el === el.parentElement?.children[14]')
     same = page.locator('.log-line').first.element_handle()
     page.evaluate('loadLogs()')
     assert same.evaluate('el => el.isConnected')
+
+
+def test_repeated_events_group_without_losing_times_or_search_matches(journal, window):
+    adapter, read = journal
+    page, _, _ = window
+    log = adapter.log_files('alpha')['log']
+    log.write_text('\n'.join(f'19.12.2026 10:{stamp} [WARNING] Вход недоступен'
+                             for stamp in ('00:00', '02:02', '02:03', '02:04')), encoding='utf8')
+    page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
+    page.evaluate('applyUiMode("advanced");activateView("logs", "log")')
+    page.wait_for_selector('.log-repeat')
+    assert page.locator('.log-line').count() == 2
+    assert page.locator('.log-repeat').inner_text() == '×3'
+    page.locator('.log-repeat').click()
+    page.wait_for_function('document.querySelectorAll(".log-line").length === 4')
+    assert '10:02:03' in page.inner_text('#logs')
+    page.fill('#log-search', 'Вход')
+    page.wait_for_function('document.querySelectorAll(".log-line mark").length === 4')
+    page.fill('#log-search', 'недоступен')
+    page.wait_for_function('document.querySelector(".log-line mark")?.textContent === "недоступен"')
+    assert len(log.read_text('utf8').splitlines()) == 4
+
+
+def test_old_console_copies_are_scoped_and_do_not_displace_events(journal):
+    adapter, read = journal
+    event = '20.12.2026 10:02:13 [INFO] Проверяем чат'
+    files = adapter.log_files('alpha')
+    files['log'].write_text(event, encoding='utf-8')
+    os.utime(files['log'], (100, 100))
+    files['worker_stdout'].write_text(event, encoding='utf-8')
+    query = 'profile_key=alpha&name=worker_stdout'
+    for source in ('worker_stdout', 'log'):
+        latest = read(f'name={source}&profile_key=alpha&newest=1')
+        assert latest['name'] == 'log'
+        assert latest['lines'][0]['text'] == event and not latest['lines'][0].get('mirrored')
+    assert read(query)['alternate'] == 'log'
+    adapter.log_files('beta')['worker_stdout'].write_text(event, encoding='utf-8')
+    assert not read('name=worker_stdout&profile_key=beta')['lines'][0].get('mirrored')
+    records = [event, event.replace('13 ', '14 '), event.replace('INFO', 'ERROR'), 'Traceback', 'RuntimeError']
+    files['worker_stdout'].write_text('\n'.join(records), encoding='utf-8')
+    mixed = read(query + '&newest=1')
+    assert mixed['name'] == 'worker_stdout'
+    assert [row.get('mirrored', False) for row in mixed['lines']] == [True, False, False, False, False]
+    files['log'].unlink()
+    assert not read(query)['lines'][0].get('mirrored')
+
+
+@pytest.mark.parametrize('source', ['log', 'worker_stdout'])
+def test_legacy_steps_are_converted_before_counting_and_search(journal, source):
+    adapter, read = journal
+    path = adapter.log_files('alpha')[source]
+    path.write_text(
+        '20.12.2026 10:02:13 [INFO] [lifecycle] worker_start profile=alpha pid=101\n'
+        '20.12.2026 10:02:13 [INFO] [phase:target_open_chat] start target=demo method=list\n'
+        '20.12.2026 10:02:14 [INFO] [phase:target_open_chat] finish 19.5ms ok=False\n'
+        '20.12.2026 10:02:16 [INFO] #ab123456 · Готово адресатов · 1\n'
+        'Traceback: password=private-test\n', encoding='utf-8')
+    before = path.read_bytes()
+    query = f'name={source}&profile_key=alpha&include_filters=1'
+    data = read(query)
+    assert 'private-test' not in str(data)
+    assert len(data['raw_lines']) == 5 and 'phase:target_open_chat' in data['raw_lines'][1]['text']
+    assert [row['raw_index'] for row in data['lines']] == [0, 2, 3, 4]
+    assert data['total'] == data['shown'] == data['counts']['all'] == 4
+    assert data['counts']['warnings'] == data['counts']['errors'] == 1
+    assert data['lines'][0]['converted'] and data['lines'][1]['converted']
+    assert data['lines'][2]['text'] == data['raw_lines'][3]['text']
+    assert not data['lines'][3].get('converted')
+    match = read(query + '&filter=warnings&search=переход')
+    assert match['shown'] == 1 and 'raw_lines' not in match
+    assert 'Переход в чат · 19.5 мс · этап прерван' in match['lines'][0]['text']
+    assert not read(query + '&search=private-test')['shown']
+    assert path.read_bytes() == before
+
+
+def test_file_cursor_survives_split_phase_and_mixed_generations(journal):
+    adapter, read = journal
+    path = adapter.log_files('alpha')['worker_stdout']
+    rows = [f'20.12.2026 10:00:00 [INFO] #1234abcd · Шаг {i}' for i in range(39)]
+    rows.extend([
+        '20.12.2026 10:00:01 [INFO] [phase:target_open_chat] start target=demo method=list run=1234abcd',
+        '20.12.2026 10:00:02 [INFO] [phase:target_open_chat] finish 17ms ok=True target=demo method=list run=1234abcd',
+    ])
+    rows.extend(f'20.12.2026 10:00:03 [INFO] #1234abcd · Шаг {i}' for i in range(39, 78))
+    path.write_text('\n'.join(rows) + '\n', encoding='utf-8')
+    query = 'name=worker_stdout&profile_key=alpha&include_filters=1&lines=40'
+    head = read(query)
+    assert head['older'] and 'demo · Переход в чат из списка · 17 мс' in head['lines'][0]['text']
+    with path.open('a', encoding='utf8') as stream:
+        stream.write('Следующий запуск\n')
+    older = read(query + '&before=' + head['older'])
+    assert not older['reset'] and not older['older']
+    assert [row['text'] for row in older['raw_lines'] + head['raw_lines']] == rows
+    assert len(older['lines']) == 39 and len(head['lines']) == 40
+    assert not any('phase:' in row['text'] for row in older['lines'] + head['lines'])
+
+
+def test_console_summary_keeps_crash_and_allows_inspecting_copies(journal, window):
+    adapter, read = journal
+    page, calls, _ = window
+    event = '20.12.2026 10:02:13 [INFO] Проверяем чат'
+    files = adapter.log_files('alpha')
+    files['worker_stdout'].write_text(event, encoding='utf-8')
+    os.utime(files['worker_stdout'], (100, 100))
+    files['log'].write_text(event, encoding='utf-8')
+    page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
+    page.click('#mode-toggle')
+    page.evaluate('activateView("logs", "worker_stdout")')
+    page.locator('#logs').get_by_text('Все найденные строки', exact=False).wait_for()
+    assert 'Технические подробности' in page.inner_text('#log-events h2')
+    page.click('#log-raw')
+    page.locator('#logs').get_by_text(event, exact=True).wait_for()
+    files['worker_stdout'].write_text(event + '\nRuntimeError: test', encoding='utf-8')
+    page.click('#log-raw')
+    # Changing presentation must not reload the file under a reader.
+    page.evaluate('loadLogs()')
+    page.locator('#logs').get_by_text('RuntimeError: test').wait_for()
+    assert page.locator('.log-line').all_text_contents() == ['RuntimeError: test']
+    assert 'Скрыто копий' in page.inner_text('#logs-meta')
+    page.fill('#log-search', 'Проверяем')
+    page.locator('#logs mark').wait_for()
+    assert event in page.inner_text('#logs')
+    assert not any(method == 'POST' for method, *_ in calls)
+
+
+def test_journal_refresh_keeps_output_order_and_rechecks_overlapping_rows(window):
+    page, _, _ = window
+    page.evaluate('state.autoRefresh = false; applyUiMode("advanced"); activateView("logs", "log")')
+    page.evaluate('loadLogs()')
+    page.wait_for_function('document.querySelector("#logs").clientHeight > 0')
+    page.evaluate("""() => {
+        const output = document.querySelector('#logs');
+        const lines = Array.from({length: 100}, (_, i) => ({text: 'line ' + i}));
+        renderLogLines(lines, true);
+        output.scrollTop = output.scrollHeight;
+        window.keptLine = output.children[30];
+        renderLogLines([...lines.slice(1), {text: 'last line'}], true);
+    }""")
+    assert page.eval_on_selector('#logs', """el => el.children[29] === window.keptLine &&
+        el.firstChild.textContent === 'line 1' && el.lastChild.textContent === 'last line' &&
+        el.scrollTop + el.clientHeight >= el.scrollHeight - 2""")
+    page.evaluate("""() => {
+        const row = text => ({text: '20.12.2026 10:00:11 [INFO] ' + text, kind: 'info'});
+        renderLogLines([row('A'), row('B'), row('C')], false);
+        renderLogLines([row('A'), row('B'), row('B'), row('C'), row('D')], false);
+    }""")
+    assert page.locator('.log-line').count() == 4
+    assert page.locator('.log-line').nth(2).locator('.log-repeat').inner_text() == '×2'
+
+
+def _write_isolated_worker_log(adapter, captured):
+    files = adapter.log_files('beta')
+    write_json(adapter.profiles_path, {'alpha': [], 'beta': [{'name': 'demo', 'url': '@demo'}]})
+    adapter.update_control_state({'dry_run': True})
+    code = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv.pop(1))
+assert Path.cwd() == Path(os.environ['YARA_BASE_DIR'])
+def isolated(event, args):
+    if event in ('socket.connect', 'subprocess.Popen'):
+        raise AssertionError('external call')
+sys.addaudithook(isolated)
+from yara_app import tiktok_checker as worker
+assert worker.ACTIVE_PROFILE == 'beta'
+worker.auth_coord_adapter.scheduler.reanchor_from_queue = lambda: {}
+worker.auth_coord_adapter.resume_worker_queue = lambda: True
+worker.wait_for_internet = lambda: False
+worker.check_tiktok_streak()
+worker._append_run_history('phase_timing', phase='target_open_chat', elapsed_ms=15, ok=False,
+                           target='demo', error='private-body', message='private-text')
+from types import SimpleNamespace
+worker.store = SimpleNamespace(get_cooldown_status=lambda name: SimpleNamespace(
+    allowed=False, seconds_left=300, hours_passed=1))
+worker.check_tiktok_streak()
+"""
+    env = {**os.environ, 'YARA_BASE_DIR': str(adapter.base_dir), 'YARA_WORKER_CAPTURED': '1' if captured else '0',
+           'TG_TOKEN': '', 'TG_CHAT_IDS': '', 'TG_DISABLE_NOTIFICATIONS': '1', 'PYTHONIOENCODING': 'utf-8'}
+    files['worker_stdout'].parent.mkdir(parents=True, exist_ok=True)
+    with files['worker_stdout'].open('ab') as stream:
+        result = subprocess.run(
+            [sys.executable, '-B', '-u', '-c', code, str(WEB.parents[1]), 'beta'],
+            env=env, cwd=adapter.base_dir, timeout=15, stdout=stream if captured else subprocess.PIPE,
+            stderr=subprocess.PIPE, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+    assert result.returncode == 0, result.stderr.decode(errors='replace')
+    return files
+
+
+@pytest.mark.parametrize('captured', [True, False])
+def test_worker_records_technical_steps_separately_from_summary(journal, captured):
+    adapter, read = journal
+    files = _write_isolated_worker_log(adapter, captured)
+    events = [row['text'] for row in read('name=log&profile_key=beta')['lines']]
+    response = read('name=worker_stdout&profile_key=beta&include_filters=1')
+    details = [row['text'] for row in response['lines']]
+    raw = files['worker_stdout'].read_text('utf8').splitlines()
+    assert [row['text'] for row in response['raw_lines']] == raw
+    assert any('[lifecycle] worker_start profile=beta pid=' in line for line in raw)
+    assert sum('[phase:internet_check] start' in line for line in raw) == 1
+    assert sum('[phase:internet_check] finish' in line for line in raw) == 1
+    assert all('private-' not in line for line in raw)
+    assert all('[phase:' not in line and '[lifecycle]' not in line for line in details)
+    assert any('Запуск для профиля beta' in row for row in events)
+    assert not set(events).intersection(details)
+    trace = '\n'.join(details)
+    assert 'Старт процесса' in trace and 'Проверка без отправки' in trace
+    assert 'Проверка соединения' in trace and 'код offline' in trace
+    assert 'Переход в чат · 15 мс · этап прерван' in trace and 'private-' not in trace
+    assert trace.count('Старт процесса') == 2 and 'до конца интервала 300 с' in trace
+    assert trace.count('Проверка соединения') == 1
+    assert any('Пауза между отправками' in row for row in events)
+    assert 'Проверка соединения' not in '\n'.join(events)
+    assert not read('name=log&profile_key=beta')['process_error_at']
+    assert not read('name=worker_stdout&profile_key=alpha')['lines']
+
+
+def test_technical_journal_can_be_chosen_before_first_attempt_and_keeps_selection(journal, window):
+    adapter, read = journal
+    page, _, _ = window
+    page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
+    page.click('#mode-toggle')
+    page.click('[data-view="logs"]')
+    page.click('#tab-events')
+    page.select_option('#log-source', 'worker_stdout')
+    page.locator('#logs').get_by_text('этапы следующего запуска', exact=False).wait_for()
+    adapter.log_files('beta')['worker_stdout'].write_text('phase beta', encoding='utf-8')
+    page.select_option('#log-profile', 'beta')
+    page.locator('#logs').get_by_text('phase beta').wait_for()
+    assert page.input_value('#log-source') == 'worker_stdout'
+    page.click('[data-view="overview"]')
+    page.click('[data-view="logs"]')
+    page.click('#tab-events')
+    page.locator('#logs').get_by_text('этапы следующего запуска', exact=False).wait_for()
+    assert page.input_value('#log-source') == 'worker_stdout'
+    page.select_option('#log-source', 'log')
+    assert page.input_value('#log-profile') == 'alpha'
+    assert page.input_value('#launch-profile') == 'alpha'
+
+
+def test_process_file_and_converted_statistics_share_one_paused_snapshot(journal, window):
+    adapter, read = journal
+    files = _write_isolated_worker_log(adapter, True)
+    page, calls, _ = window
+    page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
+    page.click('#mode-toggle')
+    page.evaluate('activateView("logs", "worker_stdout")')
+    page.select_option('#log-profile', 'beta')
+    page.locator('#logs .log-message').get_by_text('Проверка соединения', exact=False).wait_for()
+    page.click('#log-pause')
+    visible = page.locator('#logs .log-message').all_text_contents()
+    assert sum('Проверка соединения' in row for row in visible) == 1
+    assert sum('этап прерван' in row for row in visible) == 1
+    assert page.locator('#logs .log-run').count() == 2
+    assert page.locator('#logs .log-totals').count() == 2
+    assert 'Не было соединения с TikTok.' in page.locator('#logs .log-totals').first.inner_text()
+    assert 'Ошибки 0' not in page.inner_text('#logs')
+    assert 'до конца интервала 5 мин' in page.inner_text('#logs')
+    assert page.locator('#logs .log-counter.skipped').inner_text() == 'Пропуски 1'
+    assert '[phase:' not in page.inner_text('#logs')
+    before = files['worker_stdout'].read_text('utf8').splitlines()
+    with files['worker_stdout'].open('a', encoding='utf8') as stream:
+        stream.write('Запись после паузы\\n')
+    page.click('#log-raw')
+    assert page.locator('#logs .log-line').all_text_contents() == before
+    page.click('#log-raw')
+    assert page.locator('#logs .log-message').all_text_contents() == visible
+    assert not any(method == 'POST' for method, *_ in calls)
+
+
+@pytest.mark.parametrize('width,theme', [(1280, 'dark'), (640, 'light')])
+def test_check_statistics_separate_completed_chats_from_skips(journal, window, width, theme):
+    from yara_app.log_events import log_worker_detail
+    from yara_app.runtime_paths import worker_detail_logger
+
+    adapter, read = journal
+    page, _, _ = window
+    page.set_viewport_size({'width': width, 'height': 520})
+    page.evaluate('theme=>applyTheme(theme)', theme)
+    path = adapter.log_files('alpha')['worker_stdout']
+    logger = worker_detail_logger(path)
+
+    def write(event, **details):
+        log_worker_detail(logger, 'acbd1234', event, details)
+
+    write('lifecycle', stage='worker_start', profile='alpha', pid=42)
+    write('target_result', target='first', skipped=True, reason='cooldown', seconds_left=5400)
+    write('target_result', target='second', skipped=True, reason='dry_run')
+    write('run_finished', status='skipped', dry_run=True, reason='dry_run', duration_seconds=1.84,
+          success_count=0, failed_count=0, total_targets=2, checked_count=1, skipped_count=2)
+    page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
+    page.click('#mode-toggle')
+    page.evaluate('activateView("logs", "worker_stdout")')
+    summary = page.locator('#logs .log-totals')
+    assert summary.locator('.checked').inner_text() == 'Проверено 1'
+    assert summary.locator('.skipped').inner_text() == 'Пропуски 1'
+    assert '1,84 с' in summary.inner_text()
+    assert '1 ч 30 мин' in page.inner_text('#logs')
+    assert summary.evaluate('node=>node.scrollWidth<=node.clientWidth+1')
+    page.fill('#log-search', 'проверено 1')
+    page.locator('#logs mark').wait_for()
+    assert 'Пропуски 1' in page.inner_text('#logs')
+    page.click('#log-raw')
+    page.locator('#logs mark').wait_for()
+    assert 'принято 0 · проверено 1 · пропусков 1' in page.inner_text('#logs')

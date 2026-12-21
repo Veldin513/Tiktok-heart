@@ -12,12 +12,24 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+if __name__ == "__main__" and any(
+    (PROJECT_ROOT / "release" / "source_updates" / name).exists() for name in ("installing.json", "rolling_back.json")
+):
+    from yara_app.source_updates import recover_entrypoint
+    recover_entrypoint(PROJECT_ROOT, __file__)
+
 from yara_app.fileio import atomic_write_text, file_lock, read_json  # noqa: E402
+from yara_app.journal_writer import append_event  # noqa: E402
 from yara_app.notifications import notify_worker_result  # noqa: E402
-from yara_app.project_adapter import ProjectAdapter  # noqa: E402
+from yara_app.profile_keys import ProfileProtection, ProtectionError  # noqa: E402
+from yara_app.profile_settings import RECOVERY_NOTICE  # noqa: E402
+from yara_app.project_adapter import COMMON_LOGS_DIR_NAME, ProjectAdapter  # noqa: E402
+from yara_app.restore_transaction import RestorePending  # noqa: E402
+from yara_app.worker_queue import QueueAccessChanged, UnresolvedQueueRun  # noqa: E402
 
 DEFAULT_COOLDOWN_GRACE_SECONDS = 180
 DEFAULT_BOOT_FORCE_WINDOW_SECONDS = 900
+SESSION_STARTUP_DELAYS = (4, 12, 30)
 BOOT_FORCE_MARKER_NAME = "boot_force_startup.json"
 
 
@@ -31,6 +43,62 @@ def configure_stdio() -> None:
 def print_lifecycle(event: str, **data) -> None:
     payload = " ".join(f"{key}={value}" for key, value in data.items() if value is not None)
     print(f"[starter] {event} {payload}".rstrip(), file=sys.stderr)
+
+
+# Only these descriptions belong in the user journal. CLI details may
+# include file paths, target names and internal process identifiers.
+SCHEDULE_EVENTS = {
+    'skip_schedule_changed': ('INFO', 'Пропуск. Настройки запуска изменились.'),
+    'skip_control_flag': ('INFO', 'Пропуск. {reason}'),
+    'wait_session_key': ('INFO', 'Windows ещё не открыла сеанс. Повторим проверку через {delay_s} с.'),
+    'skip_session_key': ('ERROR', 'Сеанс на этом ПК недоступен. Данные сохранены. Проверьте доступ в «Диагностике».'),
+    'skip_profile_disabled': ('WARNING', 'Пропуск. Проверьте, что профиль существует и включён.'),
+    'skip_queue_access_changed': ('WARNING', 'Пропуск. Права Telegram изменились. Старая заявка недействительна.'),
+    'skip_held_access_changed': ('WARNING', 'Пропуск. Права Telegram изменились. '
+                                  'Отмените старую заявку в разделе «Профили и очередь» и запустите заново.'),
+    'skip_unresolved_queue_run': ('WARNING', 'Пропуск до проверки предыдущего запуска. Итог появится в журнале очереди.'),
+    'skip_recovered_queue_run': ('WARNING', 'Пропуск. Предыдущий запуск из очереди прерван. Проверьте его итог перед повтором.'),
+    'skip_worker_running': ('INFO', 'Пропуск. Задание уже выполняется.'),
+    'skip_newer_run': ('INFO', 'Пропуск. За время ожидания этот профиль уже запускался.'),
+    'skip_session_import_required': ('WARNING', 'Пропуск. Войдите в TikTok в разделе «Браузер».'),
+    'skip_session_import_running': ('INFO', 'Пропуск. Идёт перенос сеанса TikTok.'),
+    'skip_manual_login_pending': ('WARNING', 'Пропуск. Завершите ручной вход в TikTok.'),
+    'skip_duplicate_targets': ('WARNING', 'Пропуск. Удалите повторяющихся адресатов.'),
+    'skip_no_targets': ('WARNING', 'Пропуск. Добавьте адресатов.'),
+    'skip_delivery_unconfirmed': ('WARNING', 'Пропуск. Проверьте предыдущую отправку в чате TikTok.'),
+    'skip_auth_backoff': ('WARNING', 'Пропуск после ошибки входа. До новой попытки входа ещё {seconds_left} с.'),
+    'skip_all_cooldown': ('INFO', 'Пропуск. До конца паузы между отправками ещё {remaining}.'),
+    'wait_near_cooldown': ('INFO', 'До повторной проверки готовности ещё {delay_s} с.'),
+    'schedule_update_failed': ('ERROR', 'Не удалось изменить время запуска. Сохраните расписание заново.'),
+    'queue_resume_failed': ('ERROR', 'Не удалось возобновить очередь. Проверьте раздел «Профили и очередь».'),
+    'worker_queued': ('INFO', 'Заявка в очереди на месте {position}.'),
+    'worker_started': ('INFO', 'Задание запущено. Итог появится в журнале профиля.'),
+    'startup_failed': ('ERROR', 'Не удалось запустить задание. Проверьте профиль в разделе «Диагностика».'),
+}
+
+
+def schedule_recorder(adapter, state, boot_request):
+    path = adapter.common_logs_dir / 'worker_scheduler.log'
+    source = 'При входе в Windows' if boot_request else 'По расписанию'
+    mode = 'Проверка без отправки' if state.get('dry_run') else 'Отправка'
+    prefix = f"{source} · {state.get('active_profile') or 'Без профиля'} · {mode}"
+
+    def record(event, **data):
+        print_lifecycle(event, **data)
+        if event not in SCHEDULE_EVENTS:
+            return
+        level, template = SCHEDULE_EVENTS[event]
+        if event == 'skip_control_flag':
+            data['reason'] = 'Включена общая пауза.' if data['paused'] else 'Запрошена остановка.'
+            if data['paused'] and data.get('recovered'):
+                data['reason'] = 'Включена пауза. ' + RECOVERY_NOTICE
+        if event == 'skip_all_cooldown':
+            minutes, seconds = divmod(data['next_ready_in_s'], 60)
+            hours, minutes = divmod(minutes, 60)
+            data['remaining'] = f'{hours} ч {minutes} мин {seconds} с' if hours else f'{minutes} мин {seconds} с'
+        append_event(path, f'{prefix} · {template.format(**data)}', level)
+
+    return record
 
 
 def cooldown_grace_seconds() -> int:
@@ -101,7 +169,7 @@ def claim_boot_force(path: Path, session_id: str, uptime_seconds: int) -> bool:
 
 
 def configure_boot_force_environment(adapter: ProjectAdapter | None = None, *, force: bool = False,
-                                     profile_key: str | None = None) -> bool:
+                                     profile_key: str | None = None, latest_send: float | None = None) -> bool:
     os.environ.pop('WORKER_FORCE_SEND_ON_BOOT', None)
     window = boot_force_window_seconds()
     if window <= 0 and not force:
@@ -112,6 +180,7 @@ def configure_boot_force_environment(adapter: ProjectAdapter | None = None, *, f
         return False
     if not force and uptime > window:
         return False
+    boot_lower_bound = time.time() - uptime - 1
     session_id = boot_session_id(uptime)
     if adapter is not None:
         try:
@@ -122,6 +191,12 @@ def configure_boot_force_environment(adapter: ProjectAdapter | None = None, *, f
         if not claimed:
             print_lifecycle("boot_force_skipped", reason="already_used", uptime_s=uptime, window_s=window)
             return False
+    # A missed repeat can finish before the delayed sign-in trigger. The
+    # override is profile-wide, so use normal per-recipient cooldowns if any
+    # delivery happened this boot. Uptime is truncated to whole seconds.
+    if latest_send is not None and latest_send >= boot_lower_bound:
+        print_lifecycle("boot_force_skipped", reason="sent_since_boot", uptime_s=uptime)
+        return False
     os.environ["WORKER_FORCE_SEND_ON_BOOT"] = "1"
     print_lifecycle(
         "boot_force_enabled",
@@ -133,7 +208,24 @@ def configure_boot_force_environment(adapter: ProjectAdapter | None = None, *, f
     return True
 
 
-def wait_for_near_cooldown(adapter: ProjectAdapter, queue: dict, *, sleep=time.sleep) -> tuple[dict, bool]:
+def claim_profile_boot_force(adapter, key, state) -> bool:
+    profile = next((p for p in adapter.get_profiles() if p.key == key and p.enabled), None)
+    if not profile or profile.raw.get('duplicate_targets'):
+        return False
+    eligible = False
+    latest_send = None
+    for target in profile.raw.get('targets') or []:
+        name = target.get('name') or target.get('url') or ''
+        recipient = adapter.get_target_state(name, key, cooldown_hours=state.get('cooldown_hours'))
+        if not recipient.get('delivery_unconfirmed'):
+            eligible = True
+        stamp = recipient.get('last_send_at')
+        if stamp is not None and recipient.get('cooldown_left_s'):
+            latest_send = max(latest_send or 0, stamp)
+    return eligible and configure_boot_force_environment(adapter, force=True, profile_key=key, latest_send=latest_send)
+
+
+def wait_for_near_cooldown(adapter: ProjectAdapter, queue: dict, *, sleep=time.sleep, record=print_lifecycle) -> tuple[dict, bool]:
     if int(queue.get("target_count") or 0) <= 0 or int(queue.get("ready_count") or 0) > 0:
         return queue, False
     wait_seconds = int(queue.get("next_send_in_s") or 0)
@@ -141,7 +233,7 @@ def wait_for_near_cooldown(adapter: ProjectAdapter, queue: dict, *, sleep=time.s
     if wait_seconds > grace_seconds:
         return queue, False
     delay = max(2, wait_seconds + 2)
-    print_lifecycle(
+    record(
         "wait_near_cooldown",
         target_count=queue.get("target_count"),
         next_target=queue.get("next_target"),
@@ -222,8 +314,26 @@ def main() -> int:
         print(json.dumps({'ok': ok, 'safe_mode': 'no_send', 'report': report}, ensure_ascii=False))
         return 0 if ok else 2
 
-    adapter = ProjectAdapter(PROJECT_ROOT)
-    adapter.ensure_runtime_files()
+    try:
+        adapter = ProjectAdapter(PROJECT_ROOT)
+        adapter.ensure_runtime_files()
+        state = adapter.get_control_state() if not args.self_test else {}
+    except RestorePending as exc:
+        # The active profile may not yet be restored. Do not infer it from
+        # partially replaced settings, or let PowerShell report a setup error.
+        reason = str(exc)
+        if 'восстановлен' not in reason.lower():
+            reason = f'Восстановление профиля не завершено. {reason}'
+        append_event(PROJECT_ROOT / COMMON_LOGS_DIR_NAME / 'worker_scheduler.log',
+                     f'Запуск остановлен. {reason}', 'ERROR')
+        return 3
+    except (ValueError, OSError) as exc:
+        source = 'Самотест' if args.self_test else 'При входе в Windows' if args.boot_force else 'По расписанию'
+        advice = ('Проверьте доступ к папке приложения и повторите попытку.' if isinstance(exc, OSError)
+                  else 'Откройте диагностику и проверьте резервную копию.')
+        append_event(PROJECT_ROOT / COMMON_LOGS_DIR_NAME / 'worker_scheduler.log',
+                     f'{source} · Запуск отменён. Не удалось прочитать настройки. {advice}', 'ERROR')
+        return 3
     print_lifecycle("start", self_test=args.self_test, no_browser=args.no_browser)
 
     if args.self_test:
@@ -234,22 +344,62 @@ def main() -> int:
         print_lifecycle("self_test_finished", ok=result.get("ok"))
         return 0 if result.get("ok") else 2
 
-    state = adapter.get_control_state()
-    return start_scheduled(adapter, state, boot_request=args.boot_force)
+    record = schedule_recorder(adapter, state, args.boot_force)
+    try:
+        return start_scheduled(adapter, state, boot_request=args.boot_force, record=record)
+    except Exception as exc:
+        record('startup_failed', reason=type(exc).__name__)
+        return 3
 
 
-def start_scheduled(adapter, original, *, boot_request=False, can_wait=True):
+def newer_profile_run(adapter, original, latest, tick_started_at) -> bool:
+    profile = latest.get('last_run_profile')
+    started = latest.get('last_run_started_at')
+    key = original.get('active_profile')
+    now = time.time()
+
+    def began_during_tick(stamp):
+        return type(stamp) in (int, float) and tick_started_at <= stamp <= now
+
+    # A restored settings file can contain a different, but historical, timestamp.
+    if not began_during_tick(started) or started == original.get('last_run_started_at'):
+        return False
+    if isinstance(profile, str) and profile.casefold() == key.casefold():
+        return True
+    # Another profile overwrote the shared timestamp. Only on that race read
+    # recent jobs and the profile receipt (a long queue can evict older jobs).
+    for job in reversed(adapter.worker_queue().read()['history']):
+        if (isinstance(job, dict) and job.get('status') in ('finished', 'interrupted')
+                and isinstance(job.get('profile'), str) and job['profile'].casefold() == key.casefold()
+                and began_during_tick(job.get('started_at') or job.get('claimed_at'))):
+            return True
+    # A finish or a Telegram report may belong to a much older process.
+    return any((event.get('event') == 'run_started' and began_during_tick(event.get('timestamp')))
+               or (event.get('reason') == 'queue_interrupted' and began_during_tick(event.get('started_at')))
+               for event in adapter.get_run_history(key, limit=300))
+
+
+def start_scheduled(adapter, original, *, boot_request=False, can_wait=True, record=print_lifecycle, key_retry=0,
+                    tick_started_at=None):
+    if tick_started_at is None:
+        tick_started_at = time.time()
     os.environ.pop('WORKER_FORCE_SEND_ON_BOOT', None)
     key = original.get('active_profile')
 
-    def changed(state):
-        return any(state.get(field) != original.get(field)
-                   for field in ('active_profile', 'schedule_cancelled_at', 'dry_run'))
+    def cancelled(state):
+        if state.get('paused') or state.get('stop_requested'):
+            record('skip_control_flag', paused=bool(state.get('paused')), stop_requested=bool(state.get('stop_requested')),
+                   recovered=bool(state.get('settings_recovered_at')))
+            return True
+        if any(state.get(field) != original.get(field)
+               for field in ('active_profile', 'schedule_cancelled_at', 'dry_run')):
+            record('skip_schedule_changed')
+            return True
+        return False
 
     status = adapter.get_worker_status()
     state = adapter.get_control_state()
-    if changed(state):
-        print_lifecycle('skip_schedule_changed')
+    if cancelled(state):
         return 0
 
     def resume_queue() -> int:
@@ -258,72 +408,86 @@ def start_scheduled(adapter, original, *, boot_request=False, can_wait=True):
             if not resume or resume() is not False:
                 return 0
         except (OSError, ValueError) as exc:
-            print_lifecycle('queue_resume_failed', reason=type(exc).__name__)
+            record('queue_resume_failed', reason=type(exc).__name__)
             return 3
-        print_lifecycle('queue_resume_failed', reason='runner_unavailable')
+        record('queue_resume_failed', reason='runner_unavailable')
         return 3
 
     running_profile = adapter._running_worker_profile(status) if status.running else None
     if status.running and running_profile in (None, state.get('active_profile')):
-        print_lifecycle("skip_worker_running", pid=status.pid)
+        record("skip_worker_running", pid=status.pid)
         return resume_queue()
 
     def report_blocked(reason: str) -> int:
-        notify_worker_result(adapter, {'profile_name': state.get('active_profile'), 'results': []},
-                             status='failed', reason=reason)
+        status = 'skipped' if reason == 'previous_unconfirmed' else 'failed'
+        notify_worker_result(adapter, {'profile_name': state.get('active_profile'), 'results': [],
+                                       'dry_run': bool(state.get('dry_run'))}, status=status, reason=reason)
         return resume_queue()
 
-    if state.get('paused') or state.get('stop_requested'):
-        print_lifecycle('skip_control_flag', paused=bool(state.get('paused')), stop_requested=bool(state.get('stop_requested')))
-        return 0
     active = next((profile for profile in adapter.get_profiles() if profile.key == state.get('active_profile')), None)
     if active is None or not active.enabled:
-        print_lifecycle('skip_profile_disabled')
+        record('skip_profile_disabled')
         return resume_queue()
     profile_root = adapter._bot_profile_root(key)
     if (profile_root / 'state' / 'session_import_required.json').exists():
-        print_lifecycle('skip_session_import_required')
+        record('skip_session_import_required')
         return report_blocked('session_import_required')
     if (profile_root / 'browser' / '.session_import.lock').exists():
-        print_lifecycle('skip_session_import_running')
+        record('skip_session_import_running')
         return report_blocked('session_import_running')
     if (profile_root / 'browser' / '.manual_login.json').exists():
-        print_lifecycle('skip_manual_login_pending')
+        record('skip_manual_login_pending')
         return report_blocked('manual_login_pending')
     backoff_left = adapter._auth_backoff_seconds_left(profile_root / 'state' / 'auth_backoff.json')
     if backoff_left > 0:
-        print_lifecycle('skip_auth_backoff', seconds_left=backoff_left)
+        record('skip_auth_backoff', seconds_left=backoff_left)
         return report_blocked('auth_backoff')
     queue = adapter.queue_snapshot(key)
     if queue.get('duplicate_targets'):
-        print_lifecycle('skip_duplicate_targets')
+        record('skip_duplicate_targets')
         return report_blocked('duplicate_targets')
     if int(queue.get('target_count') or 0) == 0:
-        print_lifecycle('skip_no_targets')
+        record('skip_no_targets')
         return report_blocked('no_targets')
     if queue.get('unconfirmed_count') == queue['target_count']:
-        print_lifecycle('skip_delivery_unconfirmed')
-        return report_blocked('delivery_unconfirmed')
-    # Only the explicit sign-in task may bypass cooldown. A recovery tick after
-    # a recent reboot must still honour the user's disabled startup setting.
-    boot_force = boot_request and configure_boot_force_environment(adapter, force=True, profile_key=key)
-    if not boot_force and can_wait:
-        queue, waited = wait_for_near_cooldown(adapter, queue)
+        record('skip_delivery_unconfirmed')
+        return report_blocked('previous_unconfirmed')
+    # A sign-in task may start before Windows can open the TPM-bound key.
+    # Do not consume the one-time boot exception, open Chrome, or mark the
+    # login expired. On each bounded retry validate the whole request again.
+    if (profile_root / 'browser.heart-vault').is_file():
+        manager = ProfileProtection(adapter.base_dir)
+        try:
+            manager.key()
+        except (OSError, ProtectionError):
+            if boot_request and manager.path.exists() and key_retry < len(SESSION_STARTUP_DELAYS):
+                delay = SESSION_STARTUP_DELAYS[key_retry]
+                record('wait_session_key', delay_s=delay)
+                time.sleep(delay)
+                return start_scheduled(adapter, original, boot_request=True, can_wait=can_wait,
+                                       record=record, key_retry=key_retry + 1, tick_started_at=tick_started_at)
+            record('skip_session_key')
+            report_blocked('session_unavailable')
+            return 3
+    if not boot_request and can_wait:
+        queue, waited = wait_for_near_cooldown(adapter, queue, record=record)
         if waited:
             # Пока таймер ждал, могли остановить всё, выйти из TikTok или сменить профиль.
-            return start_scheduled(adapter, original, can_wait=False)
-    if not boot_force and int(queue.get("target_count") or 0) > 0 and int(queue.get("ready_count") or 0) == 0:
-        if int(queue.get('cooldown_count') or 0) < int(queue.get('target_count') or 0):
-            queue_result = report_blocked('delivery_unconfirmed')
-        else:
-            queue_result = resume_queue()
+            return start_scheduled(adapter, original, can_wait=False, record=record, tick_started_at=tick_started_at)
+    if not boot_request and int(queue.get("target_count") or 0) > 0 and int(queue.get("ready_count") or 0) == 0:
         wait_seconds = int(queue.get("next_send_in_s") or 0)
-        print_lifecycle("skip_all_cooldown", target_count=queue.get("target_count"), next_ready_in_s=wait_seconds)
+        if int(queue.get('cooldown_count') or 0) < int(queue.get('target_count') or 0):
+            record('skip_delivery_unconfirmed', unconfirmed_count=queue.get('unconfirmed_count'),
+                            cooldown_count=queue.get('cooldown_count'), next_ready_in_s=wait_seconds)
+            queue_result = report_blocked('previous_unconfirmed')
+        else:
+            record("skip_all_cooldown", target_count=queue.get("target_count"), next_ready_in_s=wait_seconds)
+            queue_result = resume_queue()
         try:
             adjustment = adapter.scheduler.reanchor_from_queue()
-            print_lifecycle('schedule_aligned', **adjustment)
+            record('schedule_aligned', **adjustment)
         except Exception:
-            print_lifecycle('schedule_update_failed', reason='check_task_permissions_and_save_schedule')
+            record('schedule_update_failed', reason='check_task_permissions_and_save_schedule')
             return 3
         return queue_result
 
@@ -332,17 +496,55 @@ def start_scheduled(adapter, original, *, boot_request=False, can_wait=True):
         # Подтверждение TikTok появится позже в отчёте конкретного профиля.
         with file_lock(adapter.control_dir / 'worker_launch'):
             latest = adapter.get_control_state()
-            if changed(latest) or latest.get('paused') or latest.get('stop_requested'):
-                print_lifecycle('skip_schedule_changed')
+            if cancelled(latest):
                 return 0
-            started = adapter.start_profile_worker(key)
+            # A recovered queue or catch-up task may have started or even
+            # finished this profile since the first snapshot. Check again
+            # under the launch lock for both ordinary and sign-in tasks.
+            status = adapter.get_worker_status()
+            if status.running and adapter._running_worker_profile(status) in (None, key):
+                record("skip_worker_running", pid=status.pid)
+                return resume_queue()
+            if boot_request:
+                # Recovery can win the launch lock and clear the old claim
+                # before enqueue_locked has a chance to see it.
+                uptime = system_uptime_seconds()
+                if uptime is not None and adapter.worker_queue().interrupted_across_boot(key, time.time() - uptime):
+                    record('skip_recovered_queue_run')
+                    return resume_queue()
+            # A recovered job may have finished without recording a delivery.
+            # Its PID is already gone, but the worker leaves its start time.
+            if newer_profile_run(adapter, original, latest, tick_started_at):
+                record('skip_newer_run')
+                return resume_queue()
+            eligible = (claim_profile_boot_force(adapter, key, latest) if boot_request
+                        else adapter.queue_snapshot(key).get('ready_count'))
+            started = adapter.start_profile_worker(key) if eligible else None
+    except QueueAccessChanged as exc:
+        # A waiting job will be removed and reported by the dispatcher. It
+        # never picks up held jobs, so only those need a scheduler report.
+        if exc.held:
+            record('skip_held_access_changed')
+            report_blocked('queue_access_changed')
+        else:
+            record('skip_queue_access_changed')
+            resume_queue()
+        return 3
+    except UnresolvedQueueRun as exc:
+        # The dispatcher records the interrupted run and sends its only report.
+        record('skip_unresolved_queue_run' if exc.dispatcher_ready else 'queue_resume_failed')
+        return 0 if exc.dispatcher_ready else 3
     except Exception:
         report_blocked('worker_start_failed')
         raise
+    if started is None:
+        # Re-evaluate the recipients outside the lock before waiting,
+        # notifying or realigning the schedule.
+        return start_scheduled(adapter, original, can_wait=can_wait, record=record, tick_started_at=tick_started_at)
     if started.queued:
-        print_lifecycle('worker_queued', position=started.queue_position)
+        record('worker_queued', position=started.queue_position)
     else:
-        print_lifecycle("worker_started", pid=started.pid)
+        record("worker_started", pid=started.pid)
     return 0
 
 

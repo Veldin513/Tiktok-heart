@@ -4855,12 +4855,13 @@ dependencies = [
 
 [[package]]
 name = "yara-control"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "anyhow",
  "tauri",
  "tauri-build",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

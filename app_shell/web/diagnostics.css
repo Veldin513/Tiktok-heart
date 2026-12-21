@@ -1,3 +1,6 @@
+.diagnostic-toolbar { overflow-wrap: anywhere; }
+.diagnostic-outcome, #diagnostic-summary { scroll-margin-block: 10px; }
+#diagnostic-summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; border-radius: 4px; }
 #view-diagnostics .diagnostic-heading,
 #view-diagnostics .diagnostic-item > :is(summary, div) {
   display: flex;
@@ -15,9 +18,25 @@
 }
 
 #view-diagnostics .diagnostic-heading h2 { font-size: 18px; }
-#view-diagnostics .diagnostic-actions { margin-top: 14px; }
+#view-diagnostics .diagnostic-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-top: 14px;
+}
+#diagnostic-profile { flex: 1 1 165px; min-width: 0; font-size: 15px; padding-block: 9px; }
+#view-diagnostics .panel-title { font-size: 16px; color: var(--ink); font-weight: 650; }
+#diagnostic-meta, #diagnostic-test-result { margin: 4px 0 0; }
+#diagnostic-timing { margin: 8px 0 0; color: var(--blue); font-weight: 500; }
 .diagnostic-outcome { border-top: 1px solid var(--line); margin-top: 15px; padding-top: 12px; }
-.diagnostic-outcome #diagnostic-summary { margin: 0; line-height: 1.4; }
+#diagnostic-summary {
+  margin: 0;
+  color: var(--ink);
+  font-weight: 600;
+  font-size: 15px;
+  line-height: 1.4;
+}
 .diagnostic-toolbar[data-kind="warning"] #diagnostic-summary { color: var(--amber); }
 .diagnostic-toolbar[data-kind="history"] #diagnostic-summary { color: var(--blue); }
 .diagnostic-toolbar[data-kind="ok"] #diagnostic-summary { color: var(--green); }

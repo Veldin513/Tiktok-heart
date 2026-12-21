@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import socket
 import threading
 from pathlib import Path
@@ -10,6 +11,11 @@ import pytest
 
 import app_shell.server as server
 from yara_app.project_adapter import ProjectAdapter
+
+
+def test_imported_server_uses_isolated_runtime():
+    assert server.AppShellHandler.adapter.base_dir == Path(os.environ["YARA_BASE_DIR"]).resolve()
+    assert server.AppShellHandler.adapter.base_dir != server.PROJECT_ROOT
 
 
 class FakeRequest:
@@ -46,7 +52,7 @@ def test_recipient_actions_require_the_displayed_profile_and_recipient(tmp_path,
     handler.adapter = adapter
     replies = []
     handler._send_json = lambda payload: replies.append(payload['data'])
-    payload = {'profile_key': 'beta', 'target_name': 'friend', 'profile_url': '@new', 'action': action, 'value': 6}
+    payload = {'profile_key': 'beta', 'target_name': 'friend', 'profile_url': '@new', 'action': action, 'value': 6, 'expected_streak': 0}
     for changed in [{'profile_key': ''}, {'profile_key': 'deleted'}, {'profile_url': '@old'}, {'target_name': 'old'}]:
         with pytest.raises(ValueError):
             handler._handle_target_action({**payload, **changed})
@@ -59,6 +65,14 @@ def test_recipient_actions_require_the_displayed_profile_and_recipient(tmp_path,
     assert len(replies) == 1
     if action == 'set_streak':
         assert adapter.get_target_state('friend', 'beta')['streak_count'] == 6
+        for stale in (0, None, '6', 6.0, False):
+            with pytest.raises(ValueError, match='изменилась'):
+                handler._handle_target_action({**payload, 'value': 10, 'expected_streak': stale})
+        with pytest.raises(ValueError, match='Обновите'):
+            handler._handle_target_action({k: v for k, v in payload.items() if k != 'expected_streak'})
+        assert adapter.get_target_state('friend', 'beta')['streak_count'] == 6
+        handler._handle_target_action({**payload, 'value': 10, 'expected_streak': 6})
+        assert adapter.get_target_state('friend', 'beta')['streak_count'] == 10
 
 
 @pytest.mark.parametrize('normalize', [True, False])
@@ -126,7 +140,8 @@ def test_json_responses_include_security_headers() -> None:
 
     handler._send_json({"ok": True})
 
-    assert handler.wfile.getvalue() == b'{\n  "ok": true\n}'
+    assert handler.wfile.getvalue() == b'{"ok":true}'
+    assert int(sent_headers["Content-Length"]) == len(handler.wfile.getvalue())
     assert {name: sent_headers[name] for name in server.SECURITY_HEADERS} == server.SECURITY_HEADERS
 
 
@@ -164,7 +179,7 @@ def test_desktop_commands_log_only_operation_and_status(tmp_path, monkeypatch, f
     handler = object.__new__(server.AppShellHandler)
     handler.adapter = adapter
     handler.path = '/api/action'
-    body = json.dumps({'action': 'toggle_pause', 'private': 'private-marker'}).encode()
+    body = json.dumps({'action': 'set_pause', 'paused': True, 'private': 'private-marker'}).encode()
     handler.headers = {'Content-Length': str(len(body))}
     handler.rfile = io.BytesIO(body)
     handler.wfile = io.BytesIO()
@@ -173,7 +188,7 @@ def test_desktop_commands_log_only_operation_and_status(tmp_path, monkeypatch, f
     handler.end_headers = lambda: None
     monkeypatch.setattr(server, 'append_perf_log', lambda *args: None)
     monkeypatch.setattr(adapter, 'get_control_state', lambda: {'paused': False})
-    def set_paused(value):
+    def set_paused(value, **_kwargs):
         if fail:
             raise ValueError('private-marker')
         return {'paused': value}
@@ -263,7 +278,7 @@ def test_project_adapter_summarizes_worker_phase_performance(tmp_path: Path) -> 
     assert summary["worst"]["phase"] == "target_send_message"
 
 
-def test_project_adapter_live_status_is_lightweight(tmp_path: Path) -> None:
+def test_project_adapter_live_status_is_lightweight(tmp_path: Path, monkeypatch) -> None:
     control = tmp_path / "control"
     control.mkdir()
     (control / "profiles.json").write_text(
@@ -282,7 +297,23 @@ def test_project_adapter_live_status_is_lightweight(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    live = ProjectAdapter(tmp_path).live_status()
+    adapter = ProjectAdapter(tmp_path)
+    handler = object.__new__(server.AppShellHandler)
+    handler.adapter = adapter
+    reads = []
+    monkeypatch.setattr(adapter, 'get_worker_schedule_status_cached',
+                        lambda **kw: reads.append(kw) or {'installed': True})
+    monkeypatch.setattr(server.AppShellHandler, '_live_cache', None)
+    monkeypatch.setattr(server.AppShellHandler, '_live_cache_at', 0)
+    initial = handler._get_live_status(startup=True)
+    assert not reads and initial['worker_schedule'] == {'state': 'pending'}
+    assert initial['profiles']['items'][0]['key'] == 'main'
+    assert 'targets' not in initial['profiles']['items'][0]
+    live = handler._get_live_status()
+    assert len(reads) == 1 and live['worker_schedule']['installed']
+    assert 'items' not in live['profiles']
+    assert handler._get_live_status(startup=True)['profiles']['items']
+    assert handler._get_live_status() is live
 
     assert live["mode"] == "live"
     assert live["profiles"]["total"] == 1
@@ -303,7 +334,50 @@ def test_schedule_handler_never_replaces_other_copy(tmp_path, monkeypatch, enabl
     handler = object.__new__(server.AppShellHandler)
     handler.adapter = adapter
     with pytest.raises(ValueError, match='другой папке'):
-        handler._handle_schedule({'enabled': enabled})
+        handler._handle_schedule({'enabled': enabled, 'every_12_hours': True})
+
+
+@pytest.mark.parametrize("payload", [
+    {}, {"enabled": "false"}, {"enabled": 0}, {"enabled": True},
+    {"enabled": True, "every_12_hours": "false"},
+])
+def test_invalid_schedule_never_contacts_windows(payload):
+    handler = object.__new__(server.AppShellHandler)
+    with pytest.raises(ValueError, match="параметры автозапуска"):
+        handler._handle_schedule(payload)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_schedule_not_overwritten_if_windows_unavailable(enabled):
+    from types import SimpleNamespace
+
+    handler = object.__new__(server.AppShellHandler)
+    handler.adapter = SimpleNamespace(get_worker_schedule_status_cached=lambda **kwargs: {"state": "unknown"})
+    with pytest.raises(ValueError, match="проверить расписание"):
+        handler._handle_schedule({"enabled": enabled, "every_12_hours": False})
+
+
+@pytest.mark.parametrize(("enabled", "status", "confirmed"), [
+    (True, {"state": "unknown"}, False),
+    (True, {"installed": True, "at_logon": False, "every_12_hours": False}, False),
+    (True, {"installed": True, "at_logon": True, "every_12_hours": True}, False),
+    (True, {"installed": True, "at_logon": True, "every_12_hours": False}, True),
+    (False, {"installed": True, "enabled": True}, False),
+    (False, {"installed": False}, True),
+])
+def test_schedule_confirmation_matches_real_triggers(enabled, status, confirmed):
+    from types import SimpleNamespace
+
+    handler = object.__new__(server.AppShellHandler)
+    handler.adapter = SimpleNamespace(
+        get_worker_schedule_status_cached=lambda **kwargs: {"installed": False},
+        register_worker_schedule=lambda **kwargs: status,
+        unregister_worker_schedule=lambda: status,
+    )
+    sent = []
+    handler._send_json = sent.append
+    handler._handle_schedule({"enabled": enabled, "every_12_hours": False})
+    assert sent[0]["data"]["save_confirmed"] is confirmed
 
 
 def test_schedule_handler_keeps_startup_exception(monkeypatch) -> None:
@@ -349,10 +423,59 @@ def test_schedule_handler_keeps_startup_exception(monkeypatch) -> None:
     )
 
     assert adapter.register_payload == {
-        "at_startup": True,
-        "at_logon": False,
+        "at_startup": False,
+        "at_logon": True,
         "every_12_hours": True,
         "first_run_at": "2026-07-15 17:29:31",
     }
-    assert sent[0][0]["data"]["at_startup"] is True
-    assert sent[0][0]["data"]["at_logon"] is False
+    assert sent[0][0]["data"]["at_startup"] is False
+    assert sent[0][0]["data"]["at_logon"] is True
+    assert sent[0][0]["data"]["save_confirmed"] is True
+
+
+def test_desktop_mode_change_is_explicit_and_safe_to_retry(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    adapter = ProjectAdapter(tmp_path)
+    adapter.ensure_runtime_files()
+    monkeypatch.setattr(adapter, 'get_worker_status', lambda: SimpleNamespace(running=False))
+    handler = object.__new__(server.AppShellHandler)
+    handler.adapter = adapter
+    replies = []
+    handler._send_json = replies.append
+    for _ in range(2):
+        handler._handle_action({'action': 'set_dry_run', 'enabled': True})
+        assert replies[-1] == {'ok': True, 'data': {'dry_run': True}}
+        assert adapter.get_control_state()['dry_run'] is True
+    for value in (None, 0, 'false', [], {}):
+        with pytest.raises(ValueError):
+            handler._handle_action({'action': 'set_dry_run', 'enabled': value})
+    with pytest.raises(ValueError, match='устарело'):
+        handler._handle_action({'action': 'toggle_dry_run'})
+    assert adapter.get_control_state()['dry_run'] is True
+    handler._handle_action({'action': 'set_dry_run', 'enabled': False})
+    assert adapter.get_control_state()['dry_run'] is False
+
+
+def test_missing_webview_fallback_opens_only_local_interface_and_records_reason(tmp_path, monkeypatch):
+    adapter = ProjectAdapter(tmp_path)
+    adapter.ensure_runtime_files()
+    opened = []
+    before = adapter.get_control_state()
+    monkeypatch.setattr(server, 'SERVER_LOCK_FILE', adapter.control_dir / 'app_shell_server.lock')
+    monkeypatch.setattr(server, 'SERVER_STATE_FILE', adapter.control_dir / 'app_shell_server.json')
+    monkeypatch.setattr(server.AppShellHandler, 'adapter', adapter)
+    monkeypatch.setattr(server.AppShellHandler, '_closing', False)
+    monkeypatch.setattr(server.AppShellHandler, '_login_service', None)
+    monkeypatch.setattr(server.sys, 'argv', ['server.py', '--open-browser', '--webview-missing'])
+    monkeypatch.setattr(server.webbrowser, 'open', opened.append)
+    monkeypatch.setattr(server.threading.Timer, 'start', lambda self: self.function())
+    monkeypatch.setattr(server.ThreadingHTTPServer, 'serve_forever', lambda self: None)
+    monkeypatch.setattr(adapter, 'start_worker', lambda: pytest.fail('unexpected worker'))
+    monkeypatch.setattr(adapter, 'start_telegram_bot', lambda: pytest.fail('unexpected bot'))
+    assert server.main() == 0
+    assert len(opened) == 1 and opened[0].startswith('http://127.0.0.1:')
+    assert adapter.get_control_state() == before
+    log = adapter.launcher_log_path.read_text('utf8')
+    assert log.count('WebView2') == 1
+    assert 'Приложение запущено' not in log

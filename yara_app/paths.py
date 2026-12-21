@@ -11,6 +11,6 @@ def profile_directory(base: Path, key: str) -> Path:
         raise ValueError('Недопустимое имя папки профиля.')
     root = (base / 'profiles').resolve()
     target = (root / key).resolve()
-    if target.parent != root:
-        raise ValueError('Папка профиля должна находиться непосредственно в profiles.')
+    if target != root / key:
+        raise ValueError('Папка профиля должна находиться в profiles и соответствовать имени профиля.')
     return target

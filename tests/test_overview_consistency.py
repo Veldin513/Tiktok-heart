@@ -3,6 +3,7 @@ import pytest
 from test_desktop_profile_flow import WEB, desktop_page
 
 from app_shell.server import AppShellHandler
+from yara_app.desktop_diagnostics import DesktopDiagnostics
 from yara_app.project_adapter import ProjectAdapter
 
 
@@ -13,7 +14,7 @@ from yara_app.project_adapter import ProjectAdapter
 def test_health_and_export_agree_on_inactive_tasks(tmp_path, extra, label, export):
     adapter = ProjectAdapter(tmp_path)
     status = {'installed': True, 'next_run_time': 'obsolete', **extra}
-    health = adapter._build_health(False, False, False, {}, [], {}, {}, worker_schedule=status)
+    health = DesktopDiagnostics(adapter).build_health(False, False, False, {}, [], {}, {}, worker_schedule=status)
     signals = {signal['key']: signal['state'] for signal in health['signals']}
     assert signals['schedule'] == label
     assert signals['worker'] != 'Ожидает'
@@ -61,9 +62,32 @@ def test_schedule_draft_survives_refresh_and_busy_save(window):
     page.evaluate('refresh()')
     assert not page.locator('#schedule-12h').is_checked()
     page.click('#schedule-save')
-    page.locator('#toast').get_by_text('не применены', exact=False).wait_for()
+    page.locator('#schedule-result').get_by_text('не применены', exact=False).wait_for()
     assert page.locator('#schedule-save').is_enabled()
     assert not page.locator('#schedule-12h').is_checked()
+
+
+@pytest.mark.parametrize('lost', [False, True])
+def test_unconfirmed_schedule_keeps_draft_without_a_second_write(window, lost):
+    page, _, _ = window
+    posted = []
+
+    def respond(route):
+        posted.append(route.request.post_data_json)
+        if lost:
+            return route.abort()
+        route.fulfill(json={'ok': True, 'data': {'state': 'unknown', 'save_confirmed': False}})
+
+    page.route('**/api/schedule', respond)
+    page.click('#home-edit-schedule')
+    page.uncheck('#schedule-12h')
+    page.click('#schedule-save')
+    page.wait_for_function('!state.scheduleSaveInFlight')
+    assert posted == [{'enabled': True, 'every_12_hours': False}]
+    assert page.evaluate('state.scheduleDirty')
+    assert not page.locator('#schedule-12h').is_checked()
+    assert page.locator('#schedule-result').get_attribute('data-error') == 'true'
+    assert ('Ответ не получен' if lost else 'не подтвердила') in page.inner_text('#schedule-result')
 
 
 def test_browser_storage_includes_login_backups(window):

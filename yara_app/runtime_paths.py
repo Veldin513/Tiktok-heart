@@ -9,11 +9,12 @@ import sys
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from yara_app.config import BASE_DIR
 from yara_app.fileio import atomic_write_text, file_lock
+from yara_app.journal_watch import notify_change
+from yara_app.journal_writer import JournalHandler
 from yara_app.paths import profile_directory
 from yara_app.redaction import RedactingFormatter
 
@@ -209,21 +210,6 @@ def recover_browser_profile_after_reinstall(paths: ProfilePaths) -> Path | None:
     return backup_dir
 
 
-def init_auth_runtime() -> dict:
-    return {
-        'qr_error_code': None,
-        'qr_error_text': '',
-        'qr_error_notified': False,
-        'qr_error_count': 0,
-        'qr_error_first_seen_ts': None,
-        'qr_error_last_seen_ts': None,
-        'qr_opened_ts': None,
-        'auth_rate_limited': False,
-        'auth_rate_limit_notified': False,
-        'auth_rate_limit_until': None,
-    }
-
-
 def format_duration(seconds: int) -> str:
     seconds = max(0, int(seconds))
     hours = seconds // 3600
@@ -242,6 +228,8 @@ class SafeConsoleHandler(logging.StreamHandler):
     retries the write with replacement characters so logging never aborts the run.
     """
 
+    notify_path: Path | None = None
+
     def emit(self, record: logging.LogRecord) -> None:
         # StreamHandler.emit swallows UnicodeEncodeError internally and dumps the
         # *unformatted* arguments to stderr. Write the redacted line ourselves.
@@ -255,10 +243,27 @@ class SafeConsoleHandler(logging.StreamHandler):
                 encoding = getattr(self.stream, 'encoding', None) or 'utf-8'
                 self.stream.write(line.encode(encoding, errors='replace').decode(encoding, errors='replace'))
             self.flush()
+            if self.notify_path is not None:
+                notify_change(self.notify_path)
         except (OSError, ValueError, LookupError, TypeError):
             # The file handler already received the event. Never replay a
             # partial line or expose unredacted input on a broken console.
             return
+
+
+def worker_detail_logger(path: Path) -> logging.Logger:
+    """Never propagate technical steps to the regular event journal."""
+    detail = logging.Logger('worker_detail', logging.INFO)
+    detail.propagate = False
+    if os.getenv('YARA_WORKER_CAPTURED') == '1' and sys.stdout is not None:
+        # Reuse the launcher's handle so a traceback cannot overwrite earlier steps.
+        handler = SafeConsoleHandler(sys.stdout)
+        handler.notify_path = path
+        handler.setFormatter(RedactingFormatter('%(asctime)s [%(levelname)s] %(message)s', datefmt='%d.%m.%Y %H:%M:%S'))
+    else:
+        handler = JournalHandler(path)
+    detail.addHandler(handler)
+    return detail
 
 
 def configure_logging(paths: ProfilePaths) -> logging.Logger:
@@ -273,20 +278,17 @@ def configure_logging(paths: ProfilePaths) -> logging.Logger:
     root_logger.setLevel(logging.INFO)
     root_logger.handlers.clear()
 
-    app_file_handler = RotatingFileHandler(app_log_file, maxBytes=1024 * 1024, backupCount=3, encoding='utf-8')
-    app_file_handler.setFormatter(formatter)
-    console_handler = SafeConsoleHandler(sys.stdout)
-    console_handler.setFormatter(formatter)
-    root_logger.addHandler(app_file_handler)
-    root_logger.addHandler(console_handler)
+    root_logger.addHandler(JournalHandler(app_log_file))
+    if os.getenv("YARA_WORKER_CAPTURED") != "1":
+        console_handler = SafeConsoleHandler(sys.stdout)
+        console_handler.setFormatter(formatter)
+        root_logger.addHandler(console_handler)
 
     auth_logger = logging.getLogger('auth_debug')
     auth_logger.setLevel(logging.INFO)
     auth_logger.handlers.clear()
     auth_logger.propagate = False
-    auth_file_handler = RotatingFileHandler(auth_log_file, maxBytes=1024 * 1024, backupCount=3, encoding='utf-8', delay=True)
-    auth_file_handler.setFormatter(formatter)
-    auth_logger.addHandler(auth_file_handler)
+    auth_logger.addHandler(JournalHandler(auth_log_file))
     return logging.getLogger(__name__)
 
 

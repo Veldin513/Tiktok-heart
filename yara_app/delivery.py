@@ -119,24 +119,28 @@ def _tiktok_transport(url: str) -> bool:
 class DeliveryTracker:
     def __init__(self, page):
         self.expected_text: str | None = None
-        self.pending: dict[tuple[str, int], str] = {}
+        # A browser can retry the same send over a second connection.
+        # Only an explicit refusal for every observed request permits a retry.
+        self._refused: dict[tuple[str, int, str], bool] = {}
         self.receipt: SendReceipt | None = None
-        self.rejection: str | None = None
-        self.observed_request = False
         page.on('websocket', self._socket)
         page.on('request', self._request)
         page.on('requestfinished', self._finished)
 
+    @property
+    def rejection(self) -> str | None:
+        if self.receipt is None and self._refused and all(self._refused.values()):
+            return 'TikTok отклонил отправку сообщения.'
+        return None
+
     def begin(self, text: str) -> None:
         self.expected_text = text
-        self.pending.clear()
+        self._refused.clear()
         self.receipt = None
-        self.rejection = None
-        self.observed_request = False
 
     def end(self) -> None:
         self.expected_text = None
-        self.pending.clear()
+        self._refused.clear()
 
     def observe_request(self, data: bytes, transport: str) -> None:
         if self.expected_text is None:
@@ -154,31 +158,29 @@ class DeliveryTracker:
                 pass
             client_id = _text(body.get(8))
             if content == self.expected_text and client_id:
-                self.pending[(transport, packet[2])] = client_id
-                self.observed_request = True
+                self._refused[(transport, packet[2], client_id)] = False
         except (KeyError, TypeError, ValueError, UnicodeError):
             return
 
     def observe_response(self, data: bytes, transport: str) -> None:
-        if not self.pending:
+        if not self._refused:
             return
         try:
             packet = _packet(data)
-            if packet.get(1) != 100:
-                return
-            # Номер запроса связывает ответ с соединением. Затем сверяем ID именно
-            # этого сообщения, чтобы чужой ответ не засчитался как успешная отправка.
-            client_id = self.pending.get((transport, packet.get(2)))
-            if not client_id:
-                return
-            if packet.get(3, 0) != 0:
-                self.rejection = 'TikTok отклонил запрос отправки.'
+            # A transport error alone cannot tell us whether the server
+            # already accepted a message before the connection failed.
+            if packet.get(1) != 100 or packet.get(3, 0) != 0:
                 return
             body = _fields(_fields(packet[6])[100])
-            if _text(body.get(4)) != client_id:
+            client_id = _text(body.get(4))
+            key = (transport, packet.get(2), client_id)
+            if key not in self._refused:
                 return
-            if body.get(3, 0) != 0 or body.get(5, 0) != 0:
-                self.rejection = 'TikTok не подтвердил приём сообщения (проверка или отказ).'
+            status, check = body.get(3, 0), body.get(5, 0)
+            if not isinstance(status, int) or not isinstance(check, int):
+                return
+            if status or check:
+                self._refused[key] = True
                 return
             server_id = body.get(1)
             if isinstance(server_id, int) and server_id > 0:
@@ -201,14 +203,12 @@ class DeliveryTracker:
 
     def _finished(self, request) -> None:
         transport = f'http:{id(request)}'
-        if not any(key[0] == transport for key in self.pending):
+        if not any(key[0] == transport for key in self._refused):
             return
         try:
             response = request.response()
-            if response.status >= 400:
-                self.rejection = 'Сервер отклонил запрос отправки.'
-                return
-            self.observe_response(response.body(), transport)
+            if 200 <= response.status < 300:
+                self.observe_response(response.body(), transport)
         except Exception:
             pass
 
@@ -228,6 +228,12 @@ def send_guard_seconds() -> int:
         return 300
 
 
+def guard_deadline(guard: dict, seconds: int) -> float:
+    if guard['status'] == 'reviewed':
+        return guard['until']
+    return guard['started_at'] + seconds
+
+
 def read_send_guard(path: Path) -> dict | None:
     """Оборванная запись может означать отправку без подтверждения. Повтор требует проверки чата."""
     try:
@@ -238,6 +244,10 @@ def read_send_guard(path: Path) -> dict | None:
         return {'status': 'unconfirmed'}
     try:
         data = json.loads(raw.decode('utf-8-sig'))
+        if isinstance(data, dict) and data.get('status') == 'reviewed':
+            start, until = data.get('reviewed_at', data.get('started_at')), data.get('until')
+            if type(start) in (float, int) and type(until) in (float, int) and 0 < start < until < 32_503_680_000:
+                return {'status': data['status'], 'started_at': start, 'until': until}
         if isinstance(data, dict) and data.get('status') == 'sent':
             stamp = data.get('sent_at', data.get('started_at'))
             if not isinstance(stamp, bool) and math.isfinite(float(stamp)) and 0 < float(stamp) < 32_503_680_000:

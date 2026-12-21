@@ -1,13 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
 import stat
-import tempfile
 import time
 import zipfile
-from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -15,22 +14,61 @@ if TYPE_CHECKING:
     from yara_app.project_adapter import ProjectAdapter
 
 from yara_app.fileio import file_lock
-from yara_app.profile_vault import MAGIC, is_encrypted, new_auth_archive, protected_zip, vault_path
+from yara_app.profile_vault import (
+    MAGIC,
+    is_encrypted,
+    new_auth_archive,
+    protected_zip,
+    sealed_browser_archive,
+    session_member,
+)
+from yara_app.restore_transaction import MARKER, restore_staging
+
+_LOGIN_MARKERS = ('session_validation.json', 'session_import_required.json', 'auth_backoff.json')
+_DELIVERY_DIRS = {'target_send_guards', 'recipient_holds'}
+_RUN_FILES = {'run_state.json', 'run_summary.json', 'run_history.jsonl', 'run_history.jsonl.pending'}
 
 
-@contextmanager
-def restore_staging(base: Path):
-    parent = (base / 'backups').resolve()
-    staging = Path(tempfile.mkdtemp(prefix='auth_restore_', dir=parent)).resolve()
-    try:
-        yield staging
-    except Exception as exc:
-        # Preserve originals even if the rollback itself meets an I/O error.
-        raise RuntimeError(f'Восстановление отменено. Файлы для восстановления сохранены: {staging}') from exc
-    else:
-        if staging.parent != parent or not staging.name.startswith('auth_restore_'):
-            raise ValueError('Unexpected restore staging directory')
-        shutil.rmtree(staging)
+def _delivery_item(name: str) -> bool:
+    name = name.casefold()
+    return (name in _DELIVERY_DIRS
+            or name.startswith(('last_send_', 'stats_')) and name.endswith('.txt'))
+
+
+def _has_delivery_state(root: Path) -> bool:
+    state = root / 'state'
+    # A reviewed last guard leaves an empty directory. A missing directory can
+    # instead mean the entire delivery state was lost while the journal survived.
+    return state.is_dir() and any(_delivery_item(path.name) for path in state.iterdir())
+
+
+def _log_channel(filename: str) -> str:
+    # The pending file and rotations belong to the same journal as the main file.
+    return re.sub(r'(?<=\.log)\.(?:pending|[0-9]+)$', '', filename.casefold())
+
+
+def _local_logs(root: Path) -> set[str]:
+    folder = root / 'logs'
+    if not folder.is_dir():
+        return set()
+    return {_log_channel(path.name) for path in folder.iterdir()
+            if path.is_file() and path.suffix.casefold() != '.lock' and path.stat().st_size}
+
+
+def _has_run_records(root: Path) -> bool:
+    for name in _RUN_FILES:
+        try:
+            if (root / 'artifacts' / name).stat().st_size:
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
+def _partition_backups(paths: list[Path], keep_latest: int) -> tuple[list[Path], list[Path]]:
+    """Apply the same retention order to browser directories and login archives."""
+    backups = sorted(paths, key=lambda path: path.stat().st_mtime if path.exists() else 0, reverse=True)
+    return backups[:keep_latest], backups[keep_latest:]
 
 
 class BackupService:
@@ -38,6 +76,80 @@ class BackupService:
 
     def __init__(self, adapter: ProjectAdapter) -> None:
         self.adapter = adapter
+
+    @staticmethod
+    def revision(path: Path) -> str:
+        info = path.stat()
+        return f'{info.st_mtime_ns}.{info.st_size}'
+
+    def _profile_archives(self):
+        folder = self.adapter.base_dir / 'backups' / 'auth'
+        if not folder.is_dir() or folder.resolve() != self.adapter.base_dir.resolve() / 'backups' / 'auth':
+            return
+        pattern = re.compile(r'auth_backup_(.+)_([0-9]{8})_([0-9]{6})(?:_([0-9]+))?[.](?i:zip)')
+        for path in folder.iterdir():
+            match = pattern.fullmatch(path.name)
+            if not match or path.is_symlink() or not path.is_file():
+                continue
+            info = path.stat()
+            if info.st_nlink != 1:
+                continue
+            identity = (path.name, info.st_size, info.st_mtime_ns, info.st_ino)
+            token = hashlib.sha256(repr(identity).encode()).hexdigest()
+            yield path, token, match[1], info.st_mtime
+
+    def profile_recovery_choices(self) -> list[dict]:
+        try:
+            entries = sorted(self._profile_archives(), key=lambda item: item[3], reverse=True)
+        except OSError:
+            return []
+        return [{'id': token, 'profile': key, 'created': stamp} for _, token, key, stamp in entries]
+
+    def read_profile_copy(self, token: str):
+        """Read only the list from a locally created archive, without extracting the browser or account files."""
+        from yara_app.paths import profile_directory
+        from yara_app.profile_keys import ProtectionError, decode_profile_config
+        from yara_app.profile_settings import legacy_profile_mapping
+
+        selected = next((item for item in self._profile_archives() if item[1] == token), None)
+        if not selected:
+            raise ValueError('Копия изменилась или недоступна. Обновите список.')
+        path, _, profile, _ = selected
+
+        def unique_fields(pairs):
+            # json.loads otherwise silently discards earlier profiles with the same key.
+            record = dict(pairs)
+            if len(record) != len(pairs):
+                raise ValueError
+            return record
+
+        try:
+            with protected_zip(self.adapter.base_dir, path) as archive:
+                def load(name, limit):
+                    info, = [entry for entry in archive.infolist() if entry.filename == name]
+                    if info.file_size > limit or stat.S_ISLNK(info.external_attr >> 16):
+                        raise ValueError
+                    return json.loads(archive.read(info).decode('utf-8-sig'), object_pairs_hook=unique_fields)
+
+                manifest = load('BACKUP_MANIFEST.json', 1024**2)
+                if not isinstance(manifest, dict) or manifest.get('profile_key') != profile:
+                    raise ValueError
+                profiles = decode_profile_config(self.adapter.profiles_path, load('control/profiles.json', 16 * 1024**2))
+            mapping = legacy_profile_mapping(profiles) if isinstance(profiles, list) else profiles
+            if not isinstance(mapping, dict) or profile not in mapping:
+                raise ValueError
+            if len({key.casefold() for key in mapping}) != len(mapping):
+                raise ValueError
+            for key, record in mapping.items():
+                profile_directory(self.adapter.base_dir, key)
+                targets = record.get('targets', []) if isinstance(record, dict) else record
+                if not isinstance(targets, list) or any(not isinstance(t, dict) or not t.get('name') for t in targets):
+                    raise ValueError
+        except ProtectionError:
+            raise ValueError('Не удалось открыть зашифрованную копию. Проверьте доступ к прежнему ключу или выберите другую копию.') from None
+        except (ValueError, KeyError, TypeError, OSError, RuntimeError, zipfile.BadZipFile, RecursionError):
+            raise ValueError('В копии нет доступного списка профилей. Проверьте копию или выберите другую.') from None
+        return profiles
 
     def auth_backup_files(self, profile_key: str) -> list[Path]:
         backup_dir = self.adapter.base_dir / "backups" / "auth"
@@ -137,6 +249,7 @@ class BackupService:
         entries: list[dict[str, Any]] = []
         blocked: list[str] = []
         profile_entries = 0
+        has_browser = False
         global_entries = 0
         try:
             with protected_zip(self.adapter.base_dir, backup) as archive:
@@ -180,6 +293,8 @@ class BackupService:
                         continue
                     if kind == "profile":
                         profile_entries += 1
+                        if name.startswith(f'profiles/{profile_root.name}/browser/user_data/'):
+                            has_browser = True
                     elif kind == "global":
                         global_entries += 1
                     entries.append({"name": name, "kind": kind, "size": int(info.file_size or 0)})
@@ -205,6 +320,7 @@ class BackupService:
             "profile_match": profile_match,
             "entry_count": len(entries),
             "profile_entry_count": profile_entries,
+            "has_browser": has_browser,
             "global_entry_count": global_entries,
             "blocked_count": len(blocked),
             "blocked": blocked[:20],
@@ -217,17 +333,21 @@ class BackupService:
         backup_name: str,
         *,
         include_global: bool = False,
+        expected_revision: str | None = None,
     ) -> dict[str, Any]:
         adapter = self.adapter
         profile_root = adapter._bot_profile_root(profile_key)
         worker = adapter.get_worker_status()
         if worker.running:
-            raise RuntimeError("Stop worker before restoring authorization backup.")
+            raise RuntimeError("Дождитесь завершения отправки перед восстановлением входа.")
 
         backup = self.auth_backup_by_name(profile_root.name, backup_name)
         if backup is None:
-            raise FileNotFoundError(f"Backup not found for selected profile: {Path(str(backup_name or '')).name}")
+            raise FileNotFoundError('Копия не найдена. Обновите список и выберите её заново.')
 
+        revision = self.revision(backup)
+        if expected_revision is not None and revision != expected_revision:
+            raise ValueError('Копия изменилась. Обновите список и выберите её заново.')
         validation = self.validate_auth_backup(profile_root.name, backup.name, include_global=include_global, deep=True)
         if not validation.get("ok"):
             raise RuntimeError(str(validation.get("error") or "Backup validation failed"))
@@ -239,10 +359,18 @@ class BackupService:
             raise RuntimeError('Не удалось полностью сохранить текущий профиль. Восстановление отменено.')
         restored: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
+        preserved_count = 0
+        # A missing guard can mean that the user already reviewed it. Never merge
+        # an older snapshot into a live set of delivery records, even by filename.
+        has_browser = validation['has_browser']
+        live_runs = _has_run_records(profile_root)
+        live_delivery = _has_delivery_state(profile_root)
+        live_logs = _local_logs(profile_root)
         # Fully extract and CRC-check before touching the live profile. Then
         # replace each directory/file, retaining originals for rollback.
-        with restore_staging(adapter.base_dir) as staging:
-            replacements: dict[Path, Path] = {}
+        with restore_staging(adapter.base_dir, profile_root.name, include_global) as transaction:
+            staging = transaction.stage
+            replacements: dict[Path, Path | None] = {}
             with protected_zip(self.adapter.base_dir, backup) as archive:
                 for info in archive.infolist():
                     name = info.filename
@@ -256,52 +384,49 @@ class BackupService:
                     destination = adapter.base_dir / relative
                     if destination.resolve() != destination.absolute():
                         raise ValueError('Путь восстановления содержит ссылку или перенаправление.')
+                    root_rel = Path(*relative.parts)
                     if kind == 'profile':
                         components = relative.parts
-                        length = 4 if components[2] == 'browser' else 3
-                        root_rel = Path(*components[:length])
-                    else:
-                        root_rel = Path(*relative.parts)
+                        area = components[2]
+                        item = components[3].casefold()
+                        if (area == 'state' and live_delivery and _delivery_item(item)
+                                or area == 'state' and not has_browser and item in _LOGIN_MARKERS
+                                or area == 'artifacts' and (live_runs if item in _RUN_FILES else destination.exists())
+                                or area == 'logs' and _log_channel(item) in live_logs):
+                            preserved_count += 1
+                            continue
+                        # Install missing delivery directories as units. Per-file locks
+                        # would create them before commit, leaving an apparently reviewed
+                        # guard after rollback. Never replace unrelated state files.
+                        if area == 'browser' or (area == 'state' and item in _DELIVERY_DIRS):
+                            root_rel = Path(*components[:4])
                     live_root = adapter.base_dir / root_rel
-                    staged_root = staging / 'new' / root_rel
-                    if live_root not in replacements:
-                        replacements[live_root] = staged_root
-                        if kind == 'profile' and relative.parts[2] in {'logs', 'artifacts'} and live_root.exists():
-                            shutil.copytree(live_root, staged_root)
+                    replacements[live_root] = staging / 'new' / root_rel
                     target = staging / 'new' / relative
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with archive.open(info) as src, target.open('wb') as dst:
                         shutil.copyfileobj(src, dst)
                     restored.append({'name': name, 'kind': kind, 'bytes': info.file_size})
-            from contextlib import ExitStack
-
-            from yara_app.fileio import file_lock
-            swapped = []
-            with ExitStack() as locks:
-                for live in sorted(replacements, key=str):
-                    locks.enter_context(file_lock(live))
-                try:
-                    for index, (live, staged) in enumerate(replacements.items()):
-                        previous = staging / f'previous_{index}'
-                        live.parent.mkdir(parents=True, exist_ok=True)
-                        existed = live.exists()
-                        if existed:
-                            live.rename(previous)
-                        swapped.append((live, previous, existed))
-                        staged.rename(live)
-                except Exception:
-                    for index, (live, previous, existed) in enumerate(reversed(swapped)):
-                        if live.exists():
-                            live.rename(staging / f'failed_{index}')
-                        if existed:
-                            previous.rename(live)
-                    raise
+            if self.revision(backup) != revision:
+                raise ValueError('Копия изменилась во время восстановления.')
+            # A restored browser must not inherit a later failed login, or a stale
+            # positive login check. Missing markers participate in the same rollback.
+            state_dir = profile_root / 'state'
+            browser_restored = profile_root / 'browser/user_data' in replacements
+            if browser_restored:
+                for name in _LOGIN_MARKERS:
+                    marker = state_dir / name
+                    if marker.is_file() and marker not in replacements:
+                        replacements[marker] = None
+            transaction.install(replacements)
 
         return {
             "ok": True,
             "profile_key": profile_root.name,
             "name": backup.name,
             "restored_count": len(restored),
+            "preserved_count": preserved_count,
+            "browser_restored": browser_restored,
             "skipped_count": len(skipped),
             "restored": restored[:40],
             "skipped": skipped[:40],
@@ -319,13 +444,7 @@ class BackupService:
         adapter = self.adapter
         profile_root = adapter._bot_profile_root(profile_key)
         keep_latest = max(0, int(keep_latest))
-        backups = sorted(
-            self.auth_backup_files(profile_root.name),
-            key=lambda path: path.stat().st_mtime if path.exists() else 0,
-            reverse=True,
-        )
-        kept = backups[:keep_latest]
-        removable = backups[keep_latest:]
+        kept, removable = _partition_backups(self.auth_backup_files(profile_root.name), keep_latest)
         removed: list[dict[str, Any]] = []
         freed_bytes = 0
         for backup in removable:
@@ -374,6 +493,9 @@ class BackupService:
                 continue
 
             try:
+                if kind == 'auth' and item.get('revision') is not None and item['revision'] != self.revision(target):
+                    skipped.append({'kind': kind, 'name': name, 'reason': 'changed'})
+                    continue
                 size = target.stat().st_size if target.is_file() else adapter._dir_size_bytes(target)
                 if target.is_dir():
                     adapter._remove_profile_path_for_compact(target, browser_dir)
@@ -409,13 +531,7 @@ class BackupService:
         profile_root = adapter._bot_profile_root(profile_key)
         browser_dir = profile_root / "browser"
         keep_latest = max(0, int(keep_latest))
-        backups = sorted(
-            adapter._browser_backup_dirs(browser_dir),
-            key=lambda path: path.stat().st_mtime if path.exists() else 0,
-            reverse=True,
-        )
-        kept = backups[:keep_latest]
-        removable = backups[keep_latest:]
+        kept, removable = _partition_backups(adapter._browser_backup_dirs(browser_dir), keep_latest)
 
         removed: list[dict[str, Any]] = []
         freed_bytes = 0
@@ -591,6 +707,7 @@ class BackupService:
         cache_dir_names = {
             "BrowserMetrics",
             "Cache",
+            "CacheStorage",
             "Code Cache",
             "Crashpad",
             "DawnGraphiteCache",
@@ -600,10 +717,12 @@ class BackupService:
             "Media Cache",
             "OptimizationGuidePredictionModels",
             "Safe Browsing",
+            "ScriptCache",
             "ShaderCache",
             "component_crx_cache",
             "pnacl",
         }
+        excluded_dirs = {name.casefold() for name in cache_dir_names}
         skip_suffixes = {".log", ".tmp", ".bak", ".pma", ".lock"}
         roots = [
             profile_root / "browser" / "user_data",
@@ -621,18 +740,42 @@ class BackupService:
         included_count = 0
 
         def should_include(path: Path) -> bool:
+            if path == adapter.control_dir / MARKER:
+                return False
             try:
                 parts = path.relative_to(profile_root / "browser" / "user_data").parts
             except ValueError:
                 parts = ()
-            if any(part in cache_dir_names for part in parts):
+            if any(part.casefold() in excluded_dirs for part in parts):
                 return False
+            # LevelDB journals can contain the most recent session changes.
+            # A browser debug log is not part of the session.
+            if parts and session_member(('user_data', *parts)) and path.suffix.casefold() in {'.log', '.bak'}:
+                return True
+            # Keep the profile journal with its pending records. Browser and control logs stay excluded.
+            if path.parent == profile_root / 'logs' and path.suffix.casefold() == '.log':
+                return True
             # Файлы блокировок не содержат данных профиля и заняты при создании копии.
             return path.name.casefold() != 'lock' and path.suffix.lower() not in skip_suffixes
+
+        def source_files(root: Path, *, browser_data: bool):
+            if root.is_symlink() or root.is_junction():
+                raise ValueError('Вместо папки профиля найдена ссылка. Создание копии отменено.')
+            for child in sorted(root.iterdir()):
+                if browser_data and child.name.casefold() in excluded_dirs:
+                    continue
+                if child.is_symlink() or child.is_junction():
+                    raise ValueError('В профиле найдена ссылка. Создание копии отменено.')
+                if child.is_dir():
+                    yield from source_files(child, browser_data=browser_data)
+                elif child.is_file():
+                    yield child
 
         def add_file(archive: zipfile.ZipFile, path: Path) -> bool:
             if not path.exists() or not path.is_file() or not should_include(path):
                 return False
+            if path.is_symlink() or path.stat().st_nlink != 1:
+                raise ValueError('Вместо файла профиля найдена ссылка. Создание копии отменено.')
             try:
                 archive.write(path, path.relative_to(adapter.base_dir).as_posix())
                 return True
@@ -662,27 +805,29 @@ class BackupService:
             archive.writestr("BACKUP_MANIFEST.json", json.dumps(manifest, ensure_ascii=False, indent=2))
             included_count += 1
             browser = profile_root / 'browser'
-            if vault_path(browser).exists() and not (browser / 'user_data/Default').exists():
-                with protected_zip(adapter.base_dir, vault_path(browser), 'browser:' + profile_root.name) as source:
+            # A compact vault leaves the Chrome marker and cache directories
+            # in place. The journal, not Default's existence, chooses the source.
+            with sealed_browser_archive(browser) as source:
+                if source is not None:
                     for info in source.infolist():
                         if info.is_dir() or not info.filename.startswith('user_data/'):
                             continue
-                        if any(part in cache_dir_names for part in PurePosixPath(info.filename).parts):
+                        if any(part.casefold() in excluded_dirs for part in PurePosixPath(info.filename).parts):
                             continue
                         name = f'profiles/{profile_root.name}/browser/{info.filename}'
                         with source.open(info) as inp, archive.open(name, 'w') as out:
                             shutil.copyfileobj(inp, out, 1024 * 1024)
                         included_count += 1
-            for root in roots:
-                if not root.exists():
-                    continue
-                if root.is_file():
-                    if add_file(archive, root):
-                        included_count += 1
-                    continue
-                for path in sorted(root.rglob("*")):
-                    if add_file(archive, path):
-                        included_count += 1
+                for root in roots:
+                    if not root.exists():
+                        continue
+                    if root.is_file():
+                        if add_file(archive, root):
+                            included_count += 1
+                        continue
+                    for path in source_files(root, browser_data=root == browser / 'user_data'):
+                        if add_file(archive, path):
+                            included_count += 1
             for path in root_files:
                 if add_file(archive, path):
                     included_count += 1

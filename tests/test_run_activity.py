@@ -220,3 +220,252 @@ def test_overview_exposes_only_selected_profile_times_and_history_version(adapte
     assert second['queue']['recipients'][0]['ready']
     _write(adapter, {'event': 'run_finished', 'status': 'skipped', 'reason': 'cooldown'})
     assert adapter.get_profile_overview('alpha', compact=True)['history_revision'] != first['history_revision']
+
+
+@pytest.mark.parametrize(('dry', 'finished', 'code'), [
+    (False, False, 'unknown'), (True, False, 'failed'), (False, True, 'accepted'),
+])
+def test_stale_manual_run_agrees_on_home_in_archive_and_diagnostics(adapter, dry, finished, code):
+    from yara_app.diagnostic_service import DiagnosticService
+
+    events = [{'event': 'run_started', 'total_targets': 2, 'dry_run': dry}]
+    if not dry:
+        events.append({'event': 'target_result', 'target': 'Alice', 'success': True, 'confirmation': 'server_ack'})
+    if finished:
+        events.append({'event': 'run_finished', 'status': 'success', 'confirmed_count': 2,
+                       'success_count': 2, 'total_targets': 2})
+    path = _write(adapter, *events)
+    state_path = path.with_name('run_state.json')
+    state = json.dumps({'run_id': A, 'profile_name': 'alpha', 'status': 'running',
+                        'total_targets': 2, 'dry_run': dry, 'timestamp': 2})
+    state_path.write_text(state, encoding='utf8')
+    for compact in (True, False):
+        overview = adapter.get_profile_overview('alpha', compact=compact)
+        assert not overview['worker_running']
+        run = overview['run']
+        assert not run['is_active'] and run['outcome']['code'] == code
+    row, = profile_activity(adapter, 'alpha')['runs']
+    assert row['outcome'] == run['outcome']
+    assert row['outcome']['confirmed_count'] == (2 if finished else int(not dry))
+    report = DiagnosticService(adapter).collect('alpha')
+    delivery = next(check for check in report['checks'] if check['key'] == 'delivery')
+    assert delivery['outcome'] == code
+    if not finished:
+        assert ('чат' in delivery['details']) != dry
+        assert ('чат' in row['reason']) != dry
+    assert state_path.read_text('utf8') == state
+    assert len(path.read_text('utf8').splitlines()) == len(events)
+
+
+def test_live_attempt_has_no_premature_interruption_and_never_uses_another_run(adapter, monkeypatch):
+    from yara_app.project_adapter import WorkerStatus
+
+    path = _write(adapter, {'event': 'run_started'}, {'event': 'run_finished', 'status': 'success',
+                  'confirmed_count': 2, 'run_id': B})
+    path.with_name('run_state.json').write_text(json.dumps({'run_id': A, 'status': 'running'}), encoding='utf8')
+    monkeypatch.setattr(adapter, 'get_profile_worker_status', lambda key: WorkerStatus(running=True, pid=9999))
+    assert adapter.get_profile_overview('alpha', compact=True)['run']['outcome']['code'] == 'running'
+    assert [r['run_id'] for r in profile_activity(adapter, 'alpha')['runs']] == [B]
+    monkeypatch.setattr(adapter, 'get_profile_worker_status', lambda key: WorkerStatus(running=False, pid=None))
+    run = adapter.get_profile_overview('alpha', compact=True)['run']
+    assert run['outcome']['code'] == 'unknown' and not run['outcome']['confirmed_count']
+
+
+def test_missing_worker_reads_history_once_and_picks_up_late_result(adapter, monkeypatch):
+    from unittest.mock import Mock
+
+    path = _write(adapter, {'event': 'run_started', 'total_targets': 1})
+    path.with_name('run_state.json').write_text(json.dumps({'run_id': A, 'status': 'starting'}), encoding='utf8')
+    read = Mock(wraps=adapter.get_run_history_snapshot)
+    monkeypatch.setattr(adapter, 'get_run_history_snapshot', read)
+    for _ in range(3):
+        data = adapter.get_profile_overview('alpha', compact=True)
+        assert data['run']['outcome']['code'] == 'unknown'
+    assert read.call_count == 1
+    _write(adapter, {'event': 'run_finished', 'status': 'skipped', 'reason': 'cooldown', 'timestamp': 5})
+    data = adapter.get_profile_overview('alpha', compact=True)
+    assert data['run']['outcome']['code'] == 'skipped'
+    assert data['run']['completed_at'] == 5 and read.call_count == 2
+
+
+def test_previous_incomplete_attempt_survives_next_launch_and_uses_its_own_mode(adapter):
+    path = _write(adapter, {'event': 'run_started', 'total_targets': 2, 'dry_run': True},
+                  {'event': 'run_started', 'run_id': B, 'total_targets': 1})
+    path.with_name('run_summary.json').write_text(json.dumps({
+        'run_id': B, 'status': 'success', 'success_count': 1, 'completed_at': 3,
+        'total_targets': 1, 'results': [{'success': True, 'confirmation': 'server_ack'}],
+    }), encoding='utf8')
+    newer, older = profile_activity(adapter, 'alpha')['runs']
+    assert newer['run_id'] == B and newer['outcome']['code'] == 'accepted'
+    assert older['run_id'] == A and older['check'] and older['outcome']['code'] == 'failed'
+    assert 'чат' not in older['reason']
+    with path.open('a', encoding='utf8') as stream:
+        stream.write(json.dumps({'event': 'run_finished', 'run_id': B, 'status': 'success',
+                                 'timestamp': 3, 'confirmed_count': 1}) + '\n')
+    assert len(profile_activity(adapter, 'alpha')['runs']) == 2
+
+
+@pytest.mark.parametrize('history', ['absent', 'busy', 'damaged', 'marker', 'started', 'finished'])
+def test_saved_result_survives_incomplete_history_without_double_count(adapter, history):
+    from yara_app.journal_feed import journal_feed
+    from yara_app.run_activity import attempt_rows
+
+    events = [{'event': 'run_started', 'total_targets': 2}]
+    if history == 'marker':
+        events.append({'event': 'run_failed', 'reason': 'offline'})
+    if history == 'finished':
+        events.append({'event': 'run_finished', 'status': 'partial', 'reason': 'offline',
+                       'confirmed_count': 1, 'success_count': 1, 'total_targets': 2, 'timestamp': 23})
+    path = _write(adapter, *events)
+    if history in ('absent', 'busy'):
+        path.unlink()
+        if history == 'busy':
+            path.mkdir()
+    elif history == 'damaged':
+        path.write_text('{broken', encoding='utf8')
+    summary = {'profile_name': 'alpha', 'run_id': A, 'status': 'partial', 'completed_at': 23,
+               'reason': 'offline', 'total_targets': 2, 'success_count': 1, 'failed_count': 1,
+               'results': [{'target': 'Alice', 'success': True, 'confirmation': 'server_ack', 'message': 'private-text'},
+                           {'target': '__run__', 'success': False, 'reason': 'offline', 'error': 'private-error'}]}
+    path.with_name('run_summary.json').write_text(json.dumps(summary))
+    path.with_name(f'notification_{A}.json').write_text(json.dumps({
+        'run_id': A, 'notification': {'sent_count': 1, 'failed_count': 0, 'token': 'private-token'}}))
+    overview = adapter.get_profile_overview('alpha', compact=True)
+    view = overview['run']['outcome']
+    assert view['code'] == 'partial'
+    activity = profile_activity(adapter, 'alpha')
+    row, = activity['runs']
+    assert row['outcome'] == view and row['at'] == 23
+    assert row['reports'] == {'sent_count': 1, 'failed_count': 0}
+    assert [t['name'] for t in row['targets']] == ['Alice']
+    assert 'private-' not in str(activity)
+    assert bool(activity['notice']) == (history in {'busy', 'damaged'})
+    assert overview['history_revision'] != 'empty'
+    assert attempt_rows(adapter.get_run_history('alpha'), current=overview['run']) == [row]
+    assert [item['run'] for item in journal_feed(adapter, 'alpha')['entries'] if item['source'] == 'runs'] == [row]
+    assert not profile_activity(adapter, 'beta')['runs']
+    if history == 'busy':
+        assert path.is_dir()
+        path.rmdir()
+    if history == 'absent':
+        assert not path.exists()
+    _write(adapter, {'event': 'run_started'}, {'event': 'target_result', **summary['results'][0]},
+           {'event': 'run_finished', 'timestamp': 23, 'status': 'partial', 'reason': 'offline',
+            'success_count': 1, 'confirmed_count': 1, 'total_targets': 2},
+           {'event': 'notification_result', 'notification': {'sent_count': 1, 'failed_count': 0}})
+    assert profile_activity(adapter, 'alpha')['runs'] == [row]
+
+
+def test_fallback_does_not_invent_or_import_an_attempt(adapter):
+    path = _write(adapter, {'event': 'run_finished', 'run_id': B, 'status': 'skipped', 'reason': 'cooldown'})
+    for extra in ({'profile_name': 'beta'}, {'run_id': None}, {'status': 'running'}, {'completed_at': 0}):
+        summary = {'run_id': A, 'status': 'success', 'completed_at': 99, 'profile_name': 'alpha',
+                   'results': [{'target': 'private-target', 'success': True, 'confirmation': 'server_ack'}], **extra}
+        path.with_name('run_summary.json').write_text(json.dumps(summary))
+        rows = profile_activity(adapter, 'alpha')['runs']
+        assert [row['run_id'] for row in rows] == [B] and 'private-' not in str(rows)
+
+
+@pytest.mark.parametrize('saved_marker', [False, True])
+def test_interrupted_state_only_does_not_replace_a_saved_receipt(adapter, saved_marker):
+    from yara_app.diagnostic_service import DiagnosticService
+
+    marker = [{'event': 'run_failed', 'reason': 'queue_interrupted'}] if saved_marker else []
+    path = _write(adapter, {'event': 'run_started', 'total_targets': 2},
+                  {'event': 'target_result', 'target': 'Alice', 'success': True, 'confirmation': 'server_ack'},
+                  *marker)
+    path.with_name('run_state.json').write_text(json.dumps({
+        'run_id': A, 'status': 'failed', 'reason': 'queue_interrupted', 'completed_at': 3}))
+    row, = profile_activity(adapter, 'alpha')['runs']
+    assert row['outcome']['code'] == 'unknown'
+    assert row['outcome']['confirmed_count'] == 1 and row['total'] == 2
+    assert row['outcome'] == adapter.get_profile_overview('alpha', compact=True)['run']['outcome']
+    report = DiagnosticService(adapter).collect('alpha')
+    delivery = next(check for check in report['checks'] if check['key'] == 'delivery')
+    assert '1 из 2' in delivery['details'] and 'чат' in delivery['details']
+
+
+def test_recovery_does_not_follow_links_to_other_profiles(adapter, monkeypatch):
+    from pathlib import Path
+
+    folder = adapter._bot_profile_root('alpha') / 'artifacts'
+    folder.mkdir(parents=True, exist_ok=True)
+    source = folder / 'run_summary.json'
+    other = adapter._bot_profile_root('beta') / 'artifacts'
+    other.mkdir(parents=True, exist_ok=True)
+    data = other / source.name
+    data.write_text(json.dumps({'run_id': A, 'completed_at': 23, 'status': 'success',
+                                'results': [{'target': 'private', 'success': True, 'confirmation': 'server_ack'}]}))
+    # A hard link is also available on Windows without enabling Developer Mode.
+    source.hardlink_to(data)
+    assert not profile_activity(adapter, 'alpha')['runs']
+    resolve = Path.resolve
+    profile = folder.parent
+    monkeypatch.setattr(Path, 'resolve', lambda self, *a, **kw: other.parent if self == profile else resolve(self, *a, **kw))
+    with pytest.raises(ValueError):
+        adapter._bot_profile_root('alpha')
+
+
+@pytest.mark.parametrize('damage', ['busy', 'damaged', 'other_profile'])
+def test_bad_state_cannot_make_previous_success_look_current(adapter, damage):
+    from yara_app.diagnostic_service import DiagnosticService
+
+    path = _write(adapter, {'event': 'run_finished', 'status': 'success', 'confirmed_count': 1})
+    path.with_name('run_summary.json').write_text(json.dumps({
+        'run_id': A, 'status': 'success', 'completed_at': 10, 'profile_name': 'alpha',
+        'results': [{'target': 'Alice', 'success': True, 'confirmation': 'server_ack'}]}))
+    state = path.with_name('run_state.json')
+    if damage == 'busy':
+        state.mkdir()
+    else:
+        state.write_text('{' if damage == 'damaged' else json.dumps({'profile_name': 'beta', 'run_id': B}))
+    current = adapter.get_profile_overview('alpha', compact=True)['run']
+    assert current['outcome']['code'] == 'unknown'
+    assert current['reason'] == 'run_unreadable' and not current['delivery_verified']
+    assert not current['run_id'] and not current['summary']
+    activity = profile_activity(adapter, 'alpha')
+    assert activity['notice'] and activity['runs'][0]['outcome']['code'] == 'accepted'
+    report = DiagnosticService(adapter).collect('alpha')
+    delivery = next(check for check in report['checks'] if check['key'] == 'delivery')
+    assert delivery['outcome'] == 'unknown' and 'журнал' in delivery['details']
+
+
+def test_overview_and_activity_notice_a_deferred_result_without_another_run(adapter):
+    path = _write(adapter, {'event': 'run_started', 'total_targets': 1})
+    path.with_name('run_state.json').write_text(json.dumps({'run_id': A, 'status': 'starting'}), encoding='utf8')
+    before = adapter.get_profile_overview('alpha', compact=True)
+    assert before['run']['outcome']['code'] == 'unknown'
+    pending = path.with_suffix('.jsonl.pending')
+    result = {'profile_name': 'alpha', 'run_id': A, 'event': 'run_finished', 'status': 'skipped',
+              'reason': 'cooldown', 'timestamp': 5}
+    pending.write_bytes(json.dumps(result).encode() + b'\n')
+    after = adapter.get_profile_overview('alpha', compact=True)
+    assert after['history_revision'] != before['history_revision']
+    assert after['run']['outcome']['code'] == 'skipped' and after['run']['completed_at'] == 5
+    row, = profile_activity(adapter, 'alpha')['runs']
+    assert row['at'] == 5 and row['outcome']['code'] == 'skipped'
+    assert not profile_activity(adapter, 'beta')['runs']
+
+
+@pytest.mark.parametrize('newer', ['started', 'broken', 'live', 'legacy', 'other_profile'])
+def test_journal_only_never_substitutes_previous_delivery_for_an_unknown_run(adapter, newer, monkeypatch):
+    from yara_app.project_adapter import WorkerStatus
+
+    path = _write(adapter, {'event': 'run_finished', 'status': 'success', 'success_count': 1,
+                            'confirmed_count': 1, 'timestamp': 10})
+    original = adapter.get_profile_overview('alpha', compact=True)['run']
+    assert original['run_id'] == A and original['outcome']['confirmed_count'] == 1
+    if newer == 'live':
+        monkeypatch.setattr(adapter, 'get_profile_worker_status', lambda _: WorkerStatus(True, 222))
+    elif newer == 'broken':
+        path.with_name('run_state.json').write_text('{')
+    else:
+        latest = {'event': 'run_started', 'profile_name': 'alpha', 'timestamp': 11, 'run_id': B}
+        if newer == 'legacy':
+            latest.update(event='run_finished', status='skipped', run_id=None)
+        if newer == 'other_profile':
+            latest.update(event='run_finished', status='skipped', profile_name='beta')
+        with path.open('a', encoding='utf8') as stream:
+            stream.write(json.dumps(latest) + '\n')
+    current = adapter.get_profile_overview('alpha', compact=True)['run']
+    assert current['run_id'] != A and not current['outcome']['confirmed_count']

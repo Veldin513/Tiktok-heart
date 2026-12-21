@@ -21,12 +21,13 @@ from yara_app.config import (
     MESSAGE_POOL_FILE,
     PROFILES_FILE,
 )
-from yara_app.fileio import atomic_write_text, file_lock, read_json, read_text
+from yara_app.fileio import atomic_write_text, file_lock, missing_file, read_json, read_text
 from yara_app.profile_settings import (
     effective_messages,
     legacy_profile_mapping,
     profile_handle,
     profile_record,
+    recovery_defaults,
     shared_message_lines,
 )
 
@@ -101,6 +102,9 @@ class RunSummary:
     duration_seconds: float = 0.0
     run_id: str | None = None
     dry_run: bool = False
+    status: str = ''
+    reason: str = ''
+    completed_at: float | None = None
 
     def add(self, result: TargetResult) -> None:
         self.results.append(result)
@@ -152,6 +156,9 @@ class RunSummary:
             'profile_name': self.profile_name,
             'run_id': self.run_id,
             'dry_run': self.dry_run,
+            'status': self.status,
+            'reason': self.reason,
+            'completed_at': self.completed_at,
             'total_targets': self.total_targets,
             'success_count': self.success_count,
             'skipped_count': self.skipped_count,
@@ -280,6 +287,23 @@ def read_last_send(paths) -> float | None:
     return None
 
 
+def read_streak_stats(paths) -> tuple[Path | None, int | None, str]:
+    """Only a missing file allows fallback to a legacy counter."""
+    for path in paths:
+        try:
+            parts = path.read_text(encoding='utf-8-sig').strip().split('|')
+        except FileNotFoundError:
+            continue
+        except UnicodeDecodeError:
+            return path, None, ''
+        try:
+            count = int(parts[0])
+        except ValueError:
+            count = -1
+        return path, count if count >= 0 else None, parts[1] if len(parts) > 1 else ''
+    return None, 0, ''
+
+
 class StateStore:
     def __init__(self, state_dir: str | Path, cooldown_hours: float):
         self.state_dir = Path(state_dir)
@@ -319,42 +343,28 @@ class StateStore:
         log_file, _, _, _ = self.get_target_files(target_name)
         atomic_write_text(log_file, str(time.time()))
 
-    def get_streak_count(self, target_name: str) -> int:
-        for key in target_state_keys(target_name):
-            path = self.state_dir / f'stats_{key}.txt'
-            if path.exists():
-                try:
-                    parts = read_text(path).strip().split('|')
-                    return int(parts[0]) if parts and parts[0] else 0
-                except Exception:
-                    continue
-        return 0
+    def _streak_stats(self, target_name: str) -> tuple[Path | None, int | None, str]:
+        return read_streak_stats(self.state_dir / f'stats_{key}.txt' for key in target_state_keys(target_name))
+
+    def get_streak_count(self, target_name: str) -> int | None:
+        try:
+            return self._streak_stats(target_name)[1]
+        except OSError:
+            return None
 
     def update_streak_stats(self, target_name: str) -> StreakUpdate:
         _, stats_file, _, _ = self.get_target_files(target_name)
         with file_lock(stats_file):
-            return self._update_streak_stats_locked(target_name)
-
-    def _update_streak_stats_locked(self, target_name: str) -> StreakUpdate:
-        _, stats_file, _, _ = self.get_target_files(target_name)
-        today = datetime.datetime.now().strftime('%Y-%m-%d')
-        current_count = 0
-        last_send_date = ''
-        for key in target_state_keys(target_name):
-            path = self.state_dir / f'stats_{key}.txt'
-            if path.exists():
-                try:
-                    parts = read_text(path).strip().split('|')
-                    current_count = int(parts[0]) if parts and parts[0] else 0
-                    last_send_date = parts[1] if len(parts) > 1 else ''
-                    break
-                except FileNotFoundError:
-                    continue
-        is_new_day = last_send_date != today
-        if is_new_day:
-            current_count += 1
-        atomic_write_text(stats_file, f'{current_count}|{today}')
-        return StreakUpdate(current_count=current_count, is_new_day=is_new_day)
+            today = datetime.date.today().isoformat()
+            path, count, date = self._streak_stats(target_name)
+            if count is None:
+                raise ValueError('Не удалось прочитать серию. Укажите число дней вручную.')
+            is_new_day = date != today
+            if is_new_day:
+                count += 1
+            if is_new_day or path != stats_file:
+                atomic_write_text(stats_file, f'{count}|{today}')
+            return StreakUpdate(current_count=count, is_new_day=is_new_day)
 
 
 @dataclass
@@ -386,14 +396,15 @@ class ControlStore:
 
     def _seed_files(self) -> None:
         with file_lock(PROFILES_FILE):
-            if not PROFILES_FILE.exists():
+            if missing_file(PROFILES_FILE):
                 atomic_write_text(PROFILES_FILE, json.dumps(DEFAULT_PROFILES, ensure_ascii=False, indent=2))
         with file_lock(CONTROL_STATE_FILE):
-            if not CONTROL_STATE_FILE.exists():
-                state = ControlState(DEFAULT_PROFILE_NAME, DEFAULT_COOLDOWN_HOURS, False, False, False)
-                atomic_write_text(CONTROL_STATE_FILE, json.dumps(state.to_dict(), ensure_ascii=False, indent=2))
+            if missing_file(CONTROL_STATE_FILE):
+                state = ControlState(DEFAULT_PROFILE_NAME, DEFAULT_COOLDOWN_HOURS, False, False, False).to_dict()
+                state.update(recovery_defaults(read_json(PROFILES_FILE)))
+                atomic_write_text(CONTROL_STATE_FILE, json.dumps(state, ensure_ascii=False, indent=2))
         with file_lock(MESSAGE_POOL_FILE):
-            if not MESSAGE_POOL_FILE.exists():
+            if missing_file(MESSAGE_POOL_FILE):
                 atomic_write_text(MESSAGE_POOL_FILE, "\n".join(DEFAULT_MESSAGES) + "\n")
 
     def load_profiles(self) -> dict[str, list[dict[str, str]]]:
@@ -420,8 +431,10 @@ class ControlStore:
     def _state_from(raw) -> ControlState:
         if not isinstance(raw, dict):
             raise ValueError('Состояние worker повреждено; автоматическая перезапись отключена.')
+        if not raw.get('active_profile'):
+            raise ValueError('Профиль расписания не выбран. Откройте приложение и проверьте настройки.')
         return ControlState(
-            active_profile=raw.get('active_profile', DEFAULT_PROFILE_NAME),
+            active_profile=raw['active_profile'],
             cooldown_hours=parse_cooldown_hours(raw.get('cooldown_hours')),
             dry_run=bool(raw.get('dry_run', False)),
             paused=bool(raw.get('paused', False)),
@@ -430,17 +443,10 @@ class ControlStore:
             last_run_started_at=raw.get('last_run_started_at'),
         )
 
-    def save_state(self, state: ControlState) -> None:
-        with file_lock(CONTROL_STATE_FILE):
-            raw = read_json(CONTROL_STATE_FILE, {})
-            if not isinstance(raw, dict):
-                raise ValueError('Состояние worker повреждено; изменения не записаны.')
-            atomic_write_text(CONTROL_STATE_FILE, json.dumps({**raw, **state.to_dict()}, ensure_ascii=False, indent=2))
-
     def update_state(self, **changes: Any) -> ControlState:
         with file_lock(CONTROL_STATE_FILE):
             data = read_json(CONTROL_STATE_FILE)
-            new_state = self._state_from(data)
+            self._state_from(data)  # Reject corrupt state before merging changes.
             data.update(changes)
             new_state = self._state_from(data)
             atomic_write_text(CONTROL_STATE_FILE, json.dumps(data, ensure_ascii=False, indent=2))
@@ -454,7 +460,7 @@ class ControlStore:
             raise ValueError(DUPLICATE_RECIPIENTS)
 
     def load_messages(self, profile_name: str | None = None) -> list[str]:
-        out = shared_message_lines(read_text(MESSAGE_POOL_FILE))
-        if profile_name is not None:
-            _, out = effective_messages(profile_record(read_json(PROFILES_FILE), profile_name), out)
-        return out
+        if profile_name is None:
+            return shared_message_lines(read_text(MESSAGE_POOL_FILE))
+        record = profile_record(read_json(PROFILES_FILE), profile_name)
+        return effective_messages(record, lambda: read_text(MESSAGE_POOL_FILE))[1]

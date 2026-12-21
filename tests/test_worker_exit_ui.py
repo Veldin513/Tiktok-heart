@@ -13,6 +13,107 @@ from yara_app.project_adapter import ProjectAdapter, WorkerStatus
 from yara_app.worker_queue import WorkerQueue
 
 
+@pytest.fixture
+def worker_page(monkeypatch):
+    if not (WEB.parents[1] / '.playwright-browsers').exists():
+        pytest.skip('local Chromium not installed')
+    monkeypatch.setenv('PLAYWRIGHT_BROWSERS_PATH', str(WEB.parents[1] / '.playwright-browsers'))
+    with desktop_page() as (page, calls, diag):
+        page.set_default_timeout(3500)
+        page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
+        page.evaluate('state.autoRefresh = false')
+        diag['profiles']['items'][0]['target_count'] = 1
+        diag['worker'] = {'running': True, 'pid': 321, 'started_at': 123.25}
+        diag['worker_queue']['current'] = {'profile': 'alpha', 'label': 'alpha', **diag['worker']}
+        pending = []
+        page.route('**/api/worker-exit?*', lambda route: pending.append(route))
+        with page.expect_request('**/api/worker-exit?*'):
+            page.evaluate('refresh()')
+        yield page, diag, pending
+        assert not any(method == 'POST' for method, *_ in calls)
+
+
+def test_unsuccessful_exit_wait_rearms_only_on_next_refresh(worker_page):
+    page, diag, pending = worker_page
+    with page.expect_request_finished(lambda r: r == pending[0].request):
+        pending[0].fulfill(json={'ok': True, 'data': {'changed': False}})
+    page.evaluate('new Promise(done => requestAnimationFrame(done))')
+    assert len(pending) == 1
+    page.evaluate('refresh()')
+    assert len(pending) == 2
+    diag['worker'] = {'running': False}
+    diag['worker_queue']['current'] = None
+    pending[1].fulfill(json={'ok': True, 'data': {'changed': True}})
+    page.wait_for_selector('#launch-selected:enabled')
+    assert not page.locator('#profiles-list [data-profile-action="stop"]').count()
+
+
+def test_delayed_overview_cannot_revive_exited_worker_when_fresh_read_fails(worker_page):
+    page, diag, pending = worker_page
+    delayed = []
+    page.route('**/api/profile-overview?*', lambda route: delayed.append(route), times=1)
+    with page.expect_request('**/api/profile-overview?*'):
+        page.evaluate('() => { refresh().catch(() => {}); }')
+    diag['worker'] = {'running': False}
+    diag['worker_queue']['current'] = None
+    page.route('**/api/live?fresh=1*', lambda route: route.abort('connectionreset'), times=1)
+    pending[0].fulfill(json={'ok': True, 'data': {'changed': True}})
+    page.wait_for_function('state.refreshQueuedFresh')
+    delayed[0].fulfill(json={'ok': True, 'data': {
+        'profile_key': 'alpha', 'worker_running': True, 'readiness': {'kind': 'ok'}, 'queue': {},
+        'run': {'profile_name': 'alpha', 'outcome': {'label': 'Прежний итог'}, 'notification': {'ok': True}},
+    }})
+    page.wait_for_function("document.documentElement.dataset.connection === 'offline' && !state.refreshInFlight")
+    assert 'Прежний итог' not in page.inner_text('#home-last-result')
+    assert not page.text_content('#home-notification')
+    assert page.get_attribute('#home-current-state', 'data-running') != 'true'
+    assert page.is_disabled('#launch-selected')
+    assert page.get_attribute('#home-next-step', 'data-destination') == 'retry'
+    assert not page.locator('#profiles-list [data-profile-action="stop"]').count()
+    assert 'Обновите' in page.text_content('#worker-queue-status')
+    page.click('#home-next-step')
+    page.wait_for_selector('#launch-selected:enabled')
+    assert 'alpha' in page.inner_text('#home-last-result')
+
+
+def test_exit_during_delayed_status_keeps_next_worker_and_waits_for_new_read(worker_page):
+    page, diag, pending = worker_page
+    reads = []
+    page.route('**/api/live?*', lambda route: reads.append(route))
+    with page.expect_request('**/api/live?*'):
+        page.evaluate('() => { refresh().then(result => window.readResult = result); }')
+    pending[0].fulfill(json={'ok': True, 'data': {'changed': True}})
+    page.wait_for_function('state.refreshQueuedFresh')
+    with page.expect_request('**/api/live?fresh=1*'):
+        reads[0].fulfill(json={'ok': True, 'data': diag})
+    assert page.evaluate('window.readResult === undefined')
+    diag['worker']['started_at'] = 999.5
+    diag['worker_queue']['current'] = {'profile': 'beta', 'label': 'beta', **diag['worker']}
+    with page.expect_request('**/api/worker-exit?*'):
+        reads[1].fulfill(json={'ok': True, 'data': diag})
+    page.wait_for_function('window.readResult === true && !state.refreshInFlight')
+    stop = page.locator('#profiles-list [data-profile-action="stop"]')
+    assert stop.get_attribute('data-profile-key') == 'beta'
+    assert stop.get_attribute('data-started-at') == '999.5'
+    assert 'beta' in page.inner_text('#home-current-state')
+    assert len(pending) == 2 and len(reads) == 2
+    pending[1].fulfill(json={'ok': True, 'data': {'changed': False}})
+
+
+def test_overview_rejects_result_and_notification_of_another_profile(worker_page):
+    page, _, pending = worker_page
+    pending[0].fulfill(json={'ok': True, 'data': {'changed': False}})
+    page.route('**/api/profile-overview?*', lambda route: route.fulfill(json={'ok': True, 'data': {
+        'profile_key': 'alpha', 'readiness': {'kind': 'ok'}, 'queue': {'profile_key': 'alpha'},
+        'run': {'profile_name': 'beta', 'outcome': {'label': 'Итог beta'}, 'notification': {'ok': True}},
+    }}))
+    page.evaluate('loadHomeProfile()')
+    assert 'beta' not in page.inner_text('#home-last-result')
+    assert not page.text_content('#home-notification')
+    assert page.is_disabled('#launch-selected')
+    assert page.get_attribute('#home-next-step', 'data-destination') == 'retry'
+
+
 def test_exit_wait_releases_on_real_offline_child_without_blocking_status(tmp_path, monkeypatch):
     adapter = ProjectAdapter(tmp_path)
     adapter.ensure_runtime_files()

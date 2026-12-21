@@ -80,7 +80,7 @@ const activity = (() => {
   async function showHome(key, data) {
     renderRecipients(data.queue);
     const current = data.run || {};
-    const revision = JSON.stringify([key, data.history_revision, current.run_id, current.completed_at]);
+    const revision = JSON.stringify([key, data.history_revision, current.run_id, current.completed_at, current.outcome?.code]);
     if (homeRevision === revision) return;
     homeRevision = revision;
     linkLatest();
@@ -110,12 +110,25 @@ const activity = (() => {
     }
   }
 
-  function selectTab(runs) {
+  function selectTab(runs, feed = false) {
     runsMode = runs;
-    $("#log-events").hidden = runs;
-    $("#run-archive").hidden = !runs;
-    $("#tab-events").setAttribute("aria-pressed", String(!runs));
-    $("#tab-runs").setAttribute("aria-pressed", String(runs));
+    journal.stopWatch();
+    journal.clearIssue();
+    for (const [tab, panel, selected] of [
+      ["feed", "journal-feed", feed], ["runs", "run-archive", runs], ["events", "log-events", !runs && !feed]
+    ]) {
+      $("#" + panel).hidden = !selected;
+      $("#tab-" + tab).setAttribute("aria-pressed", String(selected));
+    }
+    if (runs || feed) $("#log-latest").hidden = true;
+    if (!runs && !feed && innerHeight < 540) {
+      requestAnimationFrame(() => {
+        if (state.activeView === "logs" && !$("#log-events").hidden &&
+            $("#logs").getBoundingClientRect().top + 72 > innerHeight) {
+          $(".journal-bar").scrollIntoView({block: "start", behavior: "instant"});
+        }
+      });
+    }
     if (!runs) {
       archive = null;
       pendingRun = null;
@@ -128,17 +141,27 @@ const activity = (() => {
     return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map(n => String(n).padStart(2, "0")).join("-");
   }
 
-  function runDetails(run) {
+  function runDetails(run, header = summary(run), id = run.run_id) {
     const reports = run.reports || {};
     const total = (reports.sent_count || 0) + (reports.failed_count || 0);
     const facts = [run.at && formatDate(run.at), run.duration != null && run.duration + " с",
       total && "Отчёты Telegram · " + (reports.sent_count || 0) + " из " + total].filter(Boolean);
-    return '<details class="run-entry" data-run="' + escapeHtml(run.run_id || "") + '"><summary>' +
-      summary(run) + '</summary><div class="run-body">' +
+    const steps = (run.steps || []).map(step => {
+      const time = step.at ? new Date(step.at * 1000).toLocaleTimeString("ru-RU") : "";
+      const note = [step.label, step.target, step.interrupted && "этап прерван"].filter(Boolean).join(" · ");
+      return '<li><time>' + escapeHtml(time) + '</time><span' + (step.interrupted ? ' class="result-warn"' : '') +
+        '>' + escapeHtml(note) + '</span><span>' +
+        (step.elapsed_ms == null ? "" : escapeHtml(step.elapsed_ms + " мс")) + '</span></li>';
+    });
+    return '<details class="run-entry" data-run="' + escapeHtml(id || "") + '"><summary>' +
+      header + '</summary><div class="run-body">' +
       '<div class="hint">' + escapeHtml(facts.join(" · ")) + '</div>' +
-      (run.reason ? '<p>' + escapeHtml(run.reason) + '</p>' : "") +
+      (run.reason && !run.targets?.some(target => target.label === run.reason)
+        ? '<p>' + escapeHtml(run.reason) + '</p>' : "") +
       (run.targets || []).map(t => '<div class="run-target"><strong>' + escapeHtml(t.name) +
-        '</strong><span>' + escapeHtml(t.label) + '</span></div>').join("") + '</div></details>';
+        '</strong><span>' + escapeHtml(t.label) + '</span></div>').join("") +
+      (steps.length ? '<ol class="run-steps" aria-label="Этапы запуска">' + steps.join("") + '</ol>' : '') +
+      '</div></details>';
   }
 
   function renderArchive() {
@@ -152,21 +175,23 @@ const activity = (() => {
       if (target && !run.targets?.some(t => t.name.toLocaleLowerCase().includes(target))) return false;
       if (!filter) return true;
       if (filter === "check") return run.check;
-      if (filter === "problem") return ["unknown","partial","failed","rejected"].includes(run.outcome.code);
+      if (filter === "problem") return Boolean(run.outcome.warning) || ["unknown","partial","failed","rejected"].includes(run.outcome.code);
       return !run.check && run.outcome.code === filter;
     });
     const text = ["Запусков: " + runs.length + " из " + archive.runs.length,
       archive.limited && "Показана последняя часть истории", archive.notice].filter(Boolean).join(" · ");
     $("#runs-info").textContent = text;
     const list = $("#run-list");
-    const html = runs.map(runDetails).join("") || '<p class="hint">' +
+    const html = runs.map(run => runDetails(run)).join("") || '<p class="hint">' +
       (archive.runs.length ? "Совпадений нет." : "Нет записей о завершённых запусках.") + '</p>';
     if (rendered !== html) {
       const opened = new Set([...list.querySelectorAll("details[open]")].map(el => el.dataset.run).filter(Boolean));
+      const focused = document.activeElement?.closest("#run-list details")?.dataset.run;
       list.innerHTML = html;
       rendered = html;
       for (const entry of list.children) {
         if (opened.has(entry.dataset.run)) entry.open = true;
+        if (focused && entry.dataset.run === focused) entry.querySelector("summary").focus({preventScroll: true});
       }
     }
   }
@@ -179,6 +204,12 @@ const activity = (() => {
   async function loadArchive(request) {
     const key = state.logProfile || state.launchProfileKey;
     const select = $("#runs-profile");
+    // A profile selected in another journal tab must not inherit the previous
+    // recipient search, just like a change in this tab's selector.
+    if (select.value && select.value !== key) {
+      archive = null;
+      resetFilters();
+    }
     const profiles = state.diagnostics?.profiles?.items || [];
     const valid = profiles.some(p => p.key === key);
     const signature = JSON.stringify(profiles.map(p => [p.key, p.label]));
@@ -198,7 +229,10 @@ const activity = (() => {
       $("#run-list").replaceChildren();
       rendered = "";
     };
-    if (!valid || archive?.profile_key !== key) clear();
+    if (!valid || archive?.profile_key !== key) {
+      journal.clearIssue();
+      clear();
+    }
     if (!valid) { info.textContent = "Выберите доступный профиль."; return; }
     if (!archive) info.textContent = "Загружаем историю…";
     try {
@@ -206,6 +240,7 @@ const activity = (() => {
       if (request !== state.logRequest || !runsMode) return;
       archive = result;
       renderArchive();
+      journal.readSucceeded(archive);
       if (pendingRun?.key === key) {
         const row = [...$("#run-list").children].find(el => el.dataset.run === pendingRun.id);
         pendingRun = null;
@@ -216,7 +251,7 @@ const activity = (() => {
         } else toast("Этот запуск уже не входит в доступную историю.");
       }
     } catch (error) {
-      if (request !== state.logRequest || !runsMode) return;
+      if (request !== state.logRequest || !runsMode || journal.readFailed(error, archive)) return;
       clear();
       info.textContent = "Не удалось открыть историю. " + error.message;
     }
@@ -247,5 +282,5 @@ const activity = (() => {
     for (const id of ["#runs-date", "#runs-filter", "#runs-target"]) $(id).oninput = renderArchive;
     $("#runs-reset").onclick = resetFilters;
   }
-  return {bind, clearHome, showHome, loadArchive, selectTab, resetFilters, showingRuns: () => runsMode};
+  return {bind, runLabel, runDetails, dayOf, clearHome, showHome, loadArchive, selectTab, resetFilters, showingRuns: () => runsMode};
 })();

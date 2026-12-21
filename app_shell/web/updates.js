@@ -3,6 +3,17 @@
 const updates = (() => {
   let snapshot = {};
   let busy = false;
+  let unconfirmed = false;
+  let recoveryShown = false;
+
+  function showRecovery(message) {
+    if (recoveryShown) return;
+    recoveryShown = true;
+    if (busy || unconfirmed || snapshot.restart_required || snapshot.current_version) return;
+    $("#update-message").textContent = message;
+    toast(message);
+  }
+
   const progress = {
     check: "Проверяем версию на GitHub…",
     status: "Проверяем резервную копию…",
@@ -11,71 +22,138 @@ const updates = (() => {
   };
 
   function showVersion(version) {
-    const current = snapshot.current_version || version;
+    const current = !unconfirmed && (snapshot.current_version || (!snapshot.restart_required && version));
     $("#update-version").textContent = current ? "v" + current : "";
     $("#update-version").hidden = !current;
   }
 
+  function versionButton(action, version, token) {
+    // Старая кнопка не должна подтверждать новую проверку, даже для той же версии.
+    const old = $("#update-" + action);
+    const button = old.cloneNode(false);
+    button.hidden = snapshot.restart_required || !token || !version;
+    button.textContent = (action === "install" ? "Установить " : "Вернуть версию ") + (version || "");
+    button.onclick = () => {
+      if (button.isConnected && !button.hidden) request(action, version, token);
+    };
+    old.replaceWith(button);
+  }
+
   function render(data) {
+    const uncertain = unconfirmed && !data.restart_required;
+    unconfirmed = false;
     snapshot = data;
     showVersion();
     const restart = data.restart_required;
     const available = data.available_version ? "Доступна версия " + data.available_version + ". " : "";
-    const copy = data.rollback_token ? "Доступна резервная копия." : "Резервной копии обновления пока нет.";
-    $("#update-message").textContent = available + (data.message || copy);
+    const fallback = restart ? "Перезапустите приложение, чтобы применить изменения."
+      : data.rollback_token ? "Доступна резервная копия." : "Для текущей версии нет копии для отката.";
+    const note = uncertain ? "Ответ не получен. Сейчас установлена версия " + data.current_version + ". " : "";
+    $("#update-message").textContent = note + available + (data.message || fallback);
     $("#update-check").hidden = restart;
     $("#update-status").hidden = restart || !!data.rollback_token;
-    $("#update-install").hidden = restart || !data.install_token;
-    $("#update-install").textContent = "Установить " + data.available_version;
-    $("#update-rollback").hidden = restart || !data.rollback_token;
-    $("#update-rollback").textContent = "Вернуть версию " + data.rollback_version;
-    if (restart) toast("Закройте приложение и откройте его снова.");
+    $("#update-status").textContent = "Проверить локальную копию";
+    versionButton("install", data.available_version, data.install_token);
+    versionButton("rollback", data.rollback_version, data.rollback_token);
+    if (restart && document.activeElement !== $("#update-message")) {
+      toast("Закройте приложение и откройте его снова.");
+    }
   }
 
-  async function request(action) {
-    if (busy || snapshot.restart_required) return;
+  async function send(action, body = {}) {
+    const data = await api("/api/updates/" + action, {method: "POST", body: JSON.stringify(body)});
+    if (!data?.current_version && data?.restart_required !== true) throw new Error("Не удалось определить версию приложения.");
+    return data;
+  }
+
+  async function request(action, version, token) {
+    if (busy || snapshot.restart_required || (unconfirmed && action !== "status")) return;
+    const control = $("#update-" + action);
+    if (state.activeView !== "services" || control.hidden) return;
+    const followResult = document.activeElement === control;
     busy = true;
     const message = $("#update-message");
-    const previous = message.textContent;
-    const buttons = $$("#source-updates button");
-    buttons.forEach(button => button.disabled = true);
     try {
       const rollback = action === "rollback";
       const modify = action === "install" || rollback;
       let body = {};
       if (modify) {
-        const version = rollback ? snapshot.rollback_version : snapshot.available_version;
-        const token = rollback ? snapshot.rollback_token : snapshot.install_token;
         if (!token || !version) return;
+        const drafts = guardUpdateDrafts();
         const ok = await confirmAction({
           title: (rollback ? "Вернуть версию " : "Установить версию ") + version + "?",
-          message: (rollback ? "Файлы приложения будут восстановлены из локальной копии. "
-            : "Приложение загрузит файлы из Veldin513/Tiktok-heart на GitHub и сохранит одну копию текущей версии. ") +
+          message: (drafts ? `После перезапуска пропадут несохранённые изменения (${drafts}). Нажмите «Отмена», чтобы вернуться к ним.\n\n` : "") +
+            (rollback ? "Файлы приложения будут восстановлены из локальной копии. "
+              : "Приложение загрузит файлы из Veldin513/Tiktok-heart на GitHub и сохранит одну копию текущей версии. ") +
             "Профили и настройки сохранятся. После завершения потребуется перезапуск.",
-          confirmLabel: rollback ? "Восстановить" : "Установить",
-          danger: rollback
+          confirmLabel: drafts ? (rollback ? "Вернуть без сохранения" : "Установить без сохранения")
+            : rollback ? "Восстановить" : "Установить",
+          danger: rollback || Boolean(drafts)
         });
-        if (!ok) return;
+        if (!ok || state.activeView !== "services" || !control.isConnected || control.hidden) return;
+        setUpdateEditingLock(true);
         body = {token};
       }
-      message.textContent = progress[action];
-      const data = await api("/api/updates/" + action, {method: "POST", body: JSON.stringify(body)});
+      $$("#source-updates button").forEach(button => button.disabled = true);
+      message.classList.remove("result-warn");
+      message.textContent = unconfirmed ? "Проверяем результат…" : progress[action];
+      if (followResult) {
+        message.focus({preventScroll: true});
+        message.scrollIntoView({block: "nearest"});
+      }
+      let data;
+      try {
+        data = await send(action, body);
+      } catch (error) {
+        if (error.restartRequired) {
+          render({restart_required: true, message: "Файлы приложения могли измениться. Перезапустите приложение."});
+          return;
+        }
+        if (!modify || (error.status && error.status < 500)) throw error;
+        // Потеря ответа не означает отказ. Повторять установку или откат нельзя.
+        unconfirmed = true;
+        showVersion();
+        message.textContent = "Нет ответа. Проверяем установленную версию…";
+        data = await send("status");
+      }
       render(data);
     } catch (error) {
-      message.textContent = error.message || previous;
-      if (action !== "status") {
-        snapshot.install_token = "";
-        $("#update-install").hidden = true;
-        $("#update-status").hidden = false;
-      }
+      // After a failed request neither old confirmation is reliable.
+      snapshot = {current_version: snapshot.current_version};
+      message.classList.add("result-warn");
+      message.textContent = unconfirmed
+        ? "Результат не подтверждён. " + (error.status ? error.message : "Проверьте результат после восстановления связи.")
+        : error.message || "Не удалось проверить состояние обновления. Повторите проверку.";
+      $("#update-check").hidden = unconfirmed;
+      if (unconfirmed) $("#update-status").textContent = "Проверить результат";
+      $("#update-install").hidden = true;
+      $("#update-rollback").hidden = true;
+      $("#update-status").hidden = false;
     } finally {
-      buttons.forEach(button => button.disabled = false);
+      $$("#source-updates button").forEach(button => button.disabled = false);
+      setUpdateEditingLock(Boolean(snapshot.restart_required || unconfirmed),
+        snapshot.restart_required ? "restart" : unconfirmed ? "unknown" : undefined);
       busy = false;
+      if (state.activeView === "services" && document.activeElement === message) {
+        // Keep Enter on a read-only action, even after a lost write response.
+        const local = $("#update-status");
+        const next = snapshot.restart_required ? message
+          : !local.hidden && (unconfirmed || action === "status" || action === "rollback") ? local : $("#update-check");
+        next.focus({preventScroll: true});
+        $("#source-updates").scrollIntoView({block: "nearest"});
+        next.scrollIntoView({block: "nearest"});
+      }
     }
   }
 
   function bind() {
-    for (const action of Object.keys(progress)) $("#update-" + action).onclick = () => request(action);
+    for (const action of ["check", "status"]) $("#update-" + action).onclick = () => request(action);
   }
-  return {bind, showVersion};
+  function showRestart() {
+    if (busy || snapshot.restart_required) return;
+    render({restart_required: true});
+    setUpdateEditingLock(true, "restart");
+  }
+
+  return {bind, showVersion, showRecovery, showRestart};
 })();

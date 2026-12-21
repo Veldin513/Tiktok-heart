@@ -164,3 +164,79 @@ def test_real_dialog_is_not_ignored_after_decorative_backdrop(page):
     with pytest.raises(SendNotAttempted, match='Всплывающее окно'):
         dismiss_chat_notice(page)
     assert page.evaluate('window.clicked') == 0
+
+
+@pytest.mark.parametrize('button', [False, True])
+@pytest.mark.parametrize('draft', ['', 'Личный черновик'])
+def test_cancel_after_typing_does_not_submit_and_preserves_a_replacement_draft(page, button, draft):
+    page.set_content("""
+      <div class="public-DraftEditor-content" contenteditable style="min-height:40px"></div>
+      <button data-e2e="message-send" onclick="window.submits++">Send</button>
+      <script>
+        window.submits = 0;
+        document.addEventListener('keydown', e => { if (e.key === 'Enter') window.submits++; });
+      </script>
+    """)
+    if not button:
+        page.locator('button').evaluate('element => element.remove()')
+    field = page.locator('.public-DraftEditor-content')
+
+    def cancel():
+        assert field.inner_text() == 'Пробный текст'
+        if draft:
+            field.fill(draft)
+        raise SendNotAttempted('Остановлено')
+
+    with pytest.raises(SendNotAttempted, match='Остановлено'):
+        send_message(page, 'Пробный текст', cancel, confirmation_timeout_ms=100)
+    assert page.evaluate('window.submits') == 0
+    # An empty contenteditable may keep a placeholder <br> after Playwright clears it.
+    assert field.text_content() == draft
+
+
+def test_chat_read_waits_only_for_current_requests_and_releases_listeners(page, monkeypatch):
+    from yara_app import tiktok_messenger as messenger
+
+    monkeypatch.setattr(messenger, 'MESSAGES_URL', 'https://inbox.invalid/messages')
+    reads = []
+
+    def serve(route):
+        if route.request.url == messenger.MESSAGES_URL:
+            route.fulfill(content_type='text/html', body='<main></main>')
+        elif route.request.url == 'https://inbox.invalid/api/messages/list':
+            reads.append(route)
+        else:
+            route.abort()
+
+    page.route('**/*', serve)
+    page.goto(messenger.MESSAGES_URL)
+    handlers = []
+    add, remove = page.on, page.remove_listener
+
+    def track(name, listener):
+        handlers.append((name, listener))
+        add(name, listener)
+
+    def untrack(name, listener):
+        remove(name, listener)
+        handlers.remove((name, listener))
+
+    def start():
+        with page.expect_request('**/api/messages/list'):
+            page.evaluate("() => {void fetch('/api/messages/list').catch(() => null);}")
+        page.evaluate("navigator.onLine")
+
+    page.on('console', lambda _: reads[-1].fulfill(json={}))
+    monkeypatch.setattr(page, 'on', track)
+    monkeypatch.setattr(page, 'remove_listener', untrack)
+    start()
+    with messenger.watch_chat_updates(page) as check:
+        # An earlier page was still reading when this recipient became active.
+        with page.expect_response('**/api/messages/list'):
+            reads[0].fulfill(status=503, json={})
+        check()
+        start()
+        page.evaluate("() => setTimeout(() => console.log('ready'), 100)")
+        check(wait=True)
+        assert page.evaluate('navigator.onLine')
+    assert not handlers and len(reads) == 2

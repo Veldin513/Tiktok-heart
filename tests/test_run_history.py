@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from yara_app.project_adapter import ProjectAdapter
-from yara_app.tiktok_checker import trim_run_history
+from yara_app.run_history import trim_run_history
 
 
 def write_json(path: Path, payload) -> None:
@@ -39,6 +39,7 @@ def test_early_stop_is_consistent_across_overview_and_journal(tmp_path, monkeypa
 
     monkeypatch.setattr(checker, 'ACTIVE_PROFILE', 'alpha')
     monkeypatch.setattr(checker, 'RUN_ID', None)
+    monkeypatch.setattr(checker.sys, 'argv', ['worker.py', 'alpha', '--queue-run-id=' + 'a' * 32])
     monkeypatch.setattr(checker, 'RUN_STATE_FILE', artifacts / 'run_state.json')
     monkeypatch.setattr(checker, 'RUN_HISTORY_FILE', artifacts / 'run_history.jsonl')
     monkeypatch.setattr(checker, 'run_lock', SimpleNamespace(acquire=lambda: True, release=lambda: released.append(True)))
@@ -53,6 +54,7 @@ def test_early_stop_is_consistent_across_overview_and_journal(tmp_path, monkeypa
     row, = profile_activity(adapter, 'alpha')['runs']
     assert current['run_id'] == row['run_id']
     assert current['reason'] == reason and current['completed_at']
+    assert current['run_id'] == 'a' * 32
     assert current['outcome'] == row['outcome']
     assert row['check'] is check and row['outcome']['code'] == 'stopped'
     assert ('Проверка' in row['outcome']['label']) is check
@@ -342,3 +344,176 @@ def test_partial_summary_does_not_break_overview_or_mix_acknowledgements(tmp_pat
     assert run['summary']['results'] == [] and run['updated_at'] is None
     assert run['duration_seconds'] == 0
     json.dumps(run, allow_nan=False)
+
+
+def test_history_append_after_torn_record_keeps_next_attempt_intact(tmp_path):
+    from yara_app.run_history import append_run_event
+
+    path = tmp_path / 'run_history.jsonl'
+    path.write_bytes(b'{"event":"run_started"')
+    append_run_event(path, {'event': 'run_failed', 'reason': 'queue_interrupted', 'password': 'private'})
+    append_run_event(path, {'event': 'run_started', 'profile_name': 'alpha'})
+    torn, failed, started = path.read_text(encoding='utf-8').splitlines()
+    assert torn == '{"event":"run_started"'
+    assert json.loads(failed)['password'] == '<redacted>'
+    assert json.loads(started)['profile_name'] == 'alpha'
+
+
+def test_locked_history_survives_reopen_without_duplicate_targets_or_secrets(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from yara_app.fileio import file_lock
+    from yara_app.run_history import append_run_event
+
+    path = tmp_path / 'run_history.jsonl'
+    pending = path.with_name(path.name + '.pending')
+    events = [{'event': 'run_started'}, {'event': 'target_result', 'password': 'private-marker'},
+              {'event': 'run_finished', 'status': 'skipped'}]
+    with file_lock(path), ThreadPoolExecutor(1) as pool:
+        for i, event in enumerate(events):
+            record = {'run_id': 'a' * 32, 'timestamp': i + 1, **event}
+            pool.submit(append_run_event, path, record).result(timeout=3)
+    assert b'private-marker' not in pending.read_bytes()
+    # Process exit between copying part of the backlog and clearing it.
+    saved = pending.read_bytes().splitlines(keepends=True)
+    path.write_bytes(b''.join(saved[:2]) + saved[2][:3])
+    append_run_event(path, {'event': 'run_started', 'run_id': 'b' * 32})
+    append_run_event(path, {'event': 'run_finished', 'run_id': 'b' * 32})
+    items = [json.loads(line) for line in path.read_bytes().splitlines()]
+    assert [row['event'] for row in items] == ['run_started', 'target_result', 'run_finished', 'run_started', 'run_finished']
+    assert [row['run_id'] for row in items] == ['a' * 32] * 3 + ['b' * 32] * 2
+    assert b'private-marker' not in path.read_bytes() and not pending.stat().st_size
+
+
+def test_history_replays_after_file_itself_is_locked(tmp_path):
+    from yara_app.run_history import append_run_event
+
+    path = tmp_path / 'run_history.jsonl'
+    path.mkdir()
+    append_run_event(path, {'event': 'run_finished', 'run_id': 'a' * 32})
+    path.rmdir()
+    append_run_event(path, {'event': 'run_started', 'run_id': 'b' * 32})
+    assert [json.loads(line)['run_id'] for line in path.read_bytes().splitlines()] == ['a' * 32, 'b' * 32]
+
+
+@pytest.mark.parametrize('oversized', [False, True])
+def test_bad_backlog_cannot_block_writable_history(tmp_path, monkeypatch, oversized):
+    from yara_app import run_history
+
+    path = tmp_path / 'run_history.jsonl'
+    pending = path.with_name(path.name + '.pending')
+    if oversized:
+        monkeypatch.setattr(run_history, 'RUN_HISTORY_MAX_BYTES', 512)
+        pending.write_bytes(b'X' * 513)
+    else:
+        pending.mkdir()
+    run_history.append_run_event(path, {'event': 'run_started', 'run_id': 'a' * 32})
+    assert json.loads(path.read_bytes())['event'] == 'run_started'
+    assert pending.exists()
+
+
+@pytest.mark.parametrize('transfer', ['missing', 'none', 'prefix', 'torn', 'all'])
+def test_deferred_events_visible_once_before_during_and_after_replay(tmp_path, transfer):
+    from yara_app.run_history import append_run_event
+
+    adapter = ProjectAdapter(tmp_path)
+    path = tmp_path / 'profiles/alpha/artifacts/run_history.jsonl'
+    path.parent.mkdir(parents=True)
+    pending = path.with_suffix('.jsonl.pending')
+    rows = [json.dumps({'profile_name': 'alpha', 'run_id': 'a' * 32, 'event': event}).encode() + b'\n'
+            for event in ('run_started', 'target_result', 'run_finished')]
+    pending.write_bytes(b''.join(rows))
+    old = b'{"event":"older"}\n'
+    if transfer != 'missing':
+        copied = {'none': b'', 'prefix': rows[0], 'torn': rows[0] + rows[1][:20], 'all': b''.join(rows)}
+        path.write_bytes(old + copied[transfer])
+    expected = ([] if transfer == 'missing' else ['older']) + ['run_started', 'target_result', 'run_finished']
+    originals = [(p, p.read_bytes(), p.stat().st_mtime_ns) for p in (path, pending) if p.exists()]
+    for _ in range(2):
+        history = adapter.get_run_history_snapshot('alpha')
+        assert [row['event'] for row in history['items']] == expected
+        assert history['status'] == 'ok'
+    assert all(p.read_bytes() == data and p.stat().st_mtime_ns == stamp for p, data, stamp in originals)
+    assert path.exists() == (transfer != 'missing')
+    append_run_event(path, {'event': 'later'})
+    assert [row['event'] for row in adapter.get_run_history('alpha')] == expected + ['later']
+    assert not pending.stat().st_size
+
+
+@pytest.mark.parametrize('fault', ['oversized', 'directory', 'link', 'wrong_profile'])
+def test_broken_deferred_history_does_not_hide_recent_local_rows(tmp_path, monkeypatch, fault):
+    import os
+
+    path = tmp_path / 'profiles/alpha/artifacts/run_history.jsonl'
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b'{"event":"own"}\n')
+    pending = path.with_suffix('.jsonl.pending')
+    if fault == 'directory':
+        pending.mkdir()
+    elif fault == 'link':
+        other = tmp_path / 'unrelated'
+        other.write_bytes(b'{"event":"other"}\n')
+        os.link(other, pending)
+    elif fault == 'oversized':
+        monkeypatch.setattr('yara_app.run_history.RUN_HISTORY_MAX_BYTES', 30)
+        pending.write_bytes(b'{"event":"other"}\n' * 3)
+    else:
+        pending.write_bytes(b'{"event":"other","profile_name":"beta"}\n')
+    result = ProjectAdapter(tmp_path).get_run_history_snapshot('alpha')
+    assert result['status'] == 'partial'
+    assert [row['event'] for row in result['items']] == ['own']
+    assert 'other' not in str(result)
+
+
+def test_deferred_terminal_record_survives_exclusive_main_file_lock(tmp_path, monkeypatch):
+    folder = tmp_path / 'profiles/alpha/artifacts'
+    folder.mkdir(parents=True)
+    path = folder / 'run_history.jsonl'
+    path.write_bytes(b'{"event":"older"}\n')
+    path.with_suffix('.jsonl.pending').write_bytes(b'{"event":"run_finished","status":"skipped"}\n')
+    original = Path.open
+
+    def locked(file, *args, **kwargs):
+        if file == path:
+            raise PermissionError('occupied')
+        return original(file, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', locked)
+    result = ProjectAdapter(tmp_path).get_run_history_snapshot('alpha')
+    assert result['status'] == 'partial'
+    assert [row['event'] for row in result['items']] == ['run_finished']
+
+
+def test_history_transfer_during_read_does_not_repeat_an_address(tmp_path, monkeypatch):
+    from yara_app import run_history
+
+    path = tmp_path / 'profiles/alpha/artifacts/run_history.jsonl'
+    path.parent.mkdir(parents=True)
+    pending = path.with_suffix('.jsonl.pending')
+    pending.write_bytes(b'{"event":"target_result","target":"Alice"}\n')
+    original = run_history._read_tail
+
+    def finish_transfer(file, size, limit):
+        rows = original(file, size, limit)
+        if file == pending:
+            run_history.append_run_event(path, {'event': 'run_finished', 'status': 'skipped'})
+        return rows
+
+    monkeypatch.setattr(run_history, '_read_tail', finish_transfer)
+    result = ProjectAdapter(tmp_path).get_run_history_snapshot('alpha')
+    assert [row['event'] for row in result['items']] == ['target_result', 'run_finished']
+
+
+def test_history_limits_merged_tail_at_a_whole_record_and_keeps_unicode_separators(tmp_path):
+    from yara_app.run_history import read_history_tail
+
+    path = tmp_path / 'profiles/alpha/artifacts/run_history.jsonl'
+    path.parent.mkdir(parents=True)
+    second = json.dumps({'event': 'target_result', 'target': 'Алиса\u2028Тест'}, ensure_ascii=False).encode() + b'\n'
+    third = b'{"event":"run_finished"}\n'
+    path.write_bytes(b'{"event":"first"}\n' + second)
+    path.with_suffix('.jsonl.pending').write_bytes(third)
+    assert read_history_tail(path, limit=len(second + third)) == (second + third, True, False)
+    assert read_history_tail(path, limit=len(second + third) - 1) == (third, True, False)
+    rows = ProjectAdapter(tmp_path).get_run_history('alpha', limit=2)
+    assert rows[0]['target'] == 'Алиса\u2028Тест'

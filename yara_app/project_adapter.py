@@ -14,8 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import deque
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import RLock
@@ -23,15 +22,18 @@ from typing import Any
 from urllib.parse import urlparse
 
 from yara_app.backups import BackupService
-from yara_app.delivery import read_send_guard, send_guard_seconds
-from yara_app.fileio import atomic_write_text, file_lock, read_json, read_text
-from yara_app.journal_writer import login_action
+from yara_app.delivery import guard_deadline, read_send_guard, send_guard_seconds
+from yara_app.desktop_diagnostics import DesktopDiagnostics, read_log_tail, safe_json_check
+from yara_app.fileio import atomic_write_text, file_lock, missing_file, read_json, read_text
+from yara_app.journal_writer import append_event, login_action, rotate_if_full
 from yara_app.native_login import (
     LOGIN_PENDING,
     browser_lease,
     chrome_profile_running,
     find_google_chrome,
+    login_attempt_status,
     mark_google_chrome,
+    require_login_attempt,
     uses_google_chrome,
     verify_chrome_session,
 )
@@ -44,11 +46,18 @@ from yara_app.profile_settings import (
     messages_revision,
     profile_handle,
     profile_record,
+    recovery_defaults,
     shared_message_lines,
 )
-from yara_app.run_results import is_check_run, outcome
+from yara_app.restore_transaction import MARKER as RESTORE_MARKER
+from yara_app.restore_transaction import RestorePending, RestoreTransaction
+from yara_app.run_activity import display_run
+from yara_app.run_history import history_revision as run_history_revision
+from yara_app.run_history import read_history_tail, run_file_stat
+from yara_app.run_results import attempt_reason, is_check_run, outcome
 from yara_app.runtime_paths import browser_profile_needs_recovery, extend_env_with_site_packages
-from yara_app.scheduler import WorkerScheduleService, schedule_enabled
+from yara_app.scheduler import WorkerScheduleService
+from yara_app.telegram_errors import polling_issue
 from yara_app.ttbot.models import (
     DUPLICATE_RECIPIENTS,
     InvalidSendTime,
@@ -57,12 +66,14 @@ from yara_app.ttbot.models import (
     normalize_display_name,
     parse_cooldown_hours,
     read_last_send,
+    read_streak_stats,
     remaining_seconds,
     safe_name_key,
     target_state_keys,
 )
 
 _PROFILE_EDIT_LOCK = RLock()
+_UNCHECKED_STREAK = object()
 
 try:
     import psutil
@@ -85,7 +96,6 @@ TELEGRAM_LOG_NAME = "telegram_control_bot_v2.log"
 APP_SHELL_PERF_LOG_NAME = "app_shell_perf.log"
 TELEGRAM_LOCK_NAME = "telegram_bot_v2.lock"
 COMMON_LOGS_DIR_NAME = "logs"
-RUN_HISTORY_READ_BYTES = 512 * 1024
 AUTH_DEBUG_LOG_NAME = "auth_debug.log"
 WORKER_SCHEDULE_TASK_NAME = "Yara TikTok Worker"
 TIKTOK_AUTH_COOKIE_DOMAINS = (
@@ -165,6 +175,32 @@ class WorkerStatus:
     queue_position: int | None = None
 
 
+class DamagedSettings(ValueError):
+    def __init__(self, path: Path):
+        self.settings_file = 'control' if path.name == 'control_state.json' else 'profiles'
+        self.revision = hashlib.sha256(path.read_bytes()).hexdigest()
+        super().__init__(f'{path.name} повреждён. Исходный файл сохранён. Проверьте резервные копии.')
+
+
+class StaleWorkerError(ValueError):
+    """The running process no longer matches the one in the desktop dialog."""
+
+
+class QueueControlError(ValueError):
+    """A queue change could not be applied to the displayed jobs."""
+
+
+class WorkerBusyError(RuntimeError):
+    """The operation requires the active send or check to finish first."""
+
+    def __init__(self, message: str = 'Дождитесь окончания отправки или проверки и повторите действие.'):
+        super().__init__(message)
+
+
+class PartialStopError(RuntimeError):
+    """The adapter has already recorded a single result for all failed steps."""
+
+
 class ProjectAdapter:
     """Project runtime adapter for the web shell, worker and Telegram control.
 
@@ -190,6 +226,7 @@ class ProjectAdapter:
         self.windows_scripts_dir = self.base_dir / "scripts" / "windows"
         self.worker_schedule_register_script_path = self._helper_script_path("register_worker_schedule.ps1")
         self.worker_schedule_unregister_script_path = self._helper_script_path("unregister_worker_schedule.ps1")
+        self._last_run_display = None
         self._dir_size_cache: dict[str, tuple[int, float, int]] = {}
         self._chrome_profiles_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
         self._dependency_report_cache: tuple[float, dict[str, Any]] = (0.0, {})
@@ -199,7 +236,40 @@ class ProjectAdapter:
         self.scheduler = WorkerScheduleService(self, task_name=WORKER_SCHEDULE_TASK_NAME)
         self.control_dir.mkdir(parents=True, exist_ok=True)
         self.common_logs_dir.mkdir(parents=True, exist_ok=True)
+        self.restore_notice = self.recover_interrupted_restore()
         self._refresh_runtime_paths()
+
+    def recover_interrupted_restore(self) -> str:
+        # Run before even reading the active profile. A global restore may
+        # have temporarily moved the control files out of the installation.
+        marker = self.control_dir / RESTORE_MARKER
+        if not marker.exists():
+            return ''
+        try:
+            with file_lock(self.control_dir / 'worker_launch'):
+                if not marker.exists():
+                    return ''
+                transaction = RestoreTransaction.load(self.base_dir)
+                profile = self._bot_profile_root(transaction.profile)
+                browser = profile / 'browser'
+                if browser.resolve() != browser or (browser / LOGIN_PENDING).exists():
+                    raise RestorePending('Завершите вход в отдельном Chrome и перезапустите приложение.')
+                committed = transaction.data['phase'] == 'committed'
+                with browser_lease(browser, recovering=True), file_lock(self.control_dir / 'auth_backup'):
+                    if chrome_profile_running(browser / 'user_data'):
+                        raise RestorePending('Закройте отдельный Chrome и перезапустите приложение.')
+                    transaction.recover(self.backups.classify_auth_backup_member)
+                result = ('Восстановление из копии завершено.' if committed else
+                          'Восстановление из копии прервалось. Возвращены исходные файлы.')
+                notice = f'Профиль «{transaction.profile}». {result}'
+                append_event(profile / 'logs/auth_debug.log', notice, 'INFO' if committed else 'WARNING')
+                return notice
+        except Exception as exc:
+            message = (str(exc) if isinstance(exc, RestorePending) else
+                       'Восстановление профиля не завершено. Закройте отдельный Chrome и повторите запуск. '
+                       'Сохраните папки backups, profiles и control.')
+            append_event(self.common_logs_dir / 'launcher.log', message, 'ERROR')
+            raise RestorePending(message) from exc
 
     def _helper_script_path(self, name: str) -> Path:
         primary = self.windows_scripts_dir / name
@@ -324,6 +394,86 @@ class ProjectAdapter:
     def _write_json(self, path: Path, payload: Any) -> None:
         atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
 
+    def _preserve_damaged_file(self, path: Path, revision: str) -> None:
+        changed = 'Настройки изменились. Обновите данные перед восстановлением.'
+        if not revision or not path.is_file() or path.is_symlink():
+            raise ValueError(changed)
+        raw = path.read_bytes()
+        valid_type = (dict, list) if path == self.profiles_path else dict
+        if hashlib.sha256(raw).hexdigest() != revision or isinstance(self._read_json(path, None), valid_type):
+            raise ValueError(changed)
+        folder = self.base_dir / 'backups'
+        folder.mkdir(exist_ok=True)
+        if folder.resolve() != self.base_dir.resolve() / 'backups':
+            raise ValueError('Проверьте папку резервных копий. Настройки не изменены.')
+        copy = folder / f'{path.stem}_damaged_{time.time_ns()}.json'
+        with copy.open('xb') as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if path.read_bytes() != raw:
+            raise ValueError(changed)
+
+    def _check_recovered_owners(self, profiles: dict) -> None:
+        # A creator ID can automatically grant a profile on a later invitation.
+        # Preserve that link only if the current config still confirms it.
+        from yara_app.telegram_setup import parse_chat_ids
+
+        config = self._read_json(self.telegram_config_path, {})
+        if not isinstance(config, dict):
+            config = {}
+        owners = config.get('profile_owners')
+        try:
+            allowed = set(parse_chat_ids(config.get('allowed_chat_ids', [])))
+        except ValueError:
+            allowed = set()
+        for key, record in profiles.items():
+            if not isinstance(record, dict) or 'telegram_owner_id' not in record:
+                continue
+            creator = record['telegram_owner_id']
+            try:
+                assigned = parse_chat_ids(owners.get(key, [])) if isinstance(owners, dict) else []
+            except ValueError:
+                assigned = []
+            if type(creator) is not int or creator not in allowed or creator not in assigned:
+                del record['telegram_owner_id']
+
+    def recover_damaged_settings(self, revision: str, *, profile_copy: str | None = None) -> None:
+        """A damaged list can only be replaced from an explicit local copy. Always pause before publishing it."""
+        recovered = None
+        if profile_copy is not None:
+            with file_lock(self.control_dir / 'auth_backup'):
+                recovered = self.backups.read_profile_copy(profile_copy)
+        access_lock = file_lock(self.telegram_config_path) if recovered is not None else nullcontext()
+        with access_lock, file_lock(self.control_dir / 'worker_launch'):
+            self.recover_interrupted_restore()
+            with file_lock(self.profiles_path), file_lock(self.control_state_path):
+                if recovered is None:
+                    profiles = self._read_json(self.profiles_path, None)
+                    if isinstance(profiles, list):
+                        profiles = legacy_profile_mapping(profiles)
+                    if not isinstance(profiles, dict):
+                        raise ValueError('Сначала восстановите список профилей из резервной копии.')
+                    self._preserve_damaged_file(self.control_state_path, revision)
+                    state = self._default_state(next(iter(profiles), 'default'))
+                else:
+                    profiles = legacy_profile_mapping(recovered) if isinstance(recovered, list) else recovered
+                    self._check_recovered_owners(profiles)
+                    self._preserve_damaged_file(self.profiles_path, revision)
+                    state = self._read_json(self.control_state_path, None)
+                    if state is None and missing_file(self.control_state_path):
+                        state = self._default_state('default')
+                    if not isinstance(state, dict):
+                        # A damaged control file will keep launches blocked until separately repaired.
+                        self._write_json(self.profiles_path, recovered)
+                        return
+                    if state.get('active_profile') not in profiles:
+                        state['active_profile'] = next(iter(profiles))
+                state.update(paused=True, dry_run=True, settings_recovered_at=time.time())
+                self._write_json(self.control_state_path, state)
+                if recovered is not None:
+                    self._write_json(self.profiles_path, recovered)
+
     def ensure_runtime_files(self) -> None:
         self.control_dir.mkdir(parents=True, exist_ok=True)
         self.common_logs_dir.mkdir(parents=True, exist_ok=True)
@@ -331,8 +481,8 @@ class ProjectAdapter:
         with file_lock(self.profiles_path):
             profiles = self._read_json(self.profiles_path, None)
             if not isinstance(profiles, (dict, list)):
-                if self.profiles_path.exists():
-                    raise ValueError('profiles.json повреждён. Исходный файл сохранён; восстановите резервную копию.')
+                if not missing_file(self.profiles_path):
+                    raise DamagedSettings(self.profiles_path)
                 profiles = {"default": []}
                 self._write_json(self.profiles_path, profiles)
         first_profile = next(iter(profiles), 'default') if isinstance(profiles, dict) else 'default'
@@ -340,15 +490,20 @@ class ProjectAdapter:
             state = self._read_json(self.control_state_path, None)
             defaults = self._default_state(first_profile)
             if not isinstance(state, dict):
-                if self.control_state_path.exists():
-                    raise ValueError('control_state.json повреждён. Исходный файл сохранён; восстановите резервную копию.')
-                self._write_json(self.control_state_path, defaults)
-            elif any(key not in state for key in defaults):
-                self._write_json(self.control_state_path, {**defaults, **state})
+                if not missing_file(self.control_state_path):
+                    raise DamagedSettings(self.control_state_path)
+                state = {}
+            if not state.get('active_profile') or any(key not in state for key in defaults):
+                merged = {**defaults, **state}
+                if not state.get('active_profile'):
+                    merged.update(recovery_defaults(profiles))
+                if merged != state:
+                    self._write_json(self.control_state_path, merged)
 
-        with file_lock(self.message_pool_path):
-            if not self.message_pool_path.exists():
-                atomic_write_text(self.message_pool_path, self.DEFAULT_MESSAGE_POOL)
+        if missing_file(self.message_pool_path):
+            with file_lock(self.message_pool_path):
+                if missing_file(self.message_pool_path):
+                    atomic_write_text(self.message_pool_path, self.DEFAULT_MESSAGE_POOL)
 
         self._refresh_runtime_paths()
         self._migrate_legacy_log_files()
@@ -440,9 +595,9 @@ class ProjectAdapter:
 
     def get_control_state(self) -> dict[str, Any]:
         self.ensure_runtime_files()
-        state = self._read_json(self.control_state_path, {})
+        state = self._read_json(self.control_state_path, None)
         if not isinstance(state, dict):
-            state = {}
+            raise ValueError('Не удалось прочитать настройки запуска. Проверьте доступ к файлу.')
         profiles = self._read_json(self.profiles_path, {})
         first_profile = next(iter(profiles.keys()), "default") if isinstance(profiles, dict) and profiles else "default"
         for key, value in self._default_state(first_profile).items():
@@ -459,6 +614,8 @@ class ProjectAdapter:
             if 'active_profile' in patch and patch['active_profile'] != state.get('active_profile'):
                 state['schedule_cancelled_at'] = time.time_ns()
             state.update(patch)
+            if patch.get('paused') is False:
+                state.pop('settings_recovered_at', None)
             self._write_json(self.control_state_path, state)
         if "active_profile" in patch:
             self._refresh_runtime_paths(str(state.get("active_profile") or "default"))
@@ -533,7 +690,7 @@ class ProjectAdapter:
             raise ValueError('Название профиля: 1–48 латинских букв, цифр, дефисов или подчёркиваний. Например: main.')
         with _PROFILE_EDIT_LOCK, file_lock(self.profiles_path):
             if self.get_worker_status().running:
-                raise RuntimeError('Остановите worker перед изменением профилей.')
+                raise WorkerBusyError()
             if any(item.key.casefold() == key.casefold() for item in self.get_profiles()):
                 raise ValueError('Профиль с таким названием уже существует.')
             payload = self._read_json(self.profiles_path, {})
@@ -554,6 +711,70 @@ class ProjectAdapter:
                     or handle and profile_handle(target.get('url')) == handle):
                 raise ValueError('Этот адресат уже добавлен в выбранный профиль.')
 
+    def _recipient_hold_path(self, profile_key, target):
+        handle = profile_handle(target.get('url'))
+        if not handle:
+            return None
+        # A display name can change when a recipient is removed and later added again.
+        key = hashlib.sha256(handle.encode('utf-8')).hexdigest()
+        return self._get_profile_state_dir(profile_key) / 'recipient_holds' / f'{key}.json'
+
+    def _remember_recipient_hold(self, profile_key, target):
+        path = self._recipient_hold_path(profile_key, target)
+        if path is None:
+            return
+        name = target.get('name') or target['url']
+        state = self.get_target_state(name, profile_key)
+        now = time.time()
+        if state['delivery_unconfirmed']:
+            payload = {'status': 'unconfirmed'}
+        elif state['reviewed_pause']:
+            payload = {'status': 'reviewed', 'reviewed_at': now, 'until': state['next_send_at']}
+        elif (state.get('next_send_at') or 0) > now:
+            guard = read_send_guard(self._recipient_guard_path(profile_key, name))
+            # Keep the ordinary interval separate from the short duplicate protection.
+            payload = {'status': 'sent', 'sent_at': (guard or {}).get('started_at') or state['last_send_at'],
+                       'has_guard': bool(guard), 'last_send_at': state['last_send_at']}
+        else:
+            path.unlink(missing_ok=True)
+            return
+        atomic_write_text(path, json.dumps(payload))
+
+    def _recipient_guard_path(self, profile_key, name):
+        return self._get_profile_state_dir(profile_key) / 'target_send_guards' / (safe_name_key(name) + '.json')
+
+    def _restore_recipient_hold(self, profile_key, target):
+        path = self._recipient_hold_path(profile_key, target)
+        hold = read_send_guard(path) if path else None
+        if not hold:
+            return
+        name = target['name']
+        state = self.get_target_state(name, profile_key)
+        if state['delivery_unconfirmed']:
+            return
+        guard_path = self._recipient_guard_path(profile_key, name)
+        now = time.time()
+        if hold['status'] == 'sent':
+            stamp = hold.get('last_send_at')
+            if stamp is not None and not (type(stamp) in (float, int) and 0 <= stamp < 32_503_680_000):
+                raise ValueError('Не удалось восстановить время отправки. Проверьте данные адресата.')
+            if stamp and stamp > (state['last_send_at'] or 0) and stamp + state['cooldown_total_s'] > now:
+                atomic_write_text(self._iter_target_state_paths(name, profile_key)['last_send'][0], str(stamp))
+            if not hold.get('has_guard') or state['reviewed_pause']:
+                return
+            previous = read_send_guard(guard_path)
+            if guard_deadline(hold, send_guard_seconds()) <= now or (
+                    previous and previous.get('started_at', 0) >= hold['started_at']):
+                return
+            hold = {'status': 'sent', 'sent_at': hold['started_at']}
+        elif hold['status'] == 'reviewed':
+            if hold['until'] <= now or state['reviewed_pause'] and state['next_send_at'] >= hold['until']:
+                return
+        else:
+            # The old UI must not be able to clear this reattached recipient.
+            hold = {'status': 'unconfirmed', 'review_id': os.urandom(16).hex()}
+        atomic_write_text(guard_path, json.dumps(hold))
+
     def add_target(self, profile_key: str, target_name: str, profile_url: str) -> dict[str, str]:
         name = str(target_name or '').strip()
         value = str(profile_url or '').strip()
@@ -567,13 +788,14 @@ class ProjectAdapter:
         target = {'name': name, 'url': 'https://www.tiktok.com/' + url.path.strip('/')}
         with file_lock(self.control_dir / 'worker_launch'), _PROFILE_EDIT_LOCK, file_lock(self.profiles_path):
             if self.get_worker_status().running:
-                raise RuntimeError('Остановите worker перед добавлением адресата.')
+                raise WorkerBusyError()
             payload = self._read_json(self.profiles_path, {})
             raw = profile_record(payload, profile_key)
             targets = raw.setdefault('targets', [])
             if not isinstance(targets, list) or any(not isinstance(item, dict) for item in targets):
                 raise ValueError('Неподдерживаемый формат списка адресатов.')
             self._check_duplicate_recipient(targets, name, target['url'])
+            self._restore_recipient_hold(profile_key, target)
             targets.append(target)
             self._write_json(self.profiles_path, payload)
         return target
@@ -591,7 +813,7 @@ class ProjectAdapter:
         normalized = 'https://www.tiktok.com/' + parsed.path.strip('/')
         with file_lock(self.control_dir / 'worker_launch'), _PROFILE_EDIT_LOCK, file_lock(self.profiles_path):
             if self.get_worker_status().running:
-                raise RuntimeError('Сейчас идёт запуск. Дождитесь его завершения и повторите изменение.')
+                raise WorkerBusyError()
             data = self._read_json(self.profiles_path, None)
             targets = profile_record(data, profile_key).get('targets')
             if (not isinstance(targets, list) or target_index < 0 or target_index >= len(targets)
@@ -605,36 +827,50 @@ class ProjectAdapter:
             name = parsed.path.strip('/').lstrip('@')
             self._check_duplicate_recipient(targets, name, normalized, skip_index=target_index)
             updated = {**target, 'name': name, 'url': normalized}
+            self._remember_recipient_hold(profile_key, target)
+            self._restore_recipient_hold(profile_key, updated)
             targets[target_index] = updated
             self._write_json(self.profiles_path, data)
             return updated
 
-    def ensure_telegram_profile(self, user_id: int, username: str, display_name: str = '') -> ProfileEntry:
+    def ensure_telegram_profile(self, user_id: int, username: str, display_name: str = '', *,
+                                owned_keys: set[str]) -> ProfileEntry | None:
         if user_id <= 0:
             raise ValueError('Для личного профиля нужен Telegram ID пользователя.')
         nick = re.sub(r'[^A-Za-z0-9_]', '', username).strip('_') or 'user'
         label = f'@{username} · {user_id}' if username else f'{display_name or "Telegram"} · {user_id}'
         key = f'tg_{user_id}_{nick}'[:48]
         with _PROFILE_EDIT_LOCK, file_lock(self.profiles_path):
-            data = self._read_json(self.profiles_path, {})
+            data = self._read_json(self.profiles_path, None)
+            if not isinstance(data, (dict, list)):
+                if not missing_file(self.profiles_path):
+                    raise DamagedSettings(self.profiles_path)
+                data = {}
             if not isinstance(data, dict):
                 raise ValueError('Сначала переведите старый список профилей в формат объекта.')
             existing_key = next((name for name, raw in data.items() if isinstance(raw, dict)
                                  and raw.get('telegram_owner_id') == user_id), None)
             if existing_key:
+                # The original creator is not necessarily the current owner.
+                if existing_key not in owned_keys:
+                    return None
                 key = existing_key
-                data[key]['name'] = f'default · {label}' if key == 'default' else label
+                name = f'default · {label}' if key == 'default' else label
+                if data[key].get('name') != name:
+                    data[key]['name'] = name
+                    self._write_json(self.profiles_path, data)
             else:
-                if key in data:
-                    raise ValueError('Имя личного профиля уже занято другим профилем.')
+                # An older list may omit a profile whose browser remains on disk.
+                if any(name.casefold() == key.casefold() for name in data) or not missing_file(self._bot_profile_root(key)):
+                    return None
                 data[key] = {'name': label, 'enabled': True, 'telegram_owner_id': user_id, 'targets': []}
-            self._write_json(self.profiles_path, data)
+                self._write_json(self.profiles_path, data)
         return next(profile for profile in self.get_profiles() if profile.key == key)
 
     def bind_telegram_profile(self, profile_key: str, user_id: int, username: str, display_name: str = '') -> list[str]:
         """Attach an existing account to a user; discard only empty duplicate entries."""
         if self.get_worker_status().running:
-            raise RuntimeError('Сначала дождитесь завершения worker.')
+            raise WorkerBusyError()
         with _PROFILE_EDIT_LOCK, file_lock(self.profiles_path):
             data = self._read_json(self.profiles_path, None)
             if not isinstance(data, dict) or profile_key not in data:
@@ -1035,10 +1271,7 @@ class ProjectAdapter:
 
         worker = self.get_worker_status()
         if worker.running:
-            raise RuntimeError(
-                "Останови worker перед импортом профиля, иначе Chromium может держать user_data открытым. "
-                f"Текущий PID worker: {worker.pid}"
-            )
+            raise WorkerBusyError()
 
         profile_root = self._bot_profile_root(bot_profile_key)
         browser_dir = profile_root / "browser"
@@ -1132,7 +1365,7 @@ class ProjectAdapter:
         with login_action(profile_root, 'открыть Chrome для входа', 'Начат вход через отдельный Chrome.'), browser_lease(browser_dir):
             chrome = find_google_chrome()
             if self.get_worker_status().running:
-                raise RuntimeError('Остановите worker перед ручным входом.')
+                raise WorkerBusyError()
             active = browser_dir / 'user_data'
             # Reauthentication reuses the same Chrome profile and device storage.
             # Only the first migration stages a new, independent login.
@@ -1142,7 +1375,9 @@ class ProjectAdapter:
             if mode == 'active' and not already_open and not (browser_dir / LOGIN_PENDING).exists():
                 self.create_auth_backup(profile_root.name)
             mark_google_chrome(target)
-            (browser_dir / LOGIN_PENDING).write_text(json.dumps({'mode': mode}), encoding='utf-8')
+            pending = browser_dir / LOGIN_PENDING
+            if not already_open or not pending.exists():
+                atomic_write_text(pending, json.dumps({'mode': mode, 'id': os.urandom(8).hex()}))
             if not already_open:
                 try:
                     subprocess.Popen(
@@ -1156,16 +1391,16 @@ class ProjectAdapter:
                     raise RuntimeError('Не удалось открыть Google Chrome. Повторите вход по кнопке.') from None
             return {'bot_profile_key': profile_root.name, 'pending': True, 'already_open': already_open}
 
-    def finish_dedicated_login(self, bot_profile_key: str | None = None) -> dict[str, Any]:
+    def finish_dedicated_login(self, bot_profile_key: str | None = None, *, expected_revision: str) -> dict[str, Any]:
         from yara_app.auth_flow import clear_auth_backoff, record_session_validation
 
         profile_root = self._bot_profile_root(bot_profile_key)
         browser_dir = profile_root / 'browser'
         with login_action(profile_root, 'подтвердить вход через Chrome', '✅ Вход через Chrome подтверждён.'), browser_lease(browser_dir):
             if self.get_worker_status().running:
-                raise RuntimeError('Остановите worker перед проверкой входа.')
+                raise WorkerBusyError()
             pending = browser_dir / LOGIN_PENDING
-            data = self._read_json(pending, {})
+            data = require_login_attempt(pending, expected_revision)
             if data.get('mode') not in {'active', 'staged'}:
                 raise RuntimeError('Сначала нажмите «Открыть Chrome для входа».')
             destination = browser_dir / 'user_data'
@@ -1175,8 +1410,10 @@ class ProjectAdapter:
             if chrome_profile_running(target):
                 raise RuntimeError('Закройте отдельное окно Chrome для входа, затем нажмите «Проверить вход». Обычные окна Chrome можно оставить.')
             verify_chrome_session(target)
+            from yara_app.profile_keys import ProfileProtection
+            ProfileProtection(self.base_dir).prepare_browser()
             if self.get_worker_status().running:
-                raise RuntimeError('Worker запущен во время проверки. Остановите его и повторите проверку.')
+                raise WorkerBusyError('Начался запуск. Дождитесь его окончания и снова проверьте вход.')
             previous = None
             if target != destination:
                 if destination.exists():
@@ -1192,12 +1429,12 @@ class ProjectAdapter:
             return {'bot_profile_key': profile_root.name, 'verified': True, 'channel': 'chrome',
                     'backup': str(previous) if previous else ''}
 
-    def cancel_dedicated_login(self, bot_profile_key: str | None = None) -> dict[str, Any]:
+    def cancel_dedicated_login(self, bot_profile_key: str | None = None, *, expected_revision: str) -> dict[str, Any]:
         profile_root = self._bot_profile_root(bot_profile_key)
         browser_dir = profile_root / 'browser'
         with login_action(profile_root, 'отменить вход через Chrome', 'Вход через Chrome отменён.'), browser_lease(browser_dir):
             pending = browser_dir / LOGIN_PENDING
-            data = self._read_json(pending, {})
+            data = require_login_attempt(pending, expected_revision)
             target = browser_dir / 'user_data' if data.get('mode') == 'active' else browser_dir / 'dedicated_login' / 'user_data'
             if chrome_profile_running(target):
                 raise RuntimeError('Сначала закройте отдельное окно Chrome для входа.')
@@ -1225,7 +1462,7 @@ class ProjectAdapter:
         cookies = cookies_from_curl(request_text)
         profile_root = self._bot_profile_root(bot_profile_key)
         if self.get_worker_status().running:
-            raise RuntimeError('Остановите worker перед переносом авторизации, затем нажмите кнопку ещё раз.')
+            raise WorkerBusyError()
         browser_dir = profile_root / 'browser'
         if (browser_dir / LOGIN_PENDING).exists():
             raise RuntimeError('Сначала завершите ручной вход через отдельный Chrome.')
@@ -1240,7 +1477,7 @@ class ProjectAdapter:
                 staged = Path(temp_dir) / 'user_data'
                 prepare_session(staged, cookies)
                 if self.get_worker_status().running:
-                    raise RuntimeError('Worker был запущен во время проверки. Остановите его и повторите импорт.')
+                    raise WorkerBusyError('Начался запуск. Дождитесь его окончания и повторите перенос входа.')
                 destination = browser_dir / 'user_data'
                 backup = self.create_auth_backup(profile_root.name) if destination.exists() else None
                 previous, _rollback = self._commit_staged_browser_profile(
@@ -1278,10 +1515,14 @@ class ProjectAdapter:
         self, profile_key: str | None = None, *, filter_cookies: bool = True,
     ) -> dict[str, Any]:
         profile_root = self._bot_profile_root(profile_key)
-        with browser_lease(profile_root / 'browser'):
+        self.recover_interrupted_restore()
+        # Keep the selected profile stable and exclude scheduled/manual launches throughout cleanup.
+        with (login_action(profile_root, 'очистить кэш браузера', 'Кэш браузера очищен.'),
+              file_lock(self.control_dir / 'worker_launch'), browser_lease(profile_root / 'browser'),
+              file_lock(self.control_dir / 'auth_backup')):
             if (profile_root / 'browser' / LOGIN_PENDING).exists() or chrome_profile_running(profile_root / 'browser' / 'user_data'):
                 raise RuntimeError('Завершите ручной вход и закройте отдельный Chrome перед очисткой кэша.')
-            return self._compact_browser_profile(profile_key, filter_cookies=filter_cookies)
+            return self._compact_browser_profile(profile_root.name, filter_cookies=filter_cookies)
 
     def _compact_browser_profile(
         self,
@@ -1291,10 +1532,7 @@ class ProjectAdapter:
     ) -> dict[str, Any]:
         worker = self.get_worker_status()
         if worker.running:
-            raise RuntimeError(
-                "Останови worker перед очисткой Chromium-профиля. "
-                f"Текущий PID worker: {worker.pid}"
-            )
+            raise WorkerBusyError()
 
         profile_root = self._bot_profile_root(profile_key)
         user_data_dir = profile_root / "browser" / "user_data"
@@ -1365,10 +1603,6 @@ class ProjectAdapter:
     def _auth_backup_files(self, profile_key: str) -> list[Path]:
         return self.backups.auth_backup_files(profile_key)
 
-    @staticmethod
-    def _safe_zip_name(name: str) -> bool:
-        return BackupService.safe_zip_name(name)
-
     def validate_auth_backup(
         self,
         profile_key: str | None,
@@ -1390,13 +1624,18 @@ class ProjectAdapter:
         backup_name: str,
         *,
         include_global: bool = False,
+        expected_revision: str | None = None,
     ) -> dict[str, Any]:
         profile_root = self._bot_profile_root(profile_key)
-        with browser_lease(profile_root / 'browser'):
+        self.recover_interrupted_restore()
+        # Keep the selected profile stable and exclude scheduled/manual launches throughout restore.
+        with (login_action(profile_root, 'восстановить копию', 'Восстановление из резервной копии завершено.'),
+              file_lock(self.control_dir / 'worker_launch'), browser_lease(profile_root / 'browser'),
+              file_lock(self.control_dir / 'auth_backup')):
             if (profile_root / 'browser' / LOGIN_PENDING).exists() or chrome_profile_running(profile_root / 'browser' / 'user_data'):
                 raise RuntimeError('Завершите ручной вход и закройте отдельный Chrome перед восстановлением.')
             return self.backups.restore_auth_backup(
-                profile_key, backup_name, include_global=include_global,
+                profile_root.name, backup_name, include_global=include_global, expected_revision=expected_revision,
             )
 
     def prune_auth_backups(
@@ -1405,10 +1644,12 @@ class ProjectAdapter:
         *,
         keep_latest: int = 1,
     ) -> dict[str, Any]:
-        return self.backups.prune_auth_backups(profile_key, keep_latest=keep_latest)
+        with file_lock(self.control_dir / 'auth_backup'):
+            return self.backups.prune_auth_backups(profile_key, keep_latest=keep_latest)
 
     def delete_selected_backups(self, profile_key: str | None, selections: list[dict[str, Any]]) -> dict[str, Any]:
-        return self.backups.delete_selected_backups(profile_key, selections)
+        with file_lock(self.control_dir / 'auth_backup'):
+            return self.backups.delete_selected_backups(profile_key, selections)
 
     def prune_browser_backups(
         self,
@@ -1443,15 +1684,21 @@ class ProjectAdapter:
         if (root / 'state' / 'session_import_required.json').exists() or (root / 'browser' / LOGIN_PENDING).exists():
             return False
         data = root / 'browser' / 'user_data'
-        from yara_app.profile_vault import browser_vault_status
-        if browser_vault_status(data.parent).get('sealed'):
-            return browser_vault_status(data.parent).get('cookies_exists', False)
+        status = self._browser_vault_status(data.parent)
+        if status.get('sealed'):
+            return status.get('cookies_exists', False)
         return (
             any((data / 'Default' / rel).is_file() for rel in ('Network/Cookies', 'Cookies'))
             and not browser_profile_needs_recovery(data)
         )
 
     def browser_profile_summary(self, profile_key: str | None = None) -> dict[str, Any]:
+        return self._browser_profile_status(profile_key, detailed=True)
+
+    def browser_profile_live_status(self, profile_key: str | None = None) -> dict[str, Any]:
+        return self._browser_profile_status(profile_key, detailed=False)
+
+    def _browser_profile_status(self, profile_key: str | None, *, detailed: bool) -> dict[str, Any]:
         profile_root = self._bot_profile_root(profile_key)
         browser_dir = profile_root / "browser"
         user_data_dir = browser_dir / "user_data"
@@ -1464,33 +1711,61 @@ class ProjectAdapter:
         ]
         cookies_path = next((path for path in cookies_candidates if path.exists()), cookies_candidates[0])
         auth_backoff_path = profile_root / "state" / "auth_backoff.json"
+        auth_backoff_exists = auth_backoff_path.exists()
+        backup_dirs = self._browser_backup_dirs(browser_dir)
+        auth_backup_files = self._auth_backup_files(profile_root.name)
+        data_exists = user_data_dir.exists()
+        try:
+            needs_recovery = browser_profile_needs_recovery(user_data_dir) if data_exists else False
+        except Exception:
+            needs_recovery = False
+        status = {
+            "profile_key": profile_root.name,
+            "browser_dir": str(browser_dir),
+            "user_data_dir": str(user_data_dir),
+            "exists": data_exists,
+            "default_profile_exists": default_dir.exists(),
+            "local_state_exists": local_state_path.exists(),
+            "preferences_exists": preferences_path.exists(),
+            "cookies_exists": cookies_path.exists(),
+            "cookies_path": str(cookies_path),
+            "needs_recovery": needs_recovery,
+            "session_import_required": (profile_root / 'state' / 'session_import_required.json').exists(),
+            **login_attempt_status(browser_dir),
+            "browser_channel": 'chrome' if uses_google_chrome(user_data_dir) else 'chromium',
+            "session_validation": self._session_validation_summary(profile_root),
+            "auth_backoff_exists": auth_backoff_exists,
+            "auth_backoff_left": self._auth_backoff_seconds_left(auth_backoff_path) if auth_backoff_exists else 0,
+            "backup_count": len(backup_dirs),
+            "auth_backup_count": len(auth_backup_files),
+            **self._browser_vault_status(browser_dir),
+        }
+        if not detailed:
+            return status
 
         backups: list[dict[str, Any]] = []
-        backup_dirs: list[Path] = []
-        if browser_dir.exists():
-            backup_dirs = self._browser_backup_dirs(browser_dir)
-            for backup in sorted(backup_dirs, key=lambda path: path.stat().st_mtime if path.exists() else 0, reverse=True)[:5]:
-                try:
-                    modified_at = backup.stat().st_mtime
-                except OSError:
-                    modified_at = None
-                backups.append({
-                    "name": backup.name,
-                    "path": str(backup),
-                    "modified_at": modified_at,
-                    "size_bytes": self._dir_size_bytes(backup),
-                    "kind": "browser",
-                })
-
-        auth_backups: list[dict[str, Any]] = []
-        auth_backup_files = self._auth_backup_files(profile_root.name)
-        for backup in sorted(auth_backup_files, key=lambda path: path.stat().st_mtime if path.exists() else 0, reverse=True)[:5]:
+        for backup in sorted(backup_dirs, key=lambda path: path.stat().st_mtime if path.exists() else 0, reverse=True)[:5]:
             try:
                 modified_at = backup.stat().st_mtime
-                size_bytes = backup.stat().st_size
             except OSError:
                 modified_at = None
-                size_bytes = 0
+            backups.append({
+                "name": backup.name,
+                "path": str(backup),
+                "modified_at": modified_at,
+                "size_bytes": self._dir_size_bytes(backup),
+                "kind": "browser",
+            })
+
+        auth_backups: list[dict[str, Any]] = []
+        for backup in sorted(auth_backup_files, key=lambda path: path.stat().st_mtime if path.exists() else 0, reverse=True)[:5]:
+            try:
+                revision = self.backups.revision(backup)
+                metadata = backup.stat()
+                modified_at = metadata.st_mtime
+                size_bytes = metadata.st_size
+            except OSError:
+                continue
             validation = self.validate_auth_backup(profile_root.name, backup.name, deep=False)
             auth_backups.append({
                 "name": backup.name,
@@ -1498,92 +1773,31 @@ class ProjectAdapter:
                 "modified_at": modified_at,
                 "size_bytes": size_bytes,
                 "kind": "auth",
+                "revision": revision,
                 "valid": bool(validation.get("ok")),
+                "encrypted": bool(validation.get("encrypted")),
+                "has_browser": validation.get("has_browser"),
                 "entry_count": int(validation.get("entry_count") or 0),
                 "blocked_count": int(validation.get("blocked_count") or 0),
                 "manifest_profile": str(validation.get("manifest_profile") or ""),
             })
 
-        user_data_stat = None
         try:
-            user_data_stat = user_data_dir.stat() if user_data_dir.exists() else None
+            user_data_stat = user_data_dir.stat() if data_exists else None
         except OSError:
             user_data_stat = None
 
-        auth_backoff_left = self._auth_backoff_seconds_left(auth_backoff_path) if auth_backoff_path.exists() else 0
-        try:
-            needs_recovery = browser_profile_needs_recovery(user_data_dir) if user_data_dir.exists() else False
-        except Exception:
-            needs_recovery = False
-
         return {
-            "profile_key": profile_root.name,
+            **status,
             "profile_root": str(profile_root),
-            "browser_dir": str(browser_dir),
-            "user_data_dir": str(user_data_dir),
-            "exists": user_data_dir.exists(),
             "size_bytes": self._dir_size_bytes(user_data_dir),
             "backup_bytes": sum(self._dir_size_bytes(path) for path in backup_dirs),
             "auth_backup_bytes": sum(path.stat().st_size for path in auth_backup_files if path.exists()),
             "browser_total_bytes": self._dir_size_bytes(browser_dir),
-            "default_profile_exists": default_dir.exists(),
-            "local_state_exists": local_state_path.exists(),
-            "preferences_exists": preferences_path.exists(),
-            "cookies_exists": cookies_path.exists(),
-            "cookies_path": str(cookies_path),
             "modified_at": user_data_stat.st_mtime if user_data_stat else None,
-            "needs_recovery": needs_recovery,
-            "session_import_required": (profile_root / 'state' / 'session_import_required.json').exists(),
-            "manual_login_pending": (browser_dir / LOGIN_PENDING).exists(),
-            "browser_channel": 'chrome' if uses_google_chrome(user_data_dir) else 'chromium',
-            "session_validation": self._session_validation_summary(profile_root),
-            "auth_backoff_exists": auth_backoff_path.exists(),
-            "auth_backoff_left": auth_backoff_left,
             "auth_backoff_path": str(auth_backoff_path),
-            "backup_count": len(backup_dirs),
-            "auth_backup_count": len(auth_backup_files),
             "latest_backups": backups,
             "latest_auth_backups": auth_backups,
-            **self._browser_vault_status(browser_dir),
-        }
-
-    def browser_profile_live_status(self, profile_key: str | None = None) -> dict[str, Any]:
-        profile_root = self._bot_profile_root(profile_key)
-        browser_dir = profile_root / "browser"
-        user_data_dir = browser_dir / "user_data"
-        default_dir = user_data_dir / "Default"
-        local_state_path = user_data_dir / "Local State"
-        preferences_path = default_dir / "Preferences"
-        cookies_candidates = [
-            default_dir / "Network" / "Cookies",
-            default_dir / "Cookies",
-        ]
-        cookies_path = next((path for path in cookies_candidates if path.exists()), cookies_candidates[0])
-        auth_backoff_path = profile_root / "state" / "auth_backoff.json"
-        try:
-            needs_recovery = browser_profile_needs_recovery(user_data_dir) if user_data_dir.exists() else False
-        except Exception:
-            needs_recovery = False
-        return {
-            "profile_key": profile_root.name,
-            "browser_dir": str(browser_dir),
-            "user_data_dir": str(user_data_dir),
-            "exists": user_data_dir.exists(),
-            "default_profile_exists": default_dir.exists(),
-            "local_state_exists": local_state_path.exists(),
-            "preferences_exists": preferences_path.exists(),
-            "cookies_exists": cookies_path.exists(),
-            "cookies_path": str(cookies_path),
-            "needs_recovery": needs_recovery,
-            "session_import_required": (profile_root / 'state' / 'session_import_required.json').exists(),
-            "manual_login_pending": (browser_dir / LOGIN_PENDING).exists(),
-            "browser_channel": 'chrome' if uses_google_chrome(user_data_dir) else 'chromium',
-            "session_validation": self._session_validation_summary(profile_root),
-            "auth_backoff_exists": auth_backoff_path.exists(),
-            "auth_backoff_left": self._auth_backoff_seconds_left(auth_backoff_path) if auth_backoff_path.exists() else 0,
-            "backup_count": len(self._browser_backup_dirs(browser_dir)),
-            "auth_backup_count": len(self._auth_backup_files(profile_root.name)),
-            **self._browser_vault_status(browser_dir),
         }
 
     @staticmethod
@@ -1696,8 +1910,6 @@ class ProjectAdapter:
         paths = self._iter_target_state_paths(target_name, profile_key)
 
         last_send_at: float | None = None
-        streak_count: int = 0
-        streak_date: str = ''
 
         invalid_time = None
         try:
@@ -1705,15 +1917,10 @@ class ProjectAdapter:
         except InvalidSendTime as exc:
             invalid_time = exc
 
-        for path in paths['stats']:
-            if path.exists():
-                try:
-                    parts = read_text(path).strip().split('|')
-                    streak_count = int(parts[0]) if parts and parts[0] else 0
-                    streak_date = parts[1] if len(parts) > 1 else ''
-                    break
-                except Exception:
-                    continue
+        try:
+            _, streak_count, streak_date = read_streak_stats(paths['stats'])
+        except OSError:
+            streak_count, streak_date = None, ''
 
         if cooldown_hours is None:
             cooldown_hours = self.get_control_state().get('cooldown_hours')
@@ -1729,12 +1936,14 @@ class ProjectAdapter:
         existing_last_send = [str(path) for path in paths['last_send'] if path.exists()]
         existing_stats = [str(path) for path in paths['stats'] if path.exists()]
         delivery_guard = read_send_guard(
-            self._get_profile_state_dir(profile_key) / 'target_send_guards' / f'{safe_name_key(target_name)}.json'
+            self._recipient_guard_path(profile_key, target_name)
         )
         delivery_unconfirmed = invalid_time is not None or (delivery_guard or {}).get('status') == 'unconfirmed'
-        if delivery_guard and delivery_guard['status'] == 'sent':
-            until = delivery_guard['started_at'] + send_guard_seconds()
+        reviewed = False
+        if delivery_guard and delivery_guard['status'] in {'sent', 'reviewed'}:
+            until = guard_deadline(delivery_guard, send_guard_seconds())
             now = time.time()
+            reviewed = delivery_guard['status'] == 'reviewed' and until > now
             if until > max(next_send_at or 0, now):
                 next_send_at = until
                 cooldown_left_s = math.ceil(until - now)
@@ -1754,6 +1963,8 @@ class ProjectAdapter:
             'next_send_at_text': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(next_send_at)) if next_send_at else '',
             'ready': cooldown_left_s <= 0 and not delivery_unconfirmed,
             'delivery_unconfirmed': delivery_unconfirmed,
+            'can_review_delivery': delivery_unconfirmed and invalid_time is None and bool((delivery_guard or {}).get('revision')),
+            'reviewed_pause': reviewed,
             'guard_revision': self._review_revision(delivery_guard, invalid_time),
             'state_files': {
                 'last_send': existing_last_send,
@@ -1798,16 +2009,35 @@ class ProjectAdapter:
                 raise ValueError('Адресат изменился. Обновите список и проверьте профиль.')
             yield
 
+    def confirm_visible_message(self, target_name: str, profile_key: str, reviewed_guard: str) -> float:
+        """A manual review protects the interval. It is not a TikTok receipt or a streak update."""
+        with file_lock(self.control_dir / 'worker_launch'):
+            if self.get_worker_status().running:
+                raise WorkerBusyError('Дождитесь окончания отправки или проверки и обновите страницу.')
+            state = self.get_target_state(target_name, profile_key)
+            if not state['can_review_delivery'] or not reviewed_guard or reviewed_guard != state['guard_revision']:
+                raise ValueError('Результат изменился. Обновите список и снова проверьте чат.')
+            path = self._recipient_guard_path(profile_key, target_name)
+            now = time.time()
+            until = now + max(send_guard_seconds(), state['cooldown_total_s'])
+            atomic_write_text(path, json.dumps({'status': 'reviewed', 'reviewed_at': now, 'until': until}))
+            append_event(self._profile_logs_dir(profile_key) / LOG_NAME,
+                         f'[{target_name}] Пользователь нашёл сообщение в чате. Включена пауза до '
+                         + time.strftime('%d.%m.%Y %H:%M', time.localtime(until)) + '.')
+            return until
+
     def reset_target_cooldown(self, target_name: str, profile_key: str | None = None, *,
                               reviewed_guard: str = '') -> tuple[int, str]:
         with file_lock(self.control_dir / 'worker_launch'):
             if self.get_worker_status().running:
-                raise ValueError('Дождитесь окончания отправки и обновите страницу.')
+                raise WorkerBusyError('Дождитесь окончания отправки или проверки и обновите страницу.')
             return self._reset_target_locked(target_name, profile_key, reviewed_guard)
 
     def _reset_target_locked(self, target_name, profile_key, reviewed_guard):
-        guard_path = self._get_profile_state_dir(profile_key) / 'target_send_guards' / f'{safe_name_key(target_name)}.json'
+        guard_path = self._recipient_guard_path(profile_key, target_name)
         guard = read_send_guard(guard_path) or {}
+        if guard.get('status') == 'reviewed' and guard_deadline(guard, send_guard_seconds()) > time.time():
+            raise ValueError('После проверки чата действует пауза до следующей отправки.')
         cleared_guard = guard.get('status') == 'unconfirmed'
         # Согласие относится к одной конкретной попытке, даже если окно давно открыто.
         paths = self._iter_target_state_paths(target_name, profile_key)['last_send']
@@ -1830,45 +2060,37 @@ class ProjectAdapter:
                 return 1, str(path)
         return (1, str(guard_path)) if cleared_guard else (0, '')
 
-    def set_target_streak(self, target_name: str, new_count: int,
-                          profile_key: str | None = None) -> tuple[int, str]:
+    def set_target_streak(self, target_name: str, new_count: int, profile_key: str | None = None,
+                          *, expected_count=_UNCHECKED_STREAK) -> tuple[int, str]:
+        if type(new_count) is not int or not 0 <= new_count <= 1_000_000:
+            raise ValueError('Введите целое число от 0 до 1000000.')
         with file_lock(self._iter_target_state_paths(target_name, profile_key)['stats'][0]):
-            return self._set_target_streak_locked(target_name, new_count, profile_key)
+            return self._set_target_streak_locked(target_name, new_count, profile_key, expected_count)
 
     def _set_target_streak_locked(self, target_name: str, new_count: int,
-                                 profile_key: str | None = None) -> tuple[int, str]:
-        """Write streak count to the active stats file.
-
-        Finds the first existing stats file and updates only that file,
-        preserving the current date marker. If no stats file exists yet, a new
-        file is created using the primary stable key.
-        """
+                                  profile_key: str | None, expected_count) -> tuple[int, str]:
+        """Preserve the day marker unless today's send missed the counter update."""
         import datetime
 
-        state_dir = self._get_profile_state_dir(profile_key)
-        state_dir.mkdir(parents=True, exist_ok=True)
-        stats_paths = self._iter_target_state_paths(target_name, profile_key)['stats']
-
-        today = datetime.date.today().strftime('%Y-%m-%d')
-        existing_date = today
-        target_path: Path | None = None
-
-        for path in stats_paths:
-            if path.exists():
-                try:
-                    parts = path.read_text(encoding='utf-8').strip().split('|')
-                    if len(parts) > 1 and parts[1]:
-                        existing_date = parts[1]
-                except Exception:
-                    pass
-                target_path = path
-                break
-
-        if target_path is None:
-            target_path = stats_paths[0]
-
-        payload = f'{int(new_count)}|{existing_date}'
-        target_path.parent.mkdir(parents=True, exist_ok=True)
+        paths = self._iter_target_state_paths(target_name, profile_key)
+        path, count, date = read_streak_stats(paths['stats'])
+        if expected_count is not _UNCHECKED_STREAK and (
+                type(expected_count) is not type(count) or expected_count != count):
+            raise ValueError('Серия уже изменилась. Откройте её заново и проверьте число дней.')
+        target_path = path or paths['stats'][0]
+        today = datetime.date.today()
+        marker = date or today.isoformat()
+        if marker != today.isoformat():
+            try:
+                sent_at = read_last_send(paths['last_send'])
+                if sent_at is not None and datetime.date.fromtimestamp(sent_at) == today:
+                    marker = today.isoformat()
+            except InvalidSendTime:
+                # A damaged timestamp never proves a send and is handled separately.
+                pass
+        if count == new_count and date == marker:
+            return 0, str(target_path)
+        payload = f'{int(new_count)}|{marker}'
         with file_lock(target_path):
             atomic_write_text(target_path, payload)
         return 1, str(target_path)
@@ -1985,9 +2207,10 @@ class ProjectAdapter:
         return "\n".join(cleaned) + ("\n" if cleaned else "")
 
     def get_message_pool_text(self) -> str:
-        if not self.message_pool_path.exists():
+        try:
+            return read_text(self.message_pool_path)
+        except FileNotFoundError:
             return self.DEFAULT_MESSAGE_POOL
-        return read_text(self.message_pool_path)
 
     def get_message_pool_snapshot(self) -> dict[str, Any]:
         # Сохраняем в версии также комментарии, пустые строки и дубликаты.
@@ -2002,11 +2225,13 @@ class ProjectAdapter:
             payload += "\n"
         with file_lock(self.control_dir / 'worker_launch'), file_lock(self.message_pool_path):
             if self.get_worker_status().running:
-                raise RuntimeError('Дождитесь окончания отправки, затем сохраните общий текст.')
+                raise WorkerBusyError('Дождитесь окончания отправки или проверки, затем сохраните общий текст.')
             if expected_revision is not None or backup:
                 previous = self.get_message_pool_text()
                 if expected_revision is not None and expected_revision != messages_revision('pool', [previous]):
                     raise ValueError('Общий текст уже изменён. Сохраните копию черновика и заново откройте общий набор.')
+                if previous == payload and not missing_file(self.message_pool_path):
+                    return {**self._message_pool_stats_from_text(payload), 'revision': messages_revision('pool', [payload])}
                 if backup:
                     self.create_message_pool_backup(previous)
             atomic_write_text(self.message_pool_path, payload)
@@ -2014,63 +2239,85 @@ class ProjectAdapter:
 
     def create_message_pool_backup(self, text: str | None = None) -> Path:
         backup_dir = self.base_dir / "backups" / "message_pool"
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        payload = self.get_message_pool_text() if text is None else str(text)
-        payload = payload.replace("\r\n", "\n")
-        stamp = time.strftime("%Y%m%d_%H%M%S")
-        target = backup_dir / f"message_pool_{stamp}.txt"
-        counter = 1
-        while target.exists():
-            target = backup_dir / f"message_pool_{stamp}_{counter}.txt"
-            counter += 1
-        target.write_text(payload, encoding="utf-8")
-        return target
+        # Manual drafts and automatic pre-save copies share the same filename sequence.
+        with file_lock(self.message_pool_path):
+            payload = self.get_message_pool_text() if text is None else str(text)
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            target = backup_dir / f"message_pool_{stamp}.txt"
+            counter = 1
+            while not missing_file(target):
+                target = backup_dir / f"message_pool_{stamp}_{counter}.txt"
+                counter += 1
+            atomic_write_text(target, payload.replace("\r\n", "\n"))
+            return target
 
     def create_public_project_backup(self) -> dict[str, Any]:
         return self.backups.create_public_project_backup()
 
     def create_auth_backup(self, profile_key: str | None = None) -> dict[str, Any]:
         return self.backups.create_auth_backup(profile_key)
-    def save_message_pool_text(self, text: str) -> dict[str, Any]:
-        normalized = self.normalize_message_pool_text(text)
-        return self.save_message_pool_text_raw(normalized)
 
     def get_profile_messages(self, profile_key: str) -> dict[str, Any]:
         record = profile_record(self._read_json(self.profiles_path, {}), profile_key)
-        source, values = effective_messages(record, shared_message_lines(self.get_message_pool_text()))
+        source, values = effective_messages(record, self.get_message_pool_text)
+        return self._message_snapshot(profile_key, source, values)
+
+    @staticmethod
+    def _message_snapshot(profile_key, source, values):
         return {'profile_key': profile_key, 'source': source, 'text': '\n'.join(values),
                 'count': len(values), 'revision': messages_revision(source, values)}
 
     def save_profile_messages(self, profile_key: str, text: str = '', *, use_shared: bool = False,
-                              expected_revision: str | None = None) -> dict[str, Any]:
+                              expected_revision: str | None = None,
+                              expected_shared_revision: str | None = None) -> dict[str, Any]:
         values = None if use_shared else message_lines(text)
         # Блокируем запуск до сохранения и отмены старой заявки. revision защищает
         # от перезаписи правок, внесённых через другое окно или Telegram.
         with file_lock(self.control_dir / 'worker_launch'), _PROFILE_EDIT_LOCK, file_lock(self.profiles_path):
             if self.get_profile_worker_status(profile_key).running:
-                raise RuntimeError('Дождитесь окончания отправки этого профиля, затем сохраните текст.')
+                raise WorkerBusyError('Дождитесь окончания отправки или проверки этого профиля, затем сохраните текст.')
             current = self.get_profile_messages(profile_key)
             if expected_revision is not None and current['revision'] != expected_revision:
-                raise ValueError('Сообщения уже изменены. Обновите страницу и повторите изменение.')
+                raise ValueError('Сообщения уже изменены. Сравните черновик с сохранённым текстом.')
+            # A normalized draft can equal the saved set. Do not invalidate
+            # queued work unless the effective text or its source changes.
+            if (use_shared and current['source'] == 'shared'
+                    or values is not None and current['source'] == 'personal' and current['text'] == '\n'.join(values)):
+                return {**current, 'cancelled_jobs': 0}
             payload = self._read_json(self.profiles_path, {})
             record = profile_record(payload, profile_key, update=True)
             previous = record.get('message_settings')
             settings = dict(previous) if isinstance(previous, dict) else {}
             settings['source'] = 'shared' if use_shared else 'personal'
             if values is None:
+                # Read before switching. A busy shared file must not erase a usable personal set.
+                shared = self.get_message_pool_text()
+                if expected_shared_revision is not None and expected_shared_revision != messages_revision('pool', [shared]):
+                    raise ValueError('Общий набор изменился. Проверьте его и подтвердите переход заново.')
+                values = shared_message_lines(shared)
+                if not values:
+                    raise ValueError('В общем наборе нет сообщений. Личный текст сохранён без изменений.')
                 settings.pop('messages', None)
             else:
                 settings['messages'] = values
             record['message_settings'] = settings
             self._write_json(self.profiles_path, payload)
-            removed = self.worker_queue().cancel(profile_key)
-        return {**self.get_profile_messages(profile_key), 'cancelled_jobs': removed}
+            return {**self._message_snapshot(profile_key, settings['source'], values),
+                    **self._cancel_after_profile_edit(profile_key)}
+
+    def _cancel_after_profile_edit(self, profile_key: str) -> dict[str, Any]:
+        # The profile is already committed. Dispatch independently rechecks both
+        # the recipients and messages, even if removing an old job fails here.
+        try:
+            return {'cancelled_jobs': self.worker_queue().cancel(profile_key)}
+        except (OSError, ValueError):
+            return {'queue_update_failed': True}
 
     def remove_target(self, profile_key: str, target_index: int, *, expected_name: str,
                       expected_url: str | None = None) -> dict[str, Any]:
         with file_lock(self.control_dir / 'worker_launch'), _PROFILE_EDIT_LOCK, file_lock(self.profiles_path):
             if self.get_profile_worker_status(profile_key).running:
-                raise RuntimeError('Дождитесь окончания отправки этого профиля, затем удалите адресата.')
+                raise WorkerBusyError('Дождитесь окончания отправки или проверки этого профиля, затем удалите адресата.')
             payload = self._read_json(self.profiles_path, {})
             record = profile_record(payload, profile_key, update=True)
             targets = record.get('targets')
@@ -2079,10 +2326,10 @@ class ProjectAdapter:
             target = targets[target_index]
             if target.get('name') != expected_name or target.get('url') != expected_url:
                 raise ValueError('Адресат уже изменён. Обновите список.')
+            self._remember_recipient_hold(profile_key, target)
             targets.pop(target_index)
             self._write_json(self.profiles_path, payload)
-            removed = self.worker_queue().cancel(profile_key)
-        return {'removed': True, 'cancelled_jobs': removed}
+            return {'removed': True, **self._cancel_after_profile_edit(profile_key)}
 
     def _desktop_launch_context(self, profile, state):
         from yara_app.worker_queue import launch_revision
@@ -2091,7 +2338,10 @@ class ProjectAdapter:
         if isinstance(settings, dict) and settings.get('source') == 'personal':
             version = settings
         else:
-            version = self._message_pool_version()
+            try:
+                version = self._message_pool_version()
+            except OSError:
+                version = 'unavailable'
         return launch_revision(profile, {'revision': version}, state.get('dry_run')), version
 
     def _desktop_launch_revision(self, profile, state):
@@ -2102,9 +2352,11 @@ class ProjectAdapter:
         # Текст личного набора не отправляем в окно при обновлении главной.
         record = profile.raw.get('source')
         try:
-            source, values = effective_messages(record if isinstance(record, dict) else {}, [])
+            source, values = effective_messages(record if isinstance(record, dict) else {})
             if source == 'personal':
                 return {'source': source, 'count': len(values)}
+            if version == 'unavailable':
+                return {'source': source, 'count': 0, 'error': True}
             cached = self._shared_message_count
             if cached and cached[0] == version:
                 count = cached[1]
@@ -2116,22 +2368,38 @@ class ProjectAdapter:
         except (OSError, ValueError):
             return {'source': 'personal' if isinstance(version, dict) else 'shared', 'count': 0, 'error': True}
 
+    def active_message_stats(self, profiles, state):
+        """Counts for the scheduled profile only. Keep personal text out of status responses."""
+        profile = next((p for p in profiles if p.key == state.get('active_profile')), None)
+        if profile is None:
+            return {'source': 'shared', 'count': 0, 'unique_count': 0, 'missing_profile': True}
+        _, version = self._desktop_launch_context(profile, state)
+        summary = self._desktop_message_summary(profile, version)
+        return {**summary, 'unique_count': summary['count']}
+
     def _profile_list_revision(self, profiles, state) -> str:
         # Быстрая сводка сообщает окну, когда изменились список или кнопки запуска.
         rows = [(p.key, p.label, p.enabled, p.active, p.raw.get('supports_enabled'),
                  self._desktop_launch_revision(p, state)) for p in profiles]
         return hashlib.sha256(json.dumps(rows, ensure_ascii=False).encode()).hexdigest()[:24]
 
+    def _check_displayed_launch(self, profile_key, revision):
+        profile = next((p for p in self.get_profiles() if p.key == profile_key), None)
+        state = self.get_control_state()
+        if state.get('stop_requested'):
+            raise ValueError('Остановка ещё не завершена. Обновите состояние перед запуском.')
+        if not profile or self._desktop_launch_revision(profile, state) != revision:
+            raise ValueError('Настройки изменились. Обновите страницу и проверьте профиль перед запуском.')
+        if not profile.raw.get('targets') or not self.get_profile_messages(profile_key)['count']:
+            raise ValueError('Добавьте адресата и текст сообщения перед запуском.')
+        if not self.profile_login_confirmed(profile_key):
+            raise ValueError('Вход не подтверждён. Проверьте профиль в разделе «Браузер».')
+        if not profile.enabled or profile.raw.get('duplicate_targets') or state.get('paused'):
+            raise ValueError('Запуск недоступен. Проверьте профиль и общую паузу.')
+
     def start_displayed_profile(self, profile_key, revision):
         with file_lock(self.control_dir / 'worker_launch'):
-            profile = next((p for p in self.get_profiles() if p.key == profile_key), None)
-            state = self.get_control_state()
-            if state.get('stop_requested'):
-                raise ValueError('Остановка ещё не завершена. Обновите состояние перед запуском.')
-            if not profile or self._desktop_launch_revision(profile, state) != revision:
-                raise ValueError('Настройки изменились. Обновите страницу и проверьте профиль перед запуском.')
-            if not profile.raw.get('targets') or not self.get_profile_messages(profile_key)['count']:
-                raise ValueError('Добавьте адресата и текст сообщения перед запуском.')
+            self._check_displayed_launch(profile_key, revision)
             return self.start_profile_worker(profile_key)
 
     def get_profile_overview(self, profile_key: str, *, compact: bool = False) -> dict[str, Any]:
@@ -2141,13 +2409,7 @@ class ProjectAdapter:
         browser = self.browser_profile_live_status(profile_key)
         queue = self.queue_snapshot(profile_key, include_recipients=True)
         history = {} if compact else self.get_run_history_snapshot(profile_key)
-        try:
-            stamp = (self._bot_profile_root(profile_key) / 'artifacts' / 'run_history.jsonl').stat()
-            history_revision = f'{stamp.st_mtime_ns}:{stamp.st_size}'
-        except FileNotFoundError:
-            history_revision = 'empty'
-        except OSError:
-            history_revision = 'unavailable'
+        history_revision = run_history_revision(self._bot_profile_root(profile_key) / 'artifacts' / 'run_history.jsonl')
         state = self.get_control_state()
         revision, version = self._desktop_launch_context(profile, state)
         if compact:
@@ -2171,15 +2433,19 @@ class ProjectAdapter:
             readiness = {'label': label, 'kind': 'warn', 'action': 'messages'}
         else:
             readiness = {'label': 'Можно запустить', 'kind': 'ok', 'action': None}
+        run = self.get_current_run_snapshot(profile_key)
+        if history_revision == 'empty' and run.get('run_id') and run.get('completed_at'):
+            history_revision = 'summary:' + run['run_id']
+        running = self.get_profile_worker_status(profile_key).running
         return {'profile_key': profile.key, 'label': profile.label, 'enabled': profile.enabled,
                 'launch_revision': revision, 'dry_run': bool(state.get('dry_run')),
-                'worker_running': self.get_profile_worker_status(profile_key).running,
+                'worker_running': running,
                 'targets': profile.raw.get('targets') or [], 'readiness': readiness,
-                'queue': queue, 'browser': browser, 'run': self.get_current_run_snapshot(profile_key),
+                'queue': queue, 'browser': browser, 'run': display_run(self, run, running, revision=history_revision),
                 'history': history, 'history_revision': history_revision, 'scheduled': profile.active,
                 'messages': messages, 'message_summary': message_summary}
 
-    def get_current_run_snapshot(self, profile_key: str | None = None) -> dict[str, Any]:
+    def get_current_run_snapshot(self, profile_key: str | None = None, *, interruptions=None) -> dict[str, Any]:
         profile = str(profile_key or self._active_profile_name() or 'default')
         artifacts_dir = self._bot_profile_root(profile) / 'artifacts'
         run_state_path = artifacts_dir / "run_state.json"
@@ -2200,11 +2466,45 @@ class ProjectAdapter:
             except (TypeError, ValueError, OverflowError):
                 return 0
 
-        run_state = record(self._read_json(run_state_path, {}))
-        run_summary = record(self._read_json(run_summary_path, {}))
+        def artifact(path):
+            # Missing is normal before the first run. A present but unreadable
+            # state may belong to a newer attempt than the last good summary.
+            try:
+                run_file_stat(path)
+                return record(self._read_json(path, {})) or None
+            except FileNotFoundError:
+                return {}
+            except OSError:
+                return None
+
+        run_state = artifact(run_state_path)
+        run_summary = artifact(run_summary_path)
+        unreadable = run_state is None or (not run_state and run_summary is None)
+        if unreadable:
+            run_state = {'status': 'unknown', 'reason': 'run_unreadable'}
+            run_summary = {}
+        elif run_summary is None:
+            run_summary = {}
         # Старые файлы без номера запуска совместимы между собой. С данными
         # другой попытки их нельзя объединять, даже если профиль тот же.
         run_id = (run_state or run_summary).get('run_id')
+        # The worker writes the final summary first. A failed state write must
+        # not leave the same attempt apparently running or claim another run.
+        if (run_id and run_summary.get('run_id') == run_id
+                and run_state.get('status') in {'starting', 'running'}
+                and run_summary.get('status') in {'success', 'partial', 'skipped', 'failed', 'stopped'}
+                and number(run_summary.get('completed_at'))):
+            run_state = {}
+        interrupted = self.worker_queue().interrupted_runs(profile) if interruptions is None else interruptions
+        if interrupted and not unreadable:
+            latest = interrupted[0]
+            current = run_state or run_summary
+            last_update = number(current.get('completed_at')) or number(current.get('timestamp'))
+            # A late dispatcher restart must not hide a newer manual run.
+            if (latest['run_id'] == run_id and not number(current.get('completed_at'))
+                    or latest['run_id'] != run_id and latest['started_at'] > last_update):
+                run_state = latest
+                run_id = latest['run_id']
         summary = {}
         for source in (record(run_state.get('summary')), run_summary):
             if source.get('run_id') == run_id:
@@ -2233,10 +2533,10 @@ class ProjectAdapter:
                 status = "skipped"
         completed_at = number(run_state.get('completed_at')) or number(summary.get('completed_at'))
         updated_at = completed_at or number(run_state.get("timestamp")) or number(summary.get('timestamp'))
-        reason = str(run_state.get('reason') or summary.get('reason') or '')
+        reason = str(run_state.get('reason') or attempt_reason(summary, results))
         notification = run_state.get('notification') or summary.get('notification')
         if run_id:
-            report = record(self._read_json(artifacts_dir / f'notification_{run_id}.json', {}))
+            report = artifact(artifacts_dir / f'notification_{run_id}.json') or {}
             if report.get('run_id') == run_id and isinstance(report.get('notification'), dict):
                 notification = report['notification']
 
@@ -2281,20 +2581,14 @@ class ProjectAdapter:
         limit = max(1, min(300, int(limit)))
         items: list[dict[str, Any]] = []
         try:
-            file_size = history_path.stat().st_size
-            with history_path.open("rb") as handle:
-                start = max(0, file_size - RUN_HISTORY_READ_BYTES)
-                handle.seek(start)
-                raw = handle.read()
-        except FileNotFoundError:
-            return {'items': [], 'status': 'empty', 'message': 'Отправок пока нет.'}
+            raw, truncated, incomplete = read_history_tail(history_path)
         except OSError:
             return {'items': [], 'status': 'unavailable', 'message': 'Не удалось прочитать историю. Не повторяйте отправку без проверки чата.'}
-        if start:
-            separator = raw.find(b"\n")
-            raw = raw[separator + 1:] if separator >= 0 else b""
+        if not raw and not truncated:
+            return {'items': [], 'status': 'empty', 'message': 'Отправок пока нет.'}
         damaged = 0
-        for line in reversed(raw.decode("utf-8-sig", errors="replace").splitlines()):
+        # JSON strings can themselves contain Unicode line separators.
+        for line in reversed(raw.decode("utf-8-sig", errors="replace").removesuffix('\n').split('\n')):
             try:
                 payload = json.loads(line)
             except Exception:
@@ -2309,9 +2603,10 @@ class ProjectAdapter:
             else:
                 damaged += 1
         items.reverse()
-        return {'items': items, 'status': 'partial' if damaged else 'ok' if items else 'empty',
-                'message': 'Часть истории не удалось прочитать.' if damaged else '',
-                'damaged_records': damaged, 'older_records_omitted': bool(start)}
+        partial = damaged or incomplete
+        return {'items': items, 'status': 'partial' if partial else 'ok' if items else 'empty',
+                'message': 'Часть истории не удалось прочитать.' if partial else '',
+                'damaged_records': damaged, 'older_records_omitted': truncated}
 
     def worker_lifecycle_summary(self, profile_key: str | None = None, *, limit: int = 12) -> dict[str, Any]:
         events = [
@@ -2334,18 +2629,46 @@ class ProjectAdapter:
             "last_stage": str(last.get("stage") or last.get("phase") or last.get("event") or ""),
         }
 
-    def set_paused(self, value: bool) -> dict[str, Any]:
-        # Диспетчер, который уже увидел паузу, должен успеть освободить очередь.
+    def _resume_locked(self, state, *, reset_stop=False, expected_token=None):
+        from yara_app.worker_queue import resume_token
+
+        # The dispatcher must acquire worker_launch before it can read the pause
+        # and start a job. Leave the flags untouched if it cannot be started.
+        if expected_token is not None:
+            try:
+                waiting = self.worker_queue().read()['waiting']
+            except (OSError, ValueError) as exc:
+                raise QueueControlError('Не удалось прочитать очередь. Пауза сохранена.') from exc
+            if resume_token(waiting, state) != expected_token:
+                if state.get('settings_recovered_at'):
+                    raise QueueControlError('Проверьте настройки запуска и состав очереди перед снятием паузы.')
+                raise QueueControlError('Состав очереди изменился. Проверьте заявки перед снятием паузы.')
+        try:
+            resumed = self.resume_worker_queue()
+        except (OSError, ValueError) as exc:
+            raise QueueControlError('Не удалось запустить очередь. Настройки паузы и остановки сохранены.') from exc
+        if not resumed:
+            raise QueueControlError('Не удалось запустить очередь. Настройки паузы и остановки сохранены.')
+        patch = {'paused': False}
+        if reset_stop:
+            patch['stop_requested'] = False
+        return self.update_control_state(patch)
+
+    def set_paused(self, value: bool, *, expected_token=None) -> dict[str, Any]:
         with file_lock(self.control_dir / 'worker_launch'):
-            result = self.update_control_state({"paused": bool(value)})
-            if not value:
-                self.resume_worker_queue()
-            return result
+            state = self.get_control_state()
+            if not value and state.get('stop_requested'):
+                raise QueueControlError('Остановка ещё не завершена. Обновите состояние очереди.')
+            if bool(state.get('paused')) == value:
+                return state
+            if value:
+                return self.update_control_state({'paused': True})
+            return self._resume_locked(state, expected_token=expected_token)
 
     def set_dry_run(self, value: bool) -> dict[str, Any]:
         with file_lock(self.control_dir / 'worker_launch'):
             if self.get_worker_status().running:
-                raise ValueError('Дождитесь окончания отправки или проверки перед сменой режима.')
+                raise WorkerBusyError('Дождитесь окончания отправки или проверки перед сменой режима.')
             return self.update_control_state({"dry_run": bool(value)})
 
     def _decode_process_output(self, data: bytes) -> str:
@@ -2448,13 +2771,6 @@ class ProjectAdapter:
 
     def get_worker_schedule_status_cached(self, *, max_age_seconds: float = 60.0) -> dict[str, Any]:
         return self.scheduler.status_cached(max_age_seconds=max_age_seconds)
-
-    @staticmethod
-    def _parse_schedule_timestamp(value: Any) -> float | None:
-        return WorkerScheduleService.parse_timestamp(value)
-
-    def _normalize_worker_schedule_status(self, status: dict[str, Any]) -> dict[str, Any]:
-        return self.scheduler.normalize_status(status)
 
     def get_worker_schedule_status(self) -> dict[str, Any]:
         return self.scheduler.status()
@@ -2672,25 +2988,33 @@ class ProjectAdapter:
         self,
         *,
         script_path: Path,
-        stdout_path: Path,
+        stdout_path: Path | None,
         state_pid_key: str,
         state_started_key: str,
         extra_args: list[str] | None = None,
         hide_window: bool = True,
     ) -> WorkerStatus:
-        stdout_path.parent.mkdir(parents=True, exist_ok=True)
         cmd = [self._resolve_python_executable(prefer_windowless=hide_window), "-u", str(script_path), *(extra_args or [])]
 
         env = extend_env_with_site_packages(os.environ.copy())
         # The journal always reads the redirected stream as UTF-8.
         env["PYTHONIOENCODING"] = "utf-8"
+        # The worker writes only its technical trace and startup errors to stdout.
+        # Windows cannot rotate the file once a child inherits this handle.
+        if stdout_path is not None:
+            stdout_path.parent.mkdir(parents=True, exist_ok=True)
+            rotate_if_full(stdout_path)
+            env["YARA_WORKER_CAPTURED"] = "1"
+        else:
+            env.pop("YARA_WORKER_CAPTURED", None)
         env.setdefault("PYTHONUTF8", "1")
         env.setdefault("TG_DISABLE_NOTIFICATIONS", "0")
         env.setdefault("WORK_BROWSER_HEADLESS", "1")
         existing_pythonpath = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = str(self.base_dir) if not existing_pythonpath else f"{self.base_dir}{os.pathsep}{existing_pythonpath}"
 
-        with stdout_path.open("a", encoding="utf-8") as stdout_handle:
+        stream = stdout_path.open("a", encoding="utf-8") if stdout_path else nullcontext(subprocess.DEVNULL)
+        with stream as stdout_handle:
             kwargs: dict[str, Any] = {
                 "cwd": str(self.base_dir),
                 "stdin": subprocess.DEVNULL,
@@ -2805,6 +3129,7 @@ class ProjectAdapter:
             return self._start_worker_locked()
 
     def _start_worker_locked(self) -> WorkerStatus:
+        self.recover_interrupted_restore()
         return self._start_profile_worker_locked(self._active_profile_name())
 
     def worker_queue(self):
@@ -2853,6 +3178,7 @@ class ProjectAdapter:
             return self._start_profile_worker_locked(profile_key, ignore_cooldown=ignore_cooldown, requester_id=requester_id)
 
     def _start_profile_worker_locked(self, profile_key: str, *, ignore_cooldown: bool = False, requester_id: int | None = None) -> WorkerStatus:
+        self.recover_interrupted_restore()
         profile = next((item for item in self.get_profiles() if item.key == profile_key), None)
         if profile is None:
             raise ValueError('Профиль не найден.')
@@ -2882,11 +3208,19 @@ class ProjectAdapter:
         with file_lock(self.control_dir / 'worker_launch'):
             return self._stop_profile_worker_locked(profile_key)
 
-    def stop_displayed_worker(self, profile_key: str, pid: int, started_at: float | None) -> WorkerStatus:
+    @staticmethod
+    def _check_displayed_worker(status, pid, started_at):
+        from yara_app.worker_queue import valid_worker_identity
+
+        if not valid_worker_identity(pid, started_at):
+            raise StaleWorkerError('Не удалось определить время запуска. Обновите данные текущего задания.')
+        if not status.running or (status.pid, status.started_at) != (pid, started_at):
+            raise StaleWorkerError('Этот запуск уже завершился. Проверьте текущее задание.')
+
+    def stop_displayed_worker(self, profile_key: str | None, pid: int, started_at: float | None) -> WorkerStatus:
         with file_lock(self.control_dir / 'worker_launch'):
-            status = self.get_profile_worker_status(profile_key)
-            if not status.running or (status.pid, status.started_at) != (pid, started_at):
-                raise ValueError('Этот запуск уже завершился. Обновите список профилей.')
+            status = self.get_worker_status() if profile_key is None else self.get_profile_worker_status(profile_key)
+            self._check_displayed_worker(status, pid, started_at)
             return self.stop_worker()
 
     def _stop_profile_worker_locked(self, profile_key: str) -> WorkerStatus:
@@ -2900,7 +3234,8 @@ class ProjectAdapter:
             raise RuntimeError('Работает другой профиль. Его запуск не остановлен.')
         return self.stop_worker()
 
-    def _start_worker_profile(self, active_profile: str, *, ignore_cooldown: bool = False, boot_force: bool = False) -> WorkerStatus:
+    def _start_worker_profile(self, active_profile: str, *, ignore_cooldown: bool = False,
+                              boot_force: bool = False, queue_run_id: str | None = None) -> WorkerStatus:
         if not self.main_script_path.exists():
             raise FileNotFoundError(f"Main script not found: {self.main_script_path}")
 
@@ -2919,6 +3254,8 @@ class ProjectAdapter:
             extra_args.append('--telegram-manual')
         if boot_force:
             extra_args.append('--startup-cooldown')
+        if queue_run_id:
+            extra_args.append(f'--queue-run-id={queue_run_id}')
         started = self._launch_python_process(
             script_path=self.main_script_path,
             stdout_path=worker_stdout,
@@ -2952,7 +3289,9 @@ class ProjectAdapter:
         self._refresh_runtime_paths()
         status = self._launch_python_process(
             script_path=self.telegram_script_path,
-            stdout_path=self.telegram_log_path,
+            # JournalHandler opens the bot log per event. Inheriting another
+            # handle here would block rotation for the lifetime of the bot.
+            stdout_path=None,
             state_pid_key="telegram_bot_pid",
             state_started_key="telegram_bot_started_at",
             hide_window=True,
@@ -2995,13 +3334,56 @@ class ProjectAdapter:
         self._clear_process_state(pid_key="telegram_bot_pid", started_key="telegram_bot_started_at")
         return WorkerStatus(running=False, pid=None)
 
-    def restart_worker(self) -> WorkerStatus:
-        self.stop_worker()
+    def _check_restart(self, expected, *, all_services, after_stop=False):
+        if expected is None:  # Internal callers without a desktop confirmation.
+            return
+        from yara_app.worker_queue import cancellation_token
+
+        status = self.get_worker_status()
+        displayed = None if after_stop else expected.get('worker')
+        if displayed is not None:
+            if not isinstance(displayed, dict):
+                raise StaleWorkerError('Обновите данные запуска перед перезапуском.')
+            self._check_displayed_worker(status, displayed.get('pid'), displayed.get('started_at'))
+        elif status.running:
+            raise StaleWorkerError('Начался другой запуск. Перезапуск отменён.')
+        try:
+            queue = self.worker_queue().read()
+        except (OSError, ValueError) as exc:
+            raise QueueControlError('Не удалось проверить очередь. Перезапуск отменён.') from exc
+        if all_services:
+            jobs = queue['waiting'] + queue['awaiting_login']
+            token = '' if after_stop else expected.get('cancel_token', '')
+            if (cancellation_token(jobs) if jobs else '') != token:
+                raise QueueControlError('Состав очереди изменился. Проверьте заявки перед перезапуском.')
+        key = expected.get('profile_key')
+        if (not key or key != self._active_profile_name()
+                or expected.get('dry_run') is not bool(self.get_control_state().get('dry_run'))):
+            raise ValueError('Профиль расписания или режим изменились. Обновите данные и повторите перезапуск.')
+        self._check_displayed_launch(key, expected.get('launch_revision'))
+
+    def _restart(self, expected, *, all_services):
+        # A stale prompt must not interrupt another run. Check again after
+        # stopping, since the schedule or mode can change during shutdown.
+        with file_lock(self.control_dir / 'worker_launch'):
+            self._check_restart(expected, all_services=all_services)
+            if all_services:
+                self.stop_all()
+            else:
+                self.stop_worker()
         time.sleep(0.8)
-        return self.start_worker()
+        with file_lock(self.control_dir / 'worker_launch'):
+            self._check_restart(expected, all_services=all_services, after_stop=True)
+            worker = self.start_worker()
+        return self._start_services_with(worker) if all_services else worker
+
+    def restart_worker(self, *, expected=None) -> WorkerStatus:
+        return self._restart(expected, all_services=False)
 
     def start_all(self) -> dict[str, WorkerStatus | None]:
-        worker = self.start_worker()
+        return self._start_services_with(self.start_worker())
+
+    def _start_services_with(self, worker: WorkerStatus) -> dict[str, WorkerStatus | None]:
         telegram: WorkerStatus | None = None
         ready, _reason = self.telegram_bot_ready()
         if ready:
@@ -3019,10 +3401,8 @@ class ProjectAdapter:
                     if status.running:
                         raise RuntimeError('Процесс ещё работает.')
                     stopped[key] = status
-            except Exception as exc:
+            except Exception:
                 failures.append(label)
-                with suppress(OSError), self.launcher_log_path.open('a', encoding='utf-8') as log:
-                    log.write(f"{time.strftime('%d.%m.%Y %H:%M:%S')} [ERROR] stop_all {key} {type(exc).__name__}\n")
 
         # «Остановить всё» завершает текущую работу. Задачи Windows остаются включёнными,
         # если пользователь отдельно не изменил расписание.
@@ -3036,13 +3416,13 @@ class ProjectAdapter:
             attempt('worker', 'отправку', self.stop_worker)
             attempt('telegram', 'управление Telegram', self.stop_telegram_bot)
         if failures:
-            raise RuntimeError(f"Не удалось остановить {', '.join(failures)}. Проверьте состояние и повторите остановку.")
+            message = f"Не удалось остановить {', '.join(failures)}. Проверьте состояние и повторите остановку."
+            append_event(self.launcher_log_path, message, 'ERROR')
+            raise PartialStopError(message)
         return stopped
 
-    def restart_all(self) -> dict[str, WorkerStatus | None]:
-        self.stop_all()
-        time.sleep(0.8)
-        return self.start_all()
+    def restart_all(self, *, expected=None) -> dict[str, WorkerStatus | None]:
+        return self._restart(expected, all_services=True)
 
 
     def render_status_text(self) -> str:
@@ -3055,7 +3435,7 @@ class ProjectAdapter:
         telegram = self.get_telegram_bot_status()
         profiles = self.get_profiles()
         state = self.get_control_state()
-        message_stats = self.get_message_pool_stats()
+        message_stats = self.active_message_stats(profiles, state)
         active_profile = state.get("active_profile") or "—"
         worker_line = "🟢 running" if worker.running else "🔴 stopped"
         telegram_line = "🟢 running" if telegram.running else "🔴 stopped"
@@ -3070,7 +3450,7 @@ class ProjectAdapter:
                 f"• Активный профиль: {active_profile}",
                 f"• Пауза: {paused_line}",
                 f"• Профилей: {len(profiles)}",
-                f"• Сообщений в пуле: {message_stats['count']}",
+                f"• Сообщений профиля: {message_stats['count']}",
             ]
         )
 
@@ -3115,17 +3495,14 @@ class ProjectAdapter:
             f"• Скрипт Telegram: {'ok' if diag['files']['telegram_script'] else 'missing'}",
             f"• control_state.json: {'ok' if diag['files']['control_state'] else 'missing'}",
             f"• profiles.json: {'ok' if diag['files']['profiles'] else 'missing'}",
-            f"• Сообщений в пуле: {diag['message_pool']['count']}",
+            f"• Сообщений профиля: {diag['message_pool']['count']}",
             f"• Ошибок запуска: {len(diag['validation']['critical_errors'])}",
             f"• Предупреждений: {len(diag['validation']['warnings'])}",
             f"• Telegram ready: {'yes' if diag.get('telegram_ready') else 'no'}",
         ]
         return "\n".join(lines)
     def tail_file(self, path: Path, lines: int = 30) -> list[str]:
-        if not path.exists():
-            return []
-        with path.open("r", encoding="utf-8", errors="replace") as handle:
-            return list(deque((line.rstrip("\n") for line in handle), maxlen=lines))
+        return read_log_tail(path, lines)
 
     def dependency_report(self) -> dict[str, Any]:
         cached_at, cached_report = self._dependency_report_cache
@@ -3182,11 +3559,9 @@ class ProjectAdapter:
     def clear_telegram_lock(self) -> None:
         self._clear_pid_file(self.telegram_lock_path)
 
-    def reset_runtime_flags(self) -> dict[str, Any]:
+    def reset_runtime_flags(self, *, expected_token=None) -> dict[str, Any]:
         with file_lock(self.control_dir / 'worker_launch'):
-            result = self.update_control_state({"stop_requested": False, "paused": False})
-            self.resume_worker_queue()
-            return result
+            return self._resume_locked(self.get_control_state(), reset_stop=True, expected_token=expected_token)
 
     def app_metadata(self) -> dict[str, Any]:
         build_info = self._read_json(self.base_dir / "BUILD_INFO.json", {})
@@ -3204,15 +3579,17 @@ class ProjectAdapter:
             "notes": build_info.get("notes", []) if isinstance(build_info, dict) else [],
         }
 
-    def live_status(self) -> dict[str, Any]:
+    def live_status(self, *, defer_schedule: bool = False) -> dict[str, Any]:
         state = self.get_control_state()
         active_profile = str(state.get("active_profile") or "") or None
         worker = self.get_worker_status()
         telegram_status = self.get_telegram_bot_status()
         telegram_ready, telegram_reason = self.telegram_bot_ready()
         profiles = self.get_profiles()
-        message_pool = self.get_message_pool_stats()
+        message_pool = self.active_message_stats(profiles, state)
         run = self.get_current_run_snapshot()
+        if run['is_active'] or run.get('reason') == 'queue_interrupted' or not run['run_id']:
+            run = display_run(self, run, self._running_worker_profile(worker) == run['profile_name'])
         return {
             "app": self.app_metadata(),
             "mode": "live",
@@ -3229,6 +3606,7 @@ class ProjectAdapter:
                 "command": worker.command,
             },
             "telegram_bot": {
+                "issue": polling_issue(self, telegram_status.pid if telegram_status.running else None),
                 "running": telegram_status.running,
                 "pid": telegram_status.pid,
                 "started_at": telegram_status.started_at,
@@ -3240,11 +3618,21 @@ class ProjectAdapter:
                 "total": len(profiles),
                 "enabled": sum(1 for profile in profiles if profile.enabled),
                 "active": sum(1 for profile in profiles if profile.active),
+                # Populate the launch picker before the scheduler and detailed
+                # recipient states are ready. Later live updates merge into the
+                # full list and must not overwrite those details.
+                **({"items": [
+                    {"key": profile.key, "label": profile.label, "active": profile.active,
+                     "enabled": profile.enabled, "target_count": profile.raw.get("target_count", 0)}
+                    for profile in profiles
+                ]} if defer_schedule else {}),
             },
             "message_pool": message_pool,
             "message_pool_details": message_pool,
             "browser_profile": self.browser_profile_live_status(active_profile),
-            "worker_schedule": self.get_worker_schedule_status_cached(max_age_seconds=180.0),
+            # Startup immediately follows this snapshot with full diagnostics.
+            "worker_schedule": ({"state": "pending"} if defer_schedule
+                                else self.get_worker_schedule_status_cached(max_age_seconds=180.0)),
             "run": run,
             "queue": self.queue_snapshot(active_profile),
         }
@@ -3384,535 +3772,7 @@ class ProjectAdapter:
         return payload
 
     def _safe_json_check(self, path: Path) -> dict[str, Any]:
-        if not path.exists():
-            return {"path": str(path), "exists": False, "valid": False, "label": "Файл не найден", "explanation": "Файл отсутствует, приложение не может прочитать настройки из этого JSON."}
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8-sig"))
-            kind = type(payload).__name__
-            return {
-                "path": str(path),
-                "exists": True,
-                "valid": True,
-                "label": "JSON корректен",
-                "kind": kind,
-                "explanation": "Это не означает, что значения внутри верные: JSON корректен только синтаксически, а поля всё ещё могут быть пустыми или неверными.",
-            }
-        except Exception as exc:
-            return {
-                "path": str(path),
-                "exists": True,
-                "valid": False,
-                "label": "JSON повреждён",
-                "error": str(exc),
-                "explanation": "Файл существует, но не читается как JSON. Проверь запятые, кавычки и структуру.",
-            }
-
-
-    # ─────────────────────────────────────────────────────────────────────────
-    # Health & file-details helpers (used by diagnostics())
-    # ─────────────────────────────────────────────────────────────────────────
-
-    def _log_summary(self, path: Path, n: int = 200) -> dict[str, Any]:
-        lines = self.tail_file(path, lines=n)
-        errors = warnings = successes = 0
-        last_error = last_success = None
-        latest_result = None
-        for line in lines:
-            low = line.lower()
-            if "error" in low or "[error]" in low:
-                errors += 1
-                last_error = line[:120]
-                latest_result = 'error'
-            elif "warning" in low or "[warning]" in low:
-                warnings += 1
-            positive_count = re.search(r'\bsuccess(?:_count)?\s*[=:]\s*[1-9]\d*\b', low)
-            positive_word = re.search(r'\bsuccess(?:ful(?:ly)?)?\b(?!\s*[=:])|\bуспех\b', low)
-            if "\u2705" in line or positive_count or positive_word:
-                successes += 1
-                last_success = line[:120]
-                latest_result = 'success'
-        return {
-            "errors": errors, "warnings": warnings, "successes": successes,
-            "last_error": last_error, "last_success": last_success,
-            "latest_result": latest_result,
-        }
-
-    def _build_health(
-        self,
-        worker_running: bool,
-        telegram_running: bool,
-        telegram_ready: bool,
-        message_pool: dict[str, Any],
-        profiles: list,
-        state: dict[str, Any],
-        preflight: dict[str, Any],
-        browser_profile: dict[str, Any] | None = None,
-        worker_schedule: dict[str, Any] | None = None,
-        chrome_profiles: list[dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
-        issues: list[dict[str, Any]] = []
-        recommendations: list[str] = []
-        signals: list[dict[str, Any]] = []
-
-        def add_issue(severity: str, title: str, details: str, recommendation: str | None = None) -> None:
-            issues.append({"severity": severity, "title": title, "details": details})
-            if recommendation and recommendation not in recommendations:
-                recommendations.append(recommendation)
-
-        def add_signal(key: str, label: str, state_label: str, severity: str, details: str) -> None:
-            signals.append({
-                "key": key,
-                "label": label,
-                "state": state_label,
-                "severity": severity,
-                "details": details,
-            })
-
-        worker_schedule = worker_schedule or {}
-        automatic = schedule_enabled(worker_schedule)
-        browser_profile = browser_profile or {}
-
-        # Scores are normalized per category. Optional services should not make
-        # the app look broken when the core worker/profile path is healthy.
-        runtime_score = 100
-        config_score = 100
-        content_score = 100
-        control_score = 100
-
-        session_invalid = bool(browser_profile.get('session_import_required')) or (browser_profile.get('session_validation') or {}).get('valid') is False
-        if session_invalid and not worker_running:
-            add_signal("worker", "Worker", "Нужен вход", "warning", "Запуски остановлены до подтверждения новой сессии.")
-        elif worker_running:
-            add_signal("worker", "Worker", "Запущен", "ok", "Worker сейчас выполняется.")
-        elif automatic is None or (automatic and worker_schedule.get("next_run_stale")):
-            add_signal("worker", "Отправка", "Не запущена", "info", "Проверьте состояние расписания.")
-        elif automatic:
-            add_signal("worker", "Worker", "Ожидает", "ok", "Worker остановлен сейчас, но запустится по расписанию.")
-        else:
-            runtime_score -= 10
-            add_signal("worker", "Worker", "Ручной запуск", "info", "Worker не запущен и автозапуск не включён.")
-
-        if state.get("paused"):
-            runtime_score -= 25
-            add_signal("pause", "Пауза", "Включена", "warning", "Рабочий цикл остановлен флагом paused.")
-            add_issue("warning", "Бот поставлен на паузу",
-                      "Рабочий цикл остановлен. Нажми «Пауза» ещё раз, чтобы продолжить.",
-                      "Сними паузу, если worker должен выполнять задания.")
-        elif state.get("dry_run"):
-            runtime_score -= 8
-            add_signal("mode", "Режим", "DRY RUN", "warning", "Прогон не должен выполнять реальные действия.")
-            add_issue("warning", "Включён DRY RUN",
-                      "Worker будет работать в тестовом режиме без реальных действий.",
-                      "Выключи DRY RUN перед рабочим прогоном.")
-        else:
-            add_signal("mode", "Режим", "LIVE", "ok", "Реальный режим выполнения включён.")
-
-        critical_preflight = 0
-        warning_preflight = 0
-        for item in list(preflight.get("issues") or []):
-            lvl = item.get("level", "")
-            if lvl == "critical":
-                critical_preflight += 1
-                config_score -= 35
-                add_issue("critical", item.get("title", ""), item.get("details", ""),
-                          f"{item.get('title')}: {item.get('details')}")
-            elif lvl == "warning":
-                warning_preflight += 1
-                config_score -= 15
-                add_issue("warning", item.get("title", ""), item.get("details", ""))
-        if critical_preflight:
-            add_signal("environment", "Окружение", "Блокер", "critical",
-                       f"Критичных проблем preflight: {critical_preflight}.")
-        elif warning_preflight:
-            add_signal("environment", "Окружение", "Предупреждение", "warning",
-                       f"Предупреждений preflight: {warning_preflight}.")
-        else:
-            add_signal("environment", "Окружение", "Готово", "ok", "Зависимости и основные файлы на месте.")
-
-        msg_count = int(message_pool.get("unique_count") or message_pool.get("count") or 0)
-        if msg_count == 0:
-            content_score -= 50
-            add_signal("messages", "Сообщения", "Пусто", "critical", "В пуле нет сообщений.")
-            add_issue("critical", "Пул сообщений пуст",
-                      "Добавь хотя бы одно сообщение во вкладке «Сообщения».",
-                      "Добавь сообщения в message_pool.txt.")
-        elif msg_count < 5:
-            content_score -= 15
-            add_signal("messages", "Сообщения", "Мало", "warning", f"Найдено {msg_count} сообщений.")
-            add_issue("warning", "Мало сообщений в пуле",
-                      f"Найдено {msg_count} сообщений. Рекомендуется минимум 5.")
-        else:
-            add_signal("messages", "Сообщения", "Готово", "ok", f"Уникальных сообщений: {msg_count}.")
-
-        if not profiles:
-            content_score -= 30
-            add_issue("warning", "Нет профилей",
-                      "Создай хотя бы один профиль браузера в папке profiles.",
-                      "Создай или импортируй профиль бота.")
-
-        if browser_profile:
-            if browser_profile.get('manual_login_pending'):
-                content_score -= 60
-                add_signal('browser', 'Авторизация', 'Ручной вход', 'critical', 'Worker остановлен до проверки ручного входа.')
-                add_issue('critical', 'Ручной вход не завершён',
-                          'Закройте отдельное окно Chrome после входа в TikTok.',
-                          'В разделе «Браузер» нажмите «Проверить вход».')
-            elif session_invalid:
-                content_score -= 60
-                add_signal("browser", "Авторизация", "Нужен вход", "critical", "Последняя проверка не подтвердила сессию TikTok.")
-                add_issue("critical", "Авторизация TikTok не подтверждена",
-                          "Файл cookies не доказывает действующий вход. Повторные попытки worker остановлены.",
-                          "В разделе «Браузер» откройте отдельный Chrome для входа и выполните проверку.")
-            elif browser_profile.get("needs_recovery"):
-                content_score -= 60
-                add_signal("browser", "Авторизация", "Сломана", "critical",
-                           "Старый профиль Chromium не читается после переустановки Windows.")
-                add_issue("critical", "Профиль браузера не читается после переустановки Windows",
-                          "Windows не может расшифровать старый Chrome/Chromium профиль. Импортируй свежий профиль из Google Chrome.",
-                          "Импортируй профиль из Google Chrome во вкладке «Браузер».")
-            elif not browser_profile.get("exists") or not browser_profile.get("default_profile_exists"):
-                content_score -= 35
-                add_signal("browser", "Авторизация", "Нет профиля", "warning",
-                           "У worker нет готового browser/user_data.")
-                add_issue("warning", "Chromium-профиль бота пуст",
-                          "У worker нет готового browser/user_data. Импортируй профиль из Chrome или пройди авторизацию.",
-                          "Импортируй TikTok session из Google Chrome или войди в TikTok вручную.")
-            elif not browser_profile.get("cookies_exists"):
-                content_score -= 20
-                add_signal("browser", "Авторизация", "Cookies нет", "warning",
-                           "Профиль есть, но cookies не найдены.")
-                add_issue("warning", "Cookies не найдены",
-                          "В Chromium-профиле нет Cookies DB; авторизация TikTok может отсутствовать.",
-                          "Импортируй TikTok session из Google Chrome.")
-            if int(browser_profile.get("auth_backoff_left") or 0) > 0:
-                content_score -= 25
-                add_signal("auth_backoff", "Auth backoff", "Активен", "warning",
-                           f"Осталось примерно {int(browser_profile.get('auth_backoff_left') or 0) // 60} мин.")
-                add_issue("warning", "TikTok auth временно заблокирован",
-                          f"Осталось примерно {int(browser_profile.get('auth_backoff_left') or 0) // 60} мин. Пауза снимается после подтверждения действующей сессии.",
-                          "Если в обычном Chrome вход есть, импортируй TikTok session.")
-            elif (
-                browser_profile.get("exists")
-                and browser_profile.get("default_profile_exists")
-                and browser_profile.get("cookies_exists")
-                and not browser_profile.get("needs_recovery")
-                and not session_invalid
-                and not browser_profile.get('manual_login_pending')
-            ):
-                validation = browser_profile.get('session_validation') or {}
-                if validation.get('valid') is True:
-                    add_signal("browser", "Авторизация", "Проверена ранее", "ok", "Последняя проверка входа успешна. Это не гарантирует, что TikTok не завершил сессию позже.")
-                else:
-                    add_signal("browser", "Авторизация", "Не проверена", "info", "Cookies сохранены; результат проверки входа ещё не записан. Это не означает потерю авторизации.")
-            if browser_profile.get("exists") and (
-                not browser_profile.get("local_state_exists", True)
-                or not browser_profile.get("preferences_exists")
-            ):
-                add_signal("profile_metadata", "Файлы профиля", "Не все найдены", "info",
-                           "Диагностика не нашла часть служебных файлов. Это не подтверждает отказ входа; работающий профиль переносить заново не нужно.")
-        if chrome_profiles is not None and not chrome_profiles:
-            add_signal("chrome", "Chrome import", "Недоступен", "info",
-                       "Профили Google Chrome не найдены.")
-
-        if not telegram_ready:
-            add_signal("telegram", "Telegram", "Не настроен", "info",
-                       "Удалённое управление через Telegram недоступно.")
-            add_issue("info", "Telegram control не настроен",
-                      "Заполни token и chat_id в control/telegram_bot_v2.json.",
-                      "Настрой Telegram control, если нужно удалённое управление.")
-        elif telegram_running:
-            add_signal("telegram", "Telegram", "Запущен", "ok", "Control bot работает.")
-        else:
-            add_signal("telegram", "Telegram", "Готов", "info",
-                       "Настроен, но сейчас не запущен. Это опциональный канал управления и не влияет на готовность worker.")
-
-        if state.get("stop_requested"):
-            control_score -= 30
-            add_signal("stop_requested", "Stop flag", "Активен", "warning",
-                       "Флаг stop_requested остановит рабочий цикл.")
-            add_issue("warning", "Установлен stop_requested",
-                      "Флаг остановки активен. Сбрось его кнопкой «Сброс флагов».",
-                      "Сбрось runtime-флаги.")
-
-        if worker_schedule and automatic is False:
-            control_score -= 15
-            details = "Задачи Windows отключены." if worker_schedule.get("installed") else "Расписание не установлено."
-            add_signal("schedule", "Автозапуск", "Выключен", "info", details)
-            add_issue("info", "Автозапуск выключен", details, "Настроить расписание можно в разделе «Управление».")
-        elif worker_schedule and automatic is None:
-            control_score -= 15
-            details = str(worker_schedule.get("error") or "Нет данных от планировщика Windows.")
-            add_signal("schedule", "Автозапуск", "Нет данных", "warning", details)
-            add_issue("warning", "Не удалось проверить автозапуск", details)
-        elif worker_schedule and worker_schedule.get("installed") and worker_schedule.get("next_run_stale"):
-            control_score -= 20
-            next_run = worker_schedule.get("next_run_time") or "unknown"
-            add_signal(
-                "schedule",
-                "Автозапуск",
-                "Просрочен",
-                "warning",
-                f"Windows вернул дату запуска в прошлом: {next_run}.",
-            )
-            add_issue(
-                "warning",
-                "Расписание worker просрочено",
-                f"Windows Task Scheduler вернул NextRunTime в прошлом: {next_run}. Нужно пересохранить автозапуск.",
-                "Откройте «Управление» и нажмите «Сохранить расписание».",
-            )
-        elif worker_schedule and worker_schedule.get("installed"):
-            next_run = worker_schedule.get("next_run_time") or "по расписанию"
-            add_signal("schedule", "Автозапуск", "Включён", "ok",
-                       f"Следующий запуск: {next_run}.")
-
-        log_summary_worker   = self._log_summary(self.worker_stdout_path)
-        log_summary_telegram = self._log_summary(self.telegram_log_path)
-        log_summary_launcher = self._log_summary(self.launcher_log_path)
-        recent_success = (log_summary_worker.get("last_success") or
-                          log_summary_launcher.get("last_success"))
-        recent_error   = (log_summary_worker.get("last_error") or
-                          log_summary_launcher.get("last_error"))
-
-        if log_summary_worker.get("errors", 0) > 5:
-            runtime_score -= 10
-            add_signal("logs", "Логи", "Есть ошибки", "warning",
-                       f"{log_summary_worker['errors']} ошибок за последние 200 строк.")
-            add_issue("warning", "Много ошибок в worker-логе",
-                      f"{log_summary_worker['errors']} ошибок за последние 200 строк.")
-        elif recent_error and log_summary_worker.get('latest_result') == 'error':
-            add_signal("logs", "Логи", "Последняя запись ошибка", "warning", recent_error[-160:])
-        elif recent_success:
-            add_signal("logs", "Логи", "Есть успех", "ok", recent_success[-160:])
-        elif recent_error:
-            add_signal("logs", "Логи", "Есть ошибка", "warning", recent_error[-160:])
-        else:
-            add_signal("logs", "Логи", "Нет данных", "info", "Свежих успешных событий пока нет.")
-
-        runtime_score = max(0, min(100, runtime_score))
-        config_score = max(0, min(100, config_score))
-        content_score = max(0, min(100, content_score))
-        control_score = max(0, min(100, control_score))
-        total = round((runtime_score + config_score + content_score + control_score) / 4)
-
-        has_critical = any(item.get("severity") == "critical" for item in issues)
-        has_warning = any(item.get("severity") == "warning" for item in issues)
-        if has_critical:
-            total = min(total, 64)
-        if has_critical or total < 65:
-            status = "critical"
-            label = "Есть блокер"
-            first = next((item for item in issues if item.get("severity") == "critical"), None)
-            summary = (first.get("title") if first else "Нужно проверить критичные сигналы.")
-        elif has_warning or total < 85:
-            status = "warning"
-            label = "Нужно внимание"
-            first = next((item for item in issues if item.get("severity") == "warning"), None)
-            summary = (first.get("title") if first else "Есть предупреждения, но блокеров не найдено.")
-        else:
-            status = "ok"
-            label = "Готово к работе"
-            summary = "Локальные проверки пройдены. Статус входа основан на последней проверке, без обращения к TikTok."
-
-        return {
-            "score": total,
-            "status": status,
-            "label": label,
-            "summary": summary,
-            "issues": issues,
-            "recommendations": recommendations,
-            "signals": signals,
-            "recent_success": recent_success,
-            "recent_error": recent_error,
-            "breakdown": {
-                "runtime": runtime_score,
-                "config":  config_score,
-                "content": content_score,
-                "control": control_score,
-            },
-            "log_summary": {
-                "worker":   log_summary_worker,
-                "telegram": log_summary_telegram,
-                "launcher": log_summary_launcher,
-            },
-        }
-
-    def _build_file_details(self) -> list[dict[str, Any]]:
-        """Structured list of all project files for the Files tab."""
-        run = self.get_current_run_snapshot()
-        run_history_path = Path(str(run.get("artifacts_dir"))) / "run_history.jsonl"
-        entries: list[tuple[str, Path]] = [
-            ("main_script",      self.main_script_path),
-            ("telegram_script",  self.telegram_script_path),
-            ("message_pool",     self.message_pool_path),
-            ("control_state",    self.control_state_path),
-            ("profiles",         self.profiles_path),
-            ("telegram_config",  self.telegram_config_path),
-            ("run_state",        Path(str(run.get("run_state_path")))),
-            ("run_summary",      Path(str(run.get("run_summary_path")))),
-            ("run_history",      run_history_path),
-            ("worker_stdout",    self.worker_stdout_path),
-            ("launcher_log",     self.launcher_log_path),
-            ("telegram_log",     self.telegram_log_path),
-            ("log",              self.log_path),
-        ]
-        result = []
-        json_kinds = {"control_state", "profiles", "telegram_config", "run_state", "run_summary"}
-        for kind, file_path in entries:
-            exists = file_path.exists()
-            stat = file_path.stat() if exists else None
-            item = {
-                "kind":        kind,
-                "path":        str(file_path),
-                "exists":      exists,
-                "size":        stat.st_size if stat else 0,
-                "modified_at": stat.st_mtime if stat else None,
-            }
-            if kind in json_kinds:
-                check = self._safe_json_check(file_path)
-                item.update({
-                    "kind": "json",
-                    "file_kind": kind,
-                    "status": check.get("label"),
-                    "meaning": check.get("explanation"),
-                    "valid": check.get("valid", False),
-                    "json_kind": check.get("kind"),
-                })
-            else:
-                item.update({
-                    "status": "OK" if exists else "Файл не найден",
-                    "meaning": "Файл доступен для чтения." if exists else "Файл отсутствует в проекте.",
-                })
-            result.append(item)
-        return result
+        return safe_json_check(path)
 
     def diagnostics(self) -> dict[str, Any]:
-        validation = self.validate_project()
-        profiles = self.get_profiles()
-        worker = self.get_worker_status()
-        telegram_status = self.get_telegram_bot_status()
-        state = self.get_control_state()
-        message_pool = self.get_message_pool_stats()
-        telegram_ready, telegram_reason = self.telegram_bot_ready()
-        run = self.get_current_run_snapshot()
-        history_snapshot = self.get_run_history_snapshot(str(state.get("active_profile") or "") or None)
-        run_history = history_snapshot['items']
-        worker_lifecycle = self.worker_lifecycle_summary(str(state.get("active_profile") or "") or None, limit=12)
-        queue = self.queue_snapshot(str(state.get("active_profile") or "") or None)
-        dependencies = self.dependency_report()
-        preflight = self.runtime_preflight(dependencies)
-        browser_profile = self.browser_profile_summary(str(state.get("active_profile") or "") or None)
-        try:
-            chrome_profiles = self.list_google_chrome_profiles()
-        except Exception as exc:  # noqa: BLE001
-            chrome_profiles = []
-            chrome_profiles_error = str(exc)
-        else:
-            chrome_profiles_error = ""
-        worker_schedule = self.get_worker_schedule_status_cached()
-        files = {
-            "main_script": self.main_script_path.exists(),
-            "telegram_script": self.telegram_script_path.exists(),
-            "message_pool": self.message_pool_path.exists(),
-            "control_state": self.control_state_path.exists(),
-            "profiles": self.profiles_path.exists(),
-            "telegram_config": self.telegram_config_path.exists(),
-            **{name: path.exists() for name, path in self.log_files().items()},
-        }
-        health = self._build_health(
-            worker_running=worker.running,
-            telegram_running=telegram_status.running,
-            telegram_ready=telegram_ready,
-            message_pool=message_pool,
-            profiles=profiles,
-            state=state,
-            preflight=preflight,
-            browser_profile=browser_profile,
-            worker_schedule=worker_schedule,
-            chrome_profiles=chrome_profiles,
-        )
-        return {
-            "app": self.app_metadata(),
-            "base_dir": str(self.base_dir),
-            "telegram_ready": telegram_ready,
-            "telegram_ready_reason": telegram_reason,
-            "validation": validation,
-            "worker": {
-                "running": worker.running,
-                "pid": worker.pid,
-                "started_at": worker.started_at,
-                "command": worker.command,
-            },
-            "telegram_bot": {
-                "running": telegram_status.running,
-                "pid": telegram_status.pid,
-                "started_at": telegram_status.started_at,
-                "command": telegram_status.command,
-            },
-            "files": files,
-            "locks": {"telegram_lock": self._read_pid_file(self.telegram_lock_path)},
-            "json_checks": [
-                self._safe_json_check(self.control_state_path),
-                self._safe_json_check(self.profiles_path),
-                self._safe_json_check(self.telegram_config_path),
-            ],
-            "dependencies": dependencies,
-            "preflight": preflight,
-            "browser_profile": browser_profile,
-            "chrome_profiles": {
-                "total": len(chrome_profiles),
-                "items": chrome_profiles,
-                "error": chrome_profiles_error,
-            },
-            "profile_login_confirmed": {profile.key: self.profile_login_confirmed(profile.key) for profile in profiles},
-            "worker_schedule": worker_schedule,
-            "worker_queue": self.worker_queue().snapshot(),
-            "profiles": {
-                "revision": self._profile_list_revision(profiles, state),
-                "total": len(profiles),
-                "enabled": sum(1 for profile in profiles if profile.enabled),
-                "active": sum(1 for profile in profiles if profile.active),
-                "items": [
-                    {
-                        "index": index,
-                        "key": profile.key,
-                        "label": profile.label,
-                        "enabled": profile.enabled,
-                        "active": profile.active,
-                        "launch_revision": self._desktop_launch_revision(profile, state),
-                        "duplicate_targets": profile.raw.get('duplicate_targets', False),
-                        "supports_enabled": bool(profile.raw.get("supports_enabled")),
-                        "target_count": profile.raw.get("target_count", 0),
-                        "targets": [
-                            {
-                                "name": str(target.get("name") or target.get("url") or ""),
-                                "url": target.get("url"),
-                                "state": self.get_target_state(
-                                    str(target.get("name") or target.get("url") or ""),
-                                    profile.key,
-                                ),
-                            }
-                            for target in list(profile.raw.get("targets") or [])
-                        ],
-                    }
-                    for index, profile in enumerate(profiles)
-                ],
-            },
-            "message_pool": message_pool,
-            "message_pool_details": message_pool,   # alias used by UI
-            "state": state,
-            "run": run,
-            "run_history": run_history,
-            "run_history_state": {key: value for key, value in history_snapshot.items() if key != 'items'},
-            "worker_lifecycle": worker_lifecycle,
-            "queue": queue,
-            "performance": self.performance_summary(str(state.get("active_profile") or "") or None),
-            "file_details": self._build_file_details(),
-            "health": health,
-            "health_score": health.get("score", 0),
-            "issues": list(health.get("issues") or []),
-            "recommendations": list(health.get("recommendations") or []),
-            "recent_log": self.tail_file(self.log_path),
-            "recent_worker_stdout": self.tail_file(self.worker_stdout_path),
-            "recent_launcher_log": self.tail_file(self.launcher_log_path),
-            "recent_telegram_log": self.tail_file(self.telegram_log_path),
-        }
+        return DesktopDiagnostics(self).collect()

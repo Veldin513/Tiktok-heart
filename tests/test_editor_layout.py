@@ -38,7 +38,7 @@ def test_target_drafts_are_private_to_the_selected_profile(editor_page):
 def test_unchanged_profile_cannot_replace_shared_text_or_cancel_a_queued_job(editor_page):
     page, _ = editor_page
     page.route('**/api/profile-messages?profile_key=beta*', lambda r: r.fulfill(json={
-        'ok': True, 'data': {'source': 'shared', 'text': 'Общий текст', 'revision': 'v1'}}))
+        'ok': True, 'data': {'source': 'shared', 'text': 'Общий текст', 'revision': 'v1', 'profile_key': 'beta'}}))
     page.click('[data-view="messages"]')
     page.select_option('#message-scope', 'beta')
     page.locator('#message-editor:enabled').wait_for()
@@ -66,6 +66,57 @@ def test_draft_stats_match_saved_stats_and_stay_with_editor(editor_page, tmp_pat
     diag['message_pool_details'] = {'sample': ['Different list']}
     page.evaluate('refresh({ full: true })')
     assert page.locator('#message-sample').inner_text() == page.input_value('#message-editor') == 'Shared text'
+
+
+@pytest.mark.parametrize('change', ['refresh', 'server', 'dialog'])
+def test_external_streak_change_requires_fresh_confirmation(editor_page, change):
+    page, diag = editor_page
+    page.set_default_timeout(3500)
+    page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
+    target = {'name': 'demo', 'url': '@demo', 'state': {'streak_count': 5, 'ready': True}}
+    diag['profiles']['items'][0].update(targets=[target], target_count=1)
+    sent = []
+
+    def save(route):
+        data = route.request.post_data_json
+        sent.append(data)
+        if data['expected_streak'] != target['state']['streak_count']:
+            route.fulfill(json={'ok': False, 'error': 'Серия уже изменилась.'})
+            return
+        target['state']['streak_count'] = data['value']
+        route.fulfill(json={'ok': True, 'data': {'value': data['value']}})
+
+    page.route('**/api/target-action', save)
+    page.evaluate('refresh({full:true})')
+    page.click('[data-view="profiles"]')
+    field = page.locator('[data-streak-input]')
+    button = page.locator('[data-target-action="set_streak"]')
+    field.fill('12')
+    target['state']['streak_count'] = 7
+    if change == 'server':
+        button.click()
+        page.wait_for_function('document.querySelector("[data-streak-input]").defaultValue === "7"')
+        assert sent.pop()['expected_streak'] == 5
+    else:
+        page.evaluate('refresh({full:true})')
+    assert field.input_value() == '12' and '7' in page.inner_text('.streak-draft')
+    button.click()
+    dialog = page.locator('#confirm-dialog')
+    dialog.wait_for()
+    assert '7' in dialog.inner_text() and '12' in dialog.inner_text()
+    if change == 'dialog':
+        target['state']['streak_count'] = 9
+        page.evaluate('refresh({full:true})')
+        page.click('#confirm-accept')
+    else:
+        page.keyboard.press('Escape')
+    page.wait_for_function('!document.querySelector("[data-target-action=set_streak]").disabled')
+    assert not sent and field.input_value() == '12'
+    button.click()
+    page.click('#confirm-accept')
+    page.wait_for_function('document.querySelector(".streak-draft").hidden')
+    assert len(sent) == 1 and sent[0]['expected_streak'] == (9 if change == 'dialog' else 7)
+    assert target['state']['streak_count'] == 12
 
 
 @pytest.mark.parametrize('draft', ['5', '7'])
