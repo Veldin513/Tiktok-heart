@@ -34,3 +34,10 @@ ignore = [
 
 [tool.ruff.lint.isort]
 known-first-party = ["yara_app", "scripts", "app_shell"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = [
+  ".git", ".pytest_cache", "__pycache__", "backups",
+  "profiles", "release", "src-tauri/target", "node_modules",
+]

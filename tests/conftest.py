@@ -5,6 +5,8 @@ import shutil
 import tempfile
 from pathlib import Path
 
+pytest_plugins = ['tests.support.desktop']
+
 _TEST_RUNTIME = Path(tempfile.mkdtemp(prefix="yara_pytest_"))
 os.environ["YARA_BASE_DIR"] = str(_TEST_RUNTIME)
 os.environ["TG_DISABLE_NOTIFICATIONS"] = "1"

@@ -17,7 +17,12 @@ from yara_app.scheduler import schedule_enabled
 from yara_app.telegram_errors import polling_issue
 
 if TYPE_CHECKING:
-    from yara_app.project_adapter import ProjectAdapter
+    from yara_app.project_adapter import ProjectAdapter, WorkerStatus
+
+
+def process_summary(status: WorkerStatus) -> dict[str, Any]:
+    """The live and full desktop snapshots expose the same process fields."""
+    return {"running": status.running, "pid": status.pid, "started_at": status.started_at, "command": status.command}
 
 
 def read_log_tail(path: Path, lines: int) -> list[str]:
@@ -516,18 +521,10 @@ class DesktopDiagnostics:
             "telegram_ready": telegram_ready,
             "telegram_ready_reason": telegram_reason,
             "validation": validation,
-            "worker": {
-                "running": worker.running,
-                "pid": worker.pid,
-                "started_at": worker.started_at,
-                "command": worker.command,
-            },
+            "worker": process_summary(worker),
             "telegram_bot": {
                 "issue": telegram_issue,
-                "running": telegram_status.running,
-                "pid": telegram_status.pid,
-                "started_at": telegram_status.started_at,
-                "command": telegram_status.command,
+                **process_summary(telegram_status),
             },
             "files": files,
             "locks": {"telegram_lock": adapter._read_pid_file(adapter.telegram_lock_path)},

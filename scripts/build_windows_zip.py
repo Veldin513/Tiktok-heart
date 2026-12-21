@@ -13,8 +13,7 @@ from scripts.build_update_manifest import PLATFORM_FILES, RUNTIME_SCRIPTS, build
 from yara_app import source_updates as updates
 
 SHELL = 'src-tauri/target/release/yara-control.exe'
-DOCS = ('README.md', 'INSTALL.md', 'CHANGELOG.md', 'LICENSE', 'SECURITY.md',
-        'docs/CHROME_SESSION_IMPORT.md', 'docs/CODE_REVIEW_2026-10-25.md')
+DOCS = ('README.md', 'INSTALL.md', 'CHANGELOG.md', 'LICENSE')
 LAUNCHERS = RUNTIME_SCRIPTS + PLATFORM_FILES
 
 

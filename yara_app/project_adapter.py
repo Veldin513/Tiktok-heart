@@ -23,7 +23,7 @@ from urllib.parse import urlparse
 
 from yara_app.backups import BackupService
 from yara_app.delivery import guard_deadline, read_send_guard, send_guard_seconds
-from yara_app.desktop_diagnostics import DesktopDiagnostics, read_log_tail, safe_json_check
+from yara_app.desktop_diagnostics import DesktopDiagnostics, process_summary, read_log_tail, safe_json_check
 from yara_app.fileio import atomic_write_text, file_lock, missing_file, read_json, read_text
 from yara_app.journal_writer import append_event, login_action, rotate_if_full
 from yara_app.native_login import (
@@ -43,8 +43,11 @@ from yara_app.profile_settings import (
     effective_messages,
     legacy_profile_mapping,
     message_lines,
+    message_pool_payload,
+    message_pool_stats,
     messages_revision,
     profile_handle,
+    profile_message_snapshot,
     profile_record,
     recovery_defaults,
     shared_message_lines,
@@ -2145,34 +2148,6 @@ class ProjectAdapter:
                     return self._toggle_profile_locked(index)
         raise ValueError(f"Unknown profile: {key}")
 
-    def _message_pool_stats_from_text(self, raw: str, *, exists: bool = True) -> dict[str, Any]:
-        all_lines = str(raw or "").splitlines()
-        raw_lines = len(all_lines)
-        blank_lines = sum(1 for ln in all_lines if not ln.strip())
-        comment_lines = sum(1 for ln in all_lines if ln.strip().startswith("#"))
-        messages = [ln.strip() for ln in all_lines if ln.strip() and not ln.strip().startswith("#")]
-        seen: set[str] = set()
-        unique: list[str] = []
-        for item in messages:
-            if item not in seen:
-                seen.add(item)
-                unique.append(item)
-        lengths = [len(m) for m in unique]
-        return {
-            "exists": exists,
-            "count": len(unique),
-            "unique_count": len(unique),
-            "raw_lines": raw_lines,
-            "usable_count": len(messages),
-            "duplicates": len(messages) - len(unique),
-            "duplicate_count": len(messages) - len(unique),
-            "blank_lines": blank_lines,
-            "comment_lines": comment_lines,
-            "max_length": max(lengths) if lengths else 0,
-            "avg_length": round(sum(lengths) / len(lengths)) if lengths else 0,
-            "sample": unique[:8],
-        }
-
     def _message_pool_version(self) -> tuple[int, int, int] | None:
         try:
             info = self.message_pool_path.stat()
@@ -2183,28 +2158,14 @@ class ProjectAdapter:
     def get_message_pool_stats(self) -> dict[str, Any]:
         version = self._message_pool_version()
         if version is None:
-            return self._message_pool_stats_from_text("", exists=False)
+            return message_pool_stats("", exists=False)
         raw = self.get_message_pool_text()
-        stats = self._message_pool_stats_from_text(raw, exists=True)
+        stats = message_pool_stats(raw, exists=True)
         self._shared_message_count = (version, stats['count'])
         return stats
 
     def normalize_message_pool_text(self, text: str) -> str:
-        normalized = str(text or "").replace("\r\n", "\n")
-        lines = normalized.split("\n")
-        cleaned: list[str] = []
-        seen: set[str] = set()
-        for line in lines:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if stripped.startswith("#"):
-                cleaned.append(stripped)
-                continue
-            if stripped not in seen:
-                seen.add(stripped)
-                cleaned.append(stripped)
-        return "\n".join(cleaned) + ("\n" if cleaned else "")
+        return message_pool_payload(str(text or ''), normalize=True)
 
     def get_message_pool_text(self) -> str:
         try:
@@ -2215,27 +2176,23 @@ class ProjectAdapter:
     def get_message_pool_snapshot(self) -> dict[str, Any]:
         # Сохраняем в версии также комментарии, пустые строки и дубликаты.
         text = self.get_message_pool_text()
-        return {'text': text, 'stats': self._message_pool_stats_from_text(text),
+        return {'text': text, 'stats': message_pool_stats(text),
                 'revision': messages_revision('pool', [text])}
 
     def save_message_pool_text_raw(self, text: str, *, expected_revision: str | None = None,
                                    backup: bool = False) -> dict[str, Any]:
-        payload = str(text or "").removeprefix('\ufeff').replace("\r\n", "\n")
-        if payload and not payload.endswith("\n"):
-            payload += "\n"
+        payload = message_pool_payload(str(text or ''))
         with file_lock(self.control_dir / 'worker_launch'), file_lock(self.message_pool_path):
             if self.get_worker_status().running:
                 raise WorkerBusyError('Дождитесь окончания отправки или проверки, затем сохраните общий текст.')
-            if expected_revision is not None or backup:
-                previous = self.get_message_pool_text()
-                if expected_revision is not None and expected_revision != messages_revision('pool', [previous]):
-                    raise ValueError('Общий текст уже изменён. Сохраните копию черновика и заново откройте общий набор.')
-                if previous == payload and not missing_file(self.message_pool_path):
-                    return {**self._message_pool_stats_from_text(payload), 'revision': messages_revision('pool', [payload])}
+            previous = self.get_message_pool_text() if expected_revision is not None or backup else None
+            if expected_revision is not None and expected_revision != messages_revision('pool', [previous]):
+                raise ValueError('Общий текст уже изменён. Сохраните копию черновика и заново откройте общий набор.')
+            if previous != payload or missing_file(self.message_pool_path):
                 if backup:
                     self.create_message_pool_backup(previous)
-            atomic_write_text(self.message_pool_path, payload)
-        return {**self._message_pool_stats_from_text(payload), 'revision': messages_revision('pool', [payload])}
+                atomic_write_text(self.message_pool_path, payload)
+        return {**message_pool_stats(payload), 'revision': messages_revision('pool', [payload])}
 
     def create_message_pool_backup(self, text: str | None = None) -> Path:
         backup_dir = self.base_dir / "backups" / "message_pool"
@@ -2260,12 +2217,7 @@ class ProjectAdapter:
     def get_profile_messages(self, profile_key: str) -> dict[str, Any]:
         record = profile_record(self._read_json(self.profiles_path, {}), profile_key)
         source, values = effective_messages(record, self.get_message_pool_text)
-        return self._message_snapshot(profile_key, source, values)
-
-    @staticmethod
-    def _message_snapshot(profile_key, source, values):
-        return {'profile_key': profile_key, 'source': source, 'text': '\n'.join(values),
-                'count': len(values), 'revision': messages_revision(source, values)}
+        return profile_message_snapshot(profile_key, source, values)
 
     def save_profile_messages(self, profile_key: str, text: str = '', *, use_shared: bool = False,
                               expected_revision: str | None = None,
@@ -2302,7 +2254,7 @@ class ProjectAdapter:
                 settings['messages'] = values
             record['message_settings'] = settings
             self._write_json(self.profiles_path, payload)
-            return {**self._message_snapshot(profile_key, settings['source'], values),
+            return {**profile_message_snapshot(profile_key, settings['source'], values),
                     **self._cancel_after_profile_edit(profile_key)}
 
     def _cancel_after_profile_edit(self, profile_key: str) -> dict[str, Any]:
@@ -2699,35 +2651,16 @@ class ProjectAdapter:
             raise RuntimeError("Планировщик worker поддерживается только в Windows.")
         if not script_path.exists():
             raise FileNotFoundError(f"PowerShell script not found: {script_path}")
-        cmd = [
-            "powershell.exe",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(script_path),
-            *(args or []),
-        ]
-        result = run_bounded(
-            cmd,
-            cwd=str(self.base_dir),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            **self._windows_subprocess_kwargs(hide_window=True),
-        )
-        if result.returncode != 0:
-            output = "\n".join(part.strip() for part in (result.stdout, result.stderr) if part and part.strip())
-            raise RuntimeError(output or f"PowerShell exited with code {result.returncode}")
-        return result
+        return self._run_powershell("-File", str(script_path), args)
 
     def _run_powershell_command(self, command: str, args: list[str] | None = None) -> subprocess.CompletedProcess:
         if os.name != "nt":
             raise RuntimeError("PowerShell command is available only on Windows.")
+        return self._run_powershell("-Command", command, args)
+
+    def _run_powershell(self, mode: str, target: str, args: list[str] | None) -> subprocess.CompletedProcess:
         result = run_bounded(
-            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command, *(args or [])],
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", mode, target, *(args or [])],
             cwd=str(self.base_dir),
             capture_output=True,
             text=True,
@@ -2805,13 +2738,6 @@ class ProjectAdapter:
         except Exception:
             return None
         return value if value > 0 else None
-
-    def _write_pid_file(self, path: Path, pid: int) -> None:
-        if not isinstance(pid, int) or pid <= 0:
-            return
-        payload = {"pid": pid, "updated_at": time.time()}
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def _clear_pid_file(self, path: Path) -> None:
         try:
@@ -3599,18 +3525,10 @@ class ProjectAdapter:
             "base_dir": str(self.base_dir),
             "telegram_ready": telegram_ready,
             "telegram_ready_reason": telegram_reason,
-            "worker": {
-                "running": worker.running,
-                "pid": worker.pid,
-                "started_at": worker.started_at,
-                "command": worker.command,
-            },
+            "worker": process_summary(worker),
             "telegram_bot": {
                 "issue": polling_issue(self, telegram_status.pid if telegram_status.running else None),
-                "running": telegram_status.running,
-                "pid": telegram_status.pid,
-                "started_at": telegram_status.started_at,
-                "command": telegram_status.command,
+                **process_summary(telegram_status),
             },
             "state": state,
             "profiles": {

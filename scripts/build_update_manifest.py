@@ -35,7 +35,7 @@ _PATTERNS = (
     "yara_app/*.py", "yara_app/ttbot/*.py", *RUNTIME_SCRIPTS, "BUILD_INFO.json",
 )
 # Changing one of these requires a manual installation or a rebuilt Windows shell.
-PLATFORM_FILES = ("requirements.txt", "requirements-desktop.txt", "app_shell/web/app_icon.png", *WINDOWS_LAUNCHERS)
+PLATFORM_FILES = ("requirements.txt", "app_shell/web/app_icon.png", *WINDOWS_LAUNCHERS)
 _NATIVE_BUILD = (
     "src-tauri/src/*.rs", "src-tauri/build.rs", "src-tauri/Cargo.toml", "src-tauri/Cargo.lock",
     "src-tauri/tauri.conf.json", "src-tauri/icons/icon.ico", "src-tauri/icons/icon.png",

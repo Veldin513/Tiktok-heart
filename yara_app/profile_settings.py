@@ -5,6 +5,7 @@ import hashlib
 import json
 import time
 from collections.abc import Callable
+from typing import NamedTuple
 from urllib.parse import unquote, urlparse
 
 RECOVERY_NOTICE = 'Прежние настройки не найдены. Проверьте профиль расписания и режим перед снятием паузы.'
@@ -70,10 +71,65 @@ def profile_record(payload, key: str, *, update: bool = False) -> dict:
     raise ValueError('Профиль не найден. Обновите список профилей.')
 
 
+class _PoolRows(NamedTuple):
+    lines: list[str]
+    blank: int
+    comments: int
+    duplicates: int
+
+
+def _parse_pool(text: str, *, keep_comments: bool = False) -> _PoolRows:
+    """Preserve first occurrences in file order. Repeated comments are not duplicates."""
+    lines: list[str] = []
+    seen: set[str] = set()
+    blank = comments = duplicates = 0
+    for raw in text.lstrip('\ufeff').splitlines():
+        line = raw.strip()
+        if not line:
+            blank += 1
+        elif line.startswith('#'):
+            comments += 1
+            if keep_comments:
+                lines.append(line)
+        elif line in seen:
+            duplicates += 1
+        else:
+            seen.add(line)
+            lines.append(line)
+    return _PoolRows(lines, blank, comments, duplicates)
+
+
 def shared_message_lines(text: str) -> list[str]:
-    # Метка UTF-8 в начале файла не должна превращать комментарий в сообщение.
-    lines = (line.strip() for line in text.removeprefix('\ufeff').splitlines())
-    return list(dict.fromkeys(line for line in lines if line and not line.startswith('#')))
+    return _parse_pool(text).lines
+
+
+def message_pool_stats(text: str, *, exists: bool = True) -> dict:
+    rows = _parse_pool(text)
+    count = len(rows.lines)
+    usable = count + rows.duplicates
+    return {
+        'exists': exists,
+        'count': count,
+        'unique_count': count,
+        'raw_lines': usable + rows.blank + rows.comments,
+        'usable_count': usable,
+        'duplicates': rows.duplicates,
+        'duplicate_count': rows.duplicates,
+        'blank_lines': rows.blank,
+        'comment_lines': rows.comments,
+        'max_length': max(map(len, rows.lines), default=0),
+        'avg_length': round(sum(map(len, rows.lines)) / count) if count else 0,
+        'sample': rows.lines[:8],
+    }
+
+
+def message_pool_payload(text: str, *, normalize: bool = False) -> str:
+    """Match read_text's universal newlines before computing a saved revision."""
+    if normalize:
+        lines = _parse_pool(text, keep_comments=True).lines
+        return '\n'.join(lines) + ('\n' if lines else '')
+    text = text.lstrip('\ufeff').replace('\r\n', '\n').replace('\r', '\n')
+    return text + '\n' if text and not text.endswith('\n') else text
 
 
 def message_lines(text: str) -> list[str]:
@@ -100,3 +156,8 @@ def effective_messages(record: dict, read_shared: Callable[[], str] | None = Non
 
 def messages_revision(source: str, values: list[str]) -> str:
     return hashlib.sha256(json.dumps([source, values], ensure_ascii=False).encode('utf-8')).hexdigest()
+
+
+def profile_message_snapshot(key: str, source: str, values: list[str]) -> dict:
+    return {'profile_key': key, 'source': source, 'text': '\n'.join(values),
+            'count': len(values), 'revision': messages_revision(source, values)}

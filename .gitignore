@@ -53,6 +53,7 @@ control/*.lock
 *.msi
 *.exe
 release/
+/docs/designs/
 
 # Runtime control/state files
 /message_pool.txt

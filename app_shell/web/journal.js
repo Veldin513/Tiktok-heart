@@ -149,10 +149,10 @@ const journal = (() => {
     // Keep the all-profiles feed global. A scoped feed follows the profile
     // selected on the Runs or Events tab, even for identical run IDs.
     const key = select.value && (state.logProfile || select.value);
-    const signature = JSON.stringify(profiles.map(p => [p.key, p.label]));
+    const signature = profileOptionsSignature(profiles);
     if (select.dataset.options !== signature || select.value !== key) {
       names = distinctProfileNames(profiles);
-      select.replaceChildren(new Option("Все профили", ""), ...profileOptions(profiles));
+      select.replaceChildren(new Option("Все профили", ""), ...profileOptions(profiles, names));
       if (key && !names.has(key)) select.add(new Option("Профиль недоступен", key));
       select.value = key;
       select.dataset.options = signature;

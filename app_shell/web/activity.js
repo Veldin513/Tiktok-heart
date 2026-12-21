@@ -212,7 +212,7 @@ const activity = (() => {
     }
     const profiles = state.diagnostics?.profiles?.items || [];
     const valid = profiles.some(p => p.key === key);
-    const signature = JSON.stringify(profiles.map(p => [p.key, p.label]));
+    const signature = profileOptionsSignature(profiles);
     if (select.dataset.options !== signature || !valid) {
       select.replaceChildren(...profileOptions(profiles));
       select.dataset.options = signature;

@@ -570,108 +570,72 @@ class BackupService:
             ".gitattributes",
             ".gitignore",
             "BUILD_INFO.json",
+            "CHANGELOG.md",
             "UPDATE_MANIFEST.json",
             "LICENSE",
             "README.md",
             "INSTALL.md",
             "Install.bat",
-            "SECURITY.md",
             "recover_profiles.vbs",
+            "session_access.bat",
             "package.json",
             "package-lock.json",
             "pyproject.toml",
-            "pytest.ini",
             "requirements.txt",
-            "requirements-desktop.txt",
             "requirements-dev.txt",
             "start_app.bat",
             "start_app.vbs",
         }
-        included_roots = {"app_shell", "assets", "control", "docs", "scripts", "src-tauri", "tests", "yara_app"}
-        blocked_roots = {
-            ".git",
-            ".pytest_cache",
-            ".ruff_cache",
-            ".venv",
-            ".runtime",
-            "backups",
-            "logs",
-            "node_modules",
-            "profiles",
-            "release",
-            "src-tauri/target",
-            "src-tauri/gen",
+        # Only source formats belong in the public archive. Runtime artefacts
+        # can have changing suffixes (rotated logs, SQLite sidecars, etc.).
+        source_types = {
+            "app_shell": {".py", ".js", ".css", ".html", ".png"},
+            "control": set(),
+            "scripts": {".py", ".ps1", ".bat", ".vbs"},
+            "src-tauri": {".rs", ".ico", ".png"},
+            "tests": {".py"},
+            "yara_app": {".py"},
         }
-        blocked_names = {"__pycache__"}
-        blocked_suffixes = {
-            ".pyc",
-            ".pyo",
-            ".pyd",
-            ".log",
-            ".tmp",
-            ".bak",
-            ".zip",
-            ".7z",
-            ".rar",
-            ".msi",
-            ".exe",
-            ".db",
-            ".sqlite",
-            ".ldb",
-            ".pma",
+        build_files = {"scripts/windows/runtime.lock", "src-tauri/Cargo.lock",
+                       "src-tauri/Cargo.toml", "src-tauri/tauri.conf.json"}
+        blocked_dirs = {
+            ".git", ".pytest_cache", ".ruff_cache", ".venv", ".runtime", "__pycache__",
+            "assets", "backups", "logs", "node_modules", "profiles", "release",
         }
+        blocked_paths = {"src-tauri/target", "src-tauri/gen"}
 
-        def is_blocked(path: Path) -> bool:
-            rel = path.relative_to(adapter.base_dir).as_posix()
-            parts = rel.split("/")
-            if (path.is_symlink() or path.is_junction() or path.name.casefold() == "message_pool.txt"
-                    or path.name.casefold().startswith(".env") and rel != ".env.example"):
-                return True
-            if any(name in blocked_names for name in parts):
-                return True
-            return any(rel == root or rel.startswith(f"{root}/") for root in blocked_roots)
+        def iter_source_files():
+            for name in root_files:
+                path = adapter.base_dir / name
+                if not path.is_symlink() and not path.is_junction() and path.is_file():
+                    yield path
 
-        def is_allowed(path: Path) -> bool:
-            rel = path.relative_to(adapter.base_dir).as_posix()
-            parts = rel.split("/")
-            if is_blocked(path):
-                return False
-            if parts[0] == "control":
-                return path.name.endswith(".example.json") or path.name == ".gitkeep"
-            if path.name in root_files:
-                return True
-            if parts[0] not in included_roots:
-                return False
-            return path.suffix.lower() not in blocked_suffixes
-
-        def iter_source_files() -> list[Path]:
-            roots = [adapter.base_dir / name for name in sorted(root_files | included_roots)]
-            files: list[Path] = []
-            for root in roots:
-                if not root.exists() or is_blocked(root):
+            pending = [adapter.base_dir / name for name in source_types]
+            while pending:
+                current = pending.pop()
+                if current.is_symlink() or current.is_junction():
                     continue
-                if root.is_file():
-                    if is_allowed(root):
-                        files.append(root)
+                try:
+                    children = list(current.iterdir())
+                except OSError:
                     continue
-                pending = [root]
-                while pending:
-                    current = pending.pop()
+                root = current.relative_to(adapter.base_dir).parts[0]
+                for child in children:
+                    if child.is_symlink() or child.is_junction():
+                        continue
+                    rel = child.relative_to(adapter.base_dir).as_posix()
                     try:
-                        children = list(current.iterdir())
+                        if root == "control":
+                            if (child.name.endswith(".example.json") or child.name == ".gitkeep") and child.is_file():
+                                yield child
+                        elif child.name.startswith(".") or child.name.casefold() in blocked_dirs or rel.casefold() in blocked_paths:
+                            continue
+                        elif child.is_dir():
+                            pending.append(child)
+                        elif (child.suffix.lower() in source_types[root] or rel in build_files) and child.is_file():
+                            yield child
                     except OSError:
                         continue
-                    for child in children:
-                        if is_blocked(child):
-                            continue
-                        try:
-                            if child.is_dir():
-                                pending.append(child)
-                            elif child.is_file() and is_allowed(child):
-                                files.append(child)
-                        except OSError:
-                            continue
-            return files
 
         included_count = 0
         with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
@@ -684,7 +648,7 @@ class BackupService:
             "name": target.name,
             "size_bytes": target.stat().st_size,
             "included_count": included_count,
-            "excluded": sorted(blocked_roots),
+            "excluded": sorted(blocked_dirs | blocked_paths),
         }
 
     def create_auth_backup(self, profile_key: str | None = None) -> dict[str, Any]:
