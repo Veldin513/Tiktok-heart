@@ -224,7 +224,6 @@ def read_journal(adapter, params: dict[str, list[str]], lines: int) -> dict:
         revisions[source] = revision_for(paths[source])
         return journal_page(paths[source], lines, cursor)
 
-    path = paths[name]
     try:
         page = snapshot(name, before)
     except OSError:
@@ -242,7 +241,7 @@ def read_journal(adapter, params: dict[str, list[str]], lines: int) -> dict:
                 if other == "log":
                     events = fresh
                 if fresh.lines and (not page.lines or fresh.modified_at > page.modified_at):
-                    name, path, page = other, paths[other], fresh
+                    name, page = other, fresh
         except (OSError, ValueError):
             pass
     # Older workers copied formatted events to stdout. Only mark full matches
@@ -255,7 +254,7 @@ def read_journal(adapter, params: dict[str, list[str]], lines: int) -> dict:
         if events and events.lines:
             copies = {line for line in events.lines if _LOG_RECORD.match(line)}
             if newest and not page.truncated and all(line in copies for line in page.lines):
-                name, path, page = "log", paths["log"], events
+                name, page = "log", events
                 copies.clear()
     if name == "worker_stdout":
         alternate = "log"
@@ -307,10 +306,11 @@ def read_journal(adapter, params: dict[str, list[str]], lines: int) -> dict:
             if include_raw:
                 item["raw_index"] = index
             filtered.append(item)
+    path = paths[name]
     return {
         "name": name,
         "revision": revisions[name],
-        "label": LOG_LABELS.get(name, name),
+        "label": LOG_LABELS[name],
         "profile_key": path.parent.parent.name if name in PROFILE_LOGS else None,
         "path": str(path),
         "exists": page.modified_at is not None,

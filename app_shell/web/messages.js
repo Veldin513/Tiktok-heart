@@ -292,10 +292,7 @@ function bindMessageEditor() {
     const path = scope ? "/api/profile-messages" : "/api/message-pool";
     let data;
     try {
-      data = await api(path, {
-        method: "POST",
-        body: JSON.stringify({profile_key: scope, revision: state.messageRevision, ...fields}),
-      });
+      data = await postJson(path, {profile_key: scope, revision: state.messageRevision, ...fields});
     } catch (error) {
       // Only a readable error response confirms the server rejected the write.
       if (error.status) throw error;
@@ -499,10 +496,7 @@ function bindMessageEditor() {
   $("#message-backup").addEventListener("click", async () => {
     setMessageControls(true);
     try {
-      await api("/api/message-pool/backup", {
-        method: "POST",
-        body: JSON.stringify({ text: editor.value }),
-      });
+      await postJson("/api/message-pool/backup", { text: editor.value });
       toast("Копия списка сообщений создана");
     } catch (error) {
       toast(error.message);

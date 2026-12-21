@@ -174,9 +174,9 @@ if ($changed) {
                     return {**self._missing_status(state="other_installation"),
                             "other_installation": True, "schedule_warning": OTHER_INSTALLATION}
         normalized = dict(status)
-        repeat = (normalized.get("tasks") or {}).get("repeat") or normalized
+        repeat = tasks.get("repeat") or normalized
         next_ts = self.parse_timestamp(normalized.get("next_run_time"))
-        repeat_next_ts = self.parse_timestamp(repeat.get("next_run_time"))
+        repeat_next_ts = next_ts if repeat is normalized else self.parse_timestamp(repeat.get("next_run_time"))
         last_ts = self.parse_timestamp(normalized.get("last_run_time"))
         now = time.time()
         if next_ts is not None:
@@ -289,15 +289,13 @@ if ($changed) {
         first = rows[0]
         schedule_types = [pick(row, "Schedule Type", "Тип расписания", "Schedule", "Расписание") for row in rows]
         repeat_values = [pick(row, "Repeat: Every", "Повторять: каждые") for row in rows]
+        types_lower = [value.lower() for value in schedule_types]
         at_startup = any(
-            ("startup" in value.lower())
-            or ("system start" in value.lower())
-            or ("boot" in value.lower())
-            or ("запуск" in value.lower() and ("систем" in value.lower() or "windows" in value.lower()))
-            or ("запуск" in value.lower() and "компьют" in value.lower())
-            for value in schedule_types
+            "startup" in value or "system start" in value or "boot" in value
+            or ("запуск" in value and any(word in value for word in ("систем", "windows", "компьют")))
+            for value in types_lower
         )
-        at_logon = any(("logon" in value.lower()) or ("вход" in value.lower()) for value in schedule_types)
+        at_logon = any("logon" in value or "вход" in value for value in types_lower)
         # A substring match also accepts "0 Hour(s), 12 Minute(s)".
         interval_hours = None
         for value in filter(None, repeat_values):
@@ -335,13 +333,8 @@ if ($changed) {
             "every_12_hours": interval_hours == 12,
             "interval_hours": interval_hours,
             "triggers": [
-                {
-                    "class": "schtasks",
-                    "enabled": enabled,
-                    "interval": repeat_values[index] if index < len(repeat_values) else "",
-                    "text": schedule_types[index] if index < len(schedule_types) else "",
-                }
-                for index, _row in enumerate(rows)
+                {"class": "schtasks", "enabled": enabled, "interval": interval, "text": text}
+                for interval, text in zip(repeat_values, schedule_types, strict=True)
             ],
             "next_run_time": next_run,
             "last_run_time": last_run,
@@ -355,23 +348,19 @@ if ($changed) {
         repeat_status: dict[str, Any] | None,
         startup_status: dict[str, Any] | None,
     ) -> dict[str, Any]:
-        statuses = [status for status in (repeat_status, startup_status) if isinstance(status, dict)]
-        installed_statuses = [status for status in statuses if status.get("installed")]
         tasks = {"repeat": repeat_status, "startup": startup_status}
-        if len(statuses) != len(tasks):
+        if not all(isinstance(status, dict) for status in tasks.values()):
             return {**self._missing_status(state="unknown"), "tasks": tasks}
-        if not installed_statuses:
+        installed = {role: status for role, status in tasks.items() if status.get("installed")}
+        if not installed:
             return {**self._missing_status(), "tasks": tasks}
 
-        repeat_installed = bool(repeat_status and repeat_status.get("installed"))
-        startup_installed = bool(startup_status and startup_status.get("installed"))
+        installed_statuses = list(installed.values())
         enabled_statuses = [status for status in installed_statuses if status.get("enabled", True)]
         base = dict((enabled_statuses or installed_statuses)[0])
         triggers: list[dict[str, Any]] = []
-        for role, status in (("repeat", repeat_status), ("startup", startup_status)):
-            if not status or not status.get("installed"):
-                continue
-            for trigger in list(status.get("triggers") or []):
+        for role, status in installed.items():
+            for trigger in status.get("triggers") or []:
                 item = dict(trigger)
                 item["task"] = role
                 item["task_enabled"] = bool(status.get("enabled", True))
@@ -398,8 +387,8 @@ if ($changed) {
             "installed": True,
             "task_name": self.task_name,
             "startup_task_name": self.startup_task_name,
-            "repeat_task_installed": repeat_installed,
-            "startup_task_installed": startup_installed,
+            "repeat_task_installed": "repeat" in installed,
+            "startup_task_installed": "startup" in installed,
             "enabled": bool(enabled_statuses),
             "at_startup": any(bool(status.get("at_startup")) for status in enabled_statuses),
             "at_logon": any(bool(status.get("at_logon")) for status in enabled_statuses),

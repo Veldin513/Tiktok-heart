@@ -99,21 +99,19 @@ def attempt_reason(record: dict[str, Any], targets: list[dict[str, Any]]) -> str
 def outcome(record: dict[str, Any]) -> dict[str, Any]:
     raw = record.get('results')
     results = [r for r in raw if isinstance(r, dict)] if isinstance(raw, list) else []
-    counts = receipt_counts(results)
-    confirmed = counts['confirmed_count']
-    unconfirmed = counts['unconfirmed_count']
+    # Prefer individual receipts. Aggregate history stores only the counts.
+    counts = receipt_counts(results) if results else record
+    confirmed = _count(counts.get('confirmed_count'))
+    unconfirmed = _count(counts.get('unconfirmed_count'))
     if record.get('confirmation') == 'server_ack' and record.get('success') is True:
         confirmed = max(confirmed, 1)
-    # New aggregate history records explicitly carry the count of receipts.
-    if not results:
-        confirmed = max(confirmed, _count(record.get('confirmed_count')))
-        unconfirmed = _count(record.get('unconfirmed_count'))
     reason = attempt_reason(record, results)
+    check_run = is_check_run(record, results)
     status = str(record.get('status') or '')
     event = str(record.get('event') or '')
     claimed = max(_count(record.get('success_count')), int(record.get('success') is True))
     unknown = (reason in {'delivery_unconfirmed', 'send_failed', 'run_unreadable'} or claimed > confirmed or unconfirmed > 0
-               or reason in {'queue_interrupted', 'run_incomplete'} and not is_check_run(record, results)
+               or reason in {'queue_interrupted', 'run_incomplete'} and not check_run
                or status in {'success', 'partial'} and not confirmed)
     if status in {'starting', 'running'} or event == 'run_started':
         code = 'running'
@@ -140,7 +138,7 @@ def outcome(record: dict[str, Any]) -> dict[str, Any]:
     label, kind = _VIEWS[code]
     if code == 'unknown' and confirmed and unconfirmed:
         label = 'Не все отправки подтверждены'
-    if is_check_run(record, results) or reason == 'dry_run':
+    if check_run or reason == 'dry_run':
         label = _CHECK_LABELS.get(code, label)
     view = {'code': code, 'label': label, 'kind': kind, 'confirmed_count': confirmed}
     if code in ('accepted', 'partial') and reason in SAVE_WARNINGS:

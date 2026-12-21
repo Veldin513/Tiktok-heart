@@ -17,12 +17,57 @@ from yara_app.scheduler import schedule_enabled
 from yara_app.telegram_errors import polling_issue
 
 if TYPE_CHECKING:
-    from yara_app.project_adapter import ProjectAdapter, WorkerStatus
+    from yara_app.project_adapter import ProfileEntry, ProjectAdapter, WorkerStatus
 
 
 def process_summary(status: WorkerStatus) -> dict[str, Any]:
     """The live and full desktop snapshots expose the same process fields."""
     return {"running": status.running, "pid": status.pid, "started_at": status.started_at, "command": status.command}
+
+
+def profile_summary(profile: ProfileEntry) -> dict[str, Any]:
+    return {
+        "key": profile.key,
+        "label": profile.label,
+        "enabled": profile.enabled,
+        "active": profile.active,
+        "target_count": profile.raw.get("target_count", 0),
+    }
+
+
+def desktop_status(adapter: ProjectAdapter, profiles: list[ProfileEntry], state: dict[str, Any],
+                   *, run_profile: str | None = None) -> dict[str, Any]:
+    """Fields shared by live refreshes and full diagnostics, without scanning recipient state."""
+    worker = adapter.get_worker_status()
+    telegram = adapter.get_telegram_bot_status()
+    telegram_ready, telegram_reason = adapter.telegram_bot_ready()
+    message_pool = adapter.active_message_stats(profiles, state)
+    run = adapter.get_current_run_snapshot()
+    if run["is_active"] or run.get("reason") == "queue_interrupted" or not run["run_id"]:
+        running = adapter._running_worker_profile(worker) == (run_profile or run["profile_name"])
+        run = display_run(adapter, run, running)
+    return {
+        "app": adapter.app_metadata(),
+        "base_dir": str(adapter.base_dir),
+        "telegram_ready": telegram_ready,
+        "telegram_ready_reason": telegram_reason,
+        "worker": process_summary(worker),
+        "telegram_bot": {
+            "issue": polling_issue(adapter, telegram.pid if telegram.running else None),
+            **process_summary(telegram),
+        },
+        "profile_login_confirmed": {profile.key: adapter.profile_login_confirmed(profile.key) for profile in profiles},
+        "profiles": {
+            "revision": adapter._profile_list_revision(profiles, state),
+            "total": len(profiles),
+            "enabled": sum(1 for profile in profiles if profile.enabled),
+            "active": sum(1 for profile in profiles if profile.active),
+        },
+        "message_pool": message_pool,
+        "message_pool_details": message_pool,  # alias used by UI
+        "state": state,
+        "run": run,
+    }
 
 
 def read_log_tail(path: Path, lines: int) -> list[str]:
@@ -467,17 +512,12 @@ class DesktopDiagnostics:
         adapter = self.adapter
         validation = adapter.validate_project()
         profiles = adapter.get_profiles()
-        worker = adapter.get_worker_status()
-        telegram_status = adapter.get_telegram_bot_status()
         state = adapter.get_control_state()
-        message_pool = adapter.active_message_stats(profiles, state)
-        telegram_ready, telegram_reason = adapter.telegram_bot_ready()
-        run = adapter.get_current_run_snapshot()
         key = str(state.get("active_profile") or "default")
+        status = desktop_status(adapter, profiles, state, run_profile=key)
+        run = status["run"]
         history_snapshot = adapter.get_run_history_snapshot(key)
         run_history = history_snapshot['items']
-        if run['is_active'] or run.get('reason') == 'queue_interrupted' or not run['run_id']:
-            run = display_run(adapter, run, adapter._running_worker_profile(worker) == key)
         attempts = attempt_rows(run_history, adapter.worker_queue().interrupted_runs(key), current=run)
         worker_lifecycle = adapter.worker_lifecycle_summary(key, limit=12)
         queue = adapter.queue_snapshot(key)
@@ -501,13 +541,12 @@ class DesktopDiagnostics:
             "telegram_config": adapter.telegram_config_path.exists(),
             **{name: path.exists() for name, path in adapter.log_files().items()},
         }
-        telegram_issue = polling_issue(adapter, telegram_status.pid if telegram_status.running else None)
         health = self.build_health(
-            telegram_issue=telegram_issue,
-            worker_running=worker.running,
-            telegram_running=telegram_status.running,
-            telegram_ready=telegram_ready,
-            message_pool=message_pool,
+            telegram_issue=status["telegram_bot"]["issue"],
+            worker_running=status["worker"]["running"],
+            telegram_running=status["telegram_bot"]["running"],
+            telegram_ready=status["telegram_ready"],
+            message_pool=status["message_pool"],
             profiles=profiles,
             state=state,
             preflight=preflight,
@@ -516,16 +555,8 @@ class DesktopDiagnostics:
             chrome_profiles=chrome_profiles,
         )
         return {
-            "app": adapter.app_metadata(),
-            "base_dir": str(adapter.base_dir),
-            "telegram_ready": telegram_ready,
-            "telegram_ready_reason": telegram_reason,
+            **status,
             "validation": validation,
-            "worker": process_summary(worker),
-            "telegram_bot": {
-                "issue": telegram_issue,
-                **process_summary(telegram_status),
-            },
             "files": files,
             "locks": {"telegram_lock": adapter._read_pid_file(adapter.telegram_lock_path)},
             "json_checks": [
@@ -541,25 +572,17 @@ class DesktopDiagnostics:
                 "items": chrome_profiles,
                 "error": chrome_profiles_error,
             },
-            "profile_login_confirmed": {profile.key: adapter.profile_login_confirmed(profile.key) for profile in profiles},
             "worker_schedule": worker_schedule,
             "worker_queue": adapter.worker_queue().snapshot(),
             "profiles": {
-                "revision": adapter._profile_list_revision(profiles, state),
-                "total": len(profiles),
-                "enabled": sum(1 for profile in profiles if profile.enabled),
-                "active": sum(1 for profile in profiles if profile.active),
+                **status["profiles"],
                 "items": [
                     {
                         "index": index,
-                        "key": profile.key,
-                        "label": profile.label,
-                        "enabled": profile.enabled,
-                        "active": profile.active,
+                        **profile_summary(profile),
                         "launch_revision": adapter._desktop_launch_revision(profile, state),
                         "duplicate_targets": profile.raw.get('duplicate_targets', False),
                         "supports_enabled": bool(profile.raw.get("supports_enabled")),
-                        "target_count": profile.raw.get("target_count", 0),
                         "targets": [
                             {
                                 "name": str(target.get("name") or target.get("url") or ""),
@@ -575,10 +598,6 @@ class DesktopDiagnostics:
                     for index, profile in enumerate(profiles)
                 ],
             },
-            "message_pool": message_pool,
-            "message_pool_details": message_pool,   # alias used by UI
-            "state": state,
-            "run": run,
             "run_history": run_history,
             "recent_attempts": [{field: row[field] for field in ('at', 'duration', 'reason', 'outcome', 'total')}
                                 for row in attempts[:6]],

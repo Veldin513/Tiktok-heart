@@ -20,6 +20,7 @@ if __name__ == "__main__" and any(
 
 from yara_app.fileio import atomic_write_text, file_lock, read_json  # noqa: E402
 from yara_app.journal_writer import append_event  # noqa: E402
+from yara_app.native_login import LOGIN_PENDING  # noqa: E402
 from yara_app.notifications import notify_worker_result  # noqa: E402
 from yara_app.profile_keys import ProfileProtection, ProtectionError  # noqa: E402
 from yara_app.profile_settings import RECOVERY_NOTICE  # noqa: E402
@@ -101,20 +102,19 @@ def schedule_recorder(adapter, state, boot_request):
     return record
 
 
-def cooldown_grace_seconds() -> int:
-    raw = os.getenv("WORKER_COOLDOWN_GRACE_SECONDS", str(DEFAULT_COOLDOWN_GRACE_SECONDS))
+def _seconds_from_env(name: str, default: int) -> int:
     try:
-        return max(0, int(raw))
+        return max(0, int(os.getenv(name, str(default))))
     except ValueError:
-        return DEFAULT_COOLDOWN_GRACE_SECONDS
+        return default
+
+
+def cooldown_grace_seconds() -> int:
+    return _seconds_from_env("WORKER_COOLDOWN_GRACE_SECONDS", DEFAULT_COOLDOWN_GRACE_SECONDS)
 
 
 def boot_force_window_seconds() -> int:
-    raw = os.getenv("WORKER_BOOT_FORCE_WINDOW_SECONDS", str(DEFAULT_BOOT_FORCE_WINDOW_SECONDS))
-    try:
-        return max(0, int(raw))
-    except ValueError:
-        return DEFAULT_BOOT_FORCE_WINDOW_SECONDS
+    return _seconds_from_env("WORKER_BOOT_FORCE_WINDOW_SECONDS", DEFAULT_BOOT_FORCE_WINDOW_SECONDS)
 
 
 def system_uptime_seconds() -> int | None:
@@ -429,15 +429,14 @@ def start_scheduled(adapter, original, *, boot_request=False, can_wait=True, rec
         record('skip_profile_disabled')
         return resume_queue()
     profile_root = adapter._bot_profile_root(key)
-    if (profile_root / 'state' / 'session_import_required.json').exists():
-        record('skip_session_import_required')
-        return report_blocked('session_import_required')
-    if (profile_root / 'browser' / '.session_import.lock').exists():
-        record('skip_session_import_running')
-        return report_blocked('session_import_running')
-    if (profile_root / 'browser' / '.manual_login.json').exists():
-        record('skip_manual_login_pending')
-        return report_blocked('manual_login_pending')
+    for folder, filename, reason in (
+        ('state', 'session_import_required.json', 'session_import_required'),
+        ('browser', '.session_import.lock', 'session_import_running'),
+        ('browser', LOGIN_PENDING, 'manual_login_pending'),
+    ):
+        if (profile_root / folder / filename).exists():
+            record(f'skip_{reason}')
+            return report_blocked(reason)
     backoff_left = adapter._auth_backoff_seconds_left(profile_root / 'state' / 'auth_backoff.json')
     if backoff_left > 0:
         record('skip_auth_backoff', seconds_left=backoff_left)

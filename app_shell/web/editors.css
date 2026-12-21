@@ -3,11 +3,12 @@
 #view-profiles, #view-messages { container-type: inline-size; }
 .profile-layout, .message-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr);
   gap: 16px;
   align-items: start;
 }
-.editor-heading, .queue-heading, .target-links {
+.profile-layout { grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr); }
+.editor-heading, .queue-heading, .target-links,
+.settings-stack h2, .settings-stack .settings-heading {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -58,7 +59,9 @@
   line-height: 1.4;
 }
 .queue-job-status.warn { color: var(--amber); font-weight: 600; }
-.worker-queue-summary:focus-visible {
+.worker-queue-summary:focus-visible,
+#update-message:focus-visible,
+#diagnostic-summary:focus-visible {
   outline: 2px solid var(--blue);
   outline-offset: 3px;
   border-radius: 4px;
@@ -320,14 +323,6 @@
   color: var(--ink);
 }
 
-.settings-stack h2,
-.settings-stack .settings-heading {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 12px;
-}
-
 .settings-stack .settings-heading {
   justify-content: space-between;
 }
@@ -472,7 +467,6 @@
 }
 #view-services .setting-toggle:has(input:disabled) strong { color: var(--muted); }
 #maintenance-result:empty { display: none; }
-#update-message:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; border-radius: 4px; }
 #update-message, #source-updates button { scroll-margin-block: 8px; }
 
 #view-browser:not(.login-active) .settings-columns:has(#dedicated-login-actions:not([hidden])) {
@@ -545,7 +539,6 @@
 /* Диагностика */
 .diagnostic-toolbar { overflow-wrap: anywhere; }
 .diagnostic-outcome, #diagnostic-summary { scroll-margin-block: 10px; }
-#diagnostic-summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; border-radius: 4px; }
 #view-diagnostics .diagnostic-heading,
 #view-diagnostics .diagnostic-item > :is(summary, div) {
   display: flex;

@@ -188,7 +188,7 @@ class WorkerQueue:
         except (OSError, ValueError):
             return {'waiting': [], 'awaiting_login': [], 'current': current, 'paused': True,
                     'error': 'Не удалось проверить права заявок. Проверьте настройки Telegram и обновите очередь.'}
-        return {'cancel_token': cancellation_token(data['waiting'] + data['awaiting_login']),
+        return {'cancel_token': cancellation_token(pending),
                 'resume_token': resume_token(data['waiting'], state),
                 'waiting': waiting, 'awaiting_login': held,
                 'current': current, 'paused': bool(state.get('paused') or state.get('stop_requested'))}
@@ -293,14 +293,11 @@ class WorkerQueue:
     def cancel(self, profile=None, *, expected_token=None):
         with file_lock(self.launch_lock):
             data = self.read()
-            if expected_token is not None:
-                jobs = [job for job in data['waiting'] + data['awaiting_login']
-                        if profile is None or job['profile'] == profile]
-                if not jobs or cancellation_token(jobs) != expected_token:
-                    raise ValueError('Очередь уже изменилась. Откройте её заново.')
-            removed = []
+            removed = [job for job in data['waiting'] + data['awaiting_login']
+                       if profile is None or job['profile'] == profile]
+            if expected_token is not None and (not removed or cancellation_token(removed) != expected_token):
+                raise ValueError('Очередь уже изменилась. Откройте её заново.')
             for name in ('waiting', 'awaiting_login'):
-                removed.extend(item for item in data[name] if profile is None or item['profile'] == profile)
                 data[name] = [item for item in data[name] if profile is not None and item['profile'] != profile]
             for item in removed:
                 data['history'].append({**item, 'status': 'cancelled', 'finished_at': time.time()})

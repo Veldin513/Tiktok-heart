@@ -61,7 +61,7 @@ const updates = (() => {
   }
 
   async function send(action, body = {}) {
-    const data = await api("/api/updates/" + action, {method: "POST", body: JSON.stringify(body)});
+    const data = await postJson("/api/updates/" + action, body);
     if (!data?.current_version && data?.restart_required !== true) throw new Error("Не удалось определить версию приложения.");
     return data;
   }

@@ -39,7 +39,7 @@ def _file_event(line: str, source: str, key: str) -> dict:
     header = _HEADER.match(line)
     kind = classify_log_line(line)
     if kind not in ('error', 'warning', 'success'):
-        kind = 'warning' if '[WARN]' in line else 'info'
+        kind = 'info'
     return {'at': _timestamp(header['stamp']), 'source': source, 'profile_key': key,
             'message': line[header.end():].strip(), 'kind': kind, 'count': 1}
 

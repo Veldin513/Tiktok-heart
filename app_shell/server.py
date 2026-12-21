@@ -312,6 +312,9 @@ class AppShellHandler(BaseHTTPRequestHandler):
         message = route if route in _JOURNAL_ROUTES else fmt % args
         print(f"[{timestamp}] {self.address_string()} {message}")
 
+    def _send_data(self, data: Any) -> None:
+        self._send_json({"ok": True, "data": data})
+
     def _send_json(self, payload: Any, status: int = 200, *, recovery_phrase: bool = False) -> None:
         ready = json_ready(payload)
         receipt = getattr(self, '_launch_receipt', None)
@@ -432,42 +435,37 @@ class AppShellHandler(BaseHTTPRequestHandler):
         # The update may have finished after this snapshot was cached.
         if self._restart_required:
             data = {**data, "update_restart_required": True}
-        self._send_json({"ok": True, "data": data})
+        self._send_data(data)
 
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         started = time.perf_counter()
         try:
             try:
+                if parsed.path == "/api/logs":
+                    return self._handle_get_logs(parsed.query)
+                query = parse_qs(parsed.query)
                 if parsed.path == '/api/telegram/settings':
-                    self._send_json({'ok': True, 'data': TelegramSetup(self.adapter).public_settings()})
-                    return
+                    return self._send_data(TelegramSetup(self.adapter).public_settings())
                 # /api/live обновляет текущие показатели, /api/diagnostics собирает данные панелей.
                 # Проверки конкретного профиля и их история находятся в /api/checks.
                 if parsed.path == "/api/diagnostics":
-                    query = parse_qs(parsed.query)
                     data = self._get_diagnostics(fresh=query.get("fresh") == ["1"])
                     if globals().get("RECOVERY_NOTICE"):
                         data = {**data, "recovery_notice": globals()["RECOVERY_NOTICE"]}
                     if notice := getattr(self.adapter, "restore_notice", ""):
                         data = {**data, "profile_restore_notice": notice}
-                    self._send_desktop_status(data)
-                    return
+                    return self._send_desktop_status(data)
                 if parsed.path in {'/api/checks', '/api/checks/history'}:
                     from yara_app.diagnostic_service import DiagnosticService
                     service = DiagnosticService(self.adapter)
-                    query = parse_qs(parsed.query)
                     data = service.history() if parsed.path.endswith('/history') else service.collect(
                         (query.get('profile_key') or [None])[0])
-                    self._send_json({'ok': True, 'data': data})
-                    return
+                    return self._send_data(data)
                 if parsed.path == "/api/live":
-                    query = parse_qs(parsed.query)
                     data = self._get_live_status(fresh=query.get("fresh") == ["1"], startup=query.get("startup") == ["1"])
-                    self._send_desktop_status(data)
-                    return
+                    return self._send_desktop_status(data)
                 if parsed.path == '/api/worker-exit':
-                    query = parse_qs(parsed.query)
                     pid = int(query.get('pid', ['0'])[0])
                     if pid <= 0:
                         raise ValueError('Не указан процесс отправки.')
@@ -475,10 +473,9 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     changed = self.adapter.wait_for_worker_exit(pid, float(stamp) if stamp else None)
                     if changed:
                         self._clear_diagnostics_cache()
-                    self._send_json({'ok': True, 'data': {'changed': changed}})
-                    return
+                    return self._send_data({'changed': changed})
                 if parsed.path in {'/api/login/status', '/api/login/photo'}:
-                    sid = (parse_qs(parsed.query).get('id') or [''])[0]
+                    sid = (query.get('id') or [''])[0]
                     if parsed.path.endswith('/photo'):
                         image = self._login().image(sid)
                         self.send_response(200)
@@ -489,35 +486,28 @@ class AppShellHandler(BaseHTTPRequestHandler):
                         self.end_headers()
                         self.wfile.write(image)
                     else:
-                        self._send_json({'ok': True, 'data': self._login().status(sid)})
+                        self._send_data(self._login().status(sid))
                     return
                 if parsed.path == "/api/chrome-profiles":
-                    self._send_json({"ok": True, "data": self.adapter.list_google_chrome_profiles()})
-                    return
+                    return self._send_data(self.adapter.list_google_chrome_profiles())
                 if parsed.path == "/api/browser-profile":
-                    query = parse_qs(parsed.query)
                     profile_key = self._browser_profile_key((query.get("profile_key") or [""])[0])
-                    self._send_json({"ok": True, "data": self.adapter.browser_profile_summary(profile_key)})
-                    return
+                    return self._send_data(self.adapter.browser_profile_summary(profile_key))
                 if parsed.path == "/api/run-activity":
                     from yara_app.run_activity import profile_activity
-                    key = (parse_qs(parsed.query).get("profile_key") or [""])[0].strip()
-                    self._send_json({"ok": True, "data": profile_activity(self.adapter, key)})
-                    return
+                    key = (query.get("profile_key") or [""])[0].strip()
+                    return self._send_data(profile_activity(self.adapter, key))
                 if parsed.path == "/api/profiles":
-                    self._send_json({"ok": True, "data": self.adapter.get_profiles()})
-                    return
+                    return self._send_data(self.adapter.get_profiles())
                 if parsed.path in {'/api/profile-overview', '/api/profile-messages'}:
-                    key = (parse_qs(parsed.query).get('profile_key') or [''])[0].strip()
+                    key = (query.get('profile_key') or [''])[0].strip()
                     if not key:
                         raise ValueError('Выберите профиль.')
-                    result = (self.adapter.get_profile_overview(key, compact=parse_qs(parsed.query).get('compact') == ['1']) if parsed.path.endswith('overview')
+                    result = (self.adapter.get_profile_overview(key, compact=query.get('compact') == ['1']) if parsed.path.endswith('overview')
                               else self.adapter.get_profile_messages(key))
-                    self._send_json({'ok': True, 'data': result})
-                    return
+                    return self._send_data(result)
                 if parsed.path == '/api/worker-queue':
-                    self._send_json({'ok': True, 'data': self.adapter.worker_queue().snapshot()})
-                    return
+                    return self._send_data(self.adapter.worker_queue().snapshot())
                 if parsed.path == '/api/protection':
                     from yara_app.profile_keys import ProfileProtection
                     protection = ProfileProtection(self.adapter.base_dir)
@@ -525,39 +515,29 @@ class AppShellHandler(BaseHTTPRequestHandler):
                         status = {'enabled': True, 'automatic': True}
                     else:
                         status = protection.status()
-                    self._send_json({'ok': True, 'data': status})
-                    return
+                    return self._send_data(status)
                 if parsed.path.startswith('/api/protection/'):
                     self._send_json({'ok': False, 'error': 'Для восстановления используйте раздел «Браузер».'}, status=405)
                     return
                 if parsed.path == "/api/schedule":
-                    self._send_json({"ok": True, "data": self.adapter.get_worker_schedule_status()})
-                    return
+                    return self._send_data(self.adapter.get_worker_schedule_status())
                 if parsed.path == "/api/message-pool":
-                    self._send_json({"ok": True, "data": self.adapter.get_message_pool_snapshot()})
-                    return
-                if parsed.path == "/api/logs":
-                    self._handle_get_logs(parsed.query)
-                    return
+                    return self._send_data(self.adapter.get_message_pool_snapshot())
                 if parsed.path == "/api/log-watch":
-                    query = parse_qs(parsed.query)
                     revision = query.get("revision", [""])[0]
                     if not revision:
                         raise ValueError("Сначала обновите журнал.")
                     data = wait_for_change(self.adapter, query.get("name", [""])[0],
                                            query.get("profile_key", [None])[0], revision, self.connection)
-                    self._send_json({"ok": True, "data": data})
-                    return
+                    return self._send_data(data)
                 if parsed.path == "/api/journal-feed":
                     from yara_app.journal_feed import journal_feed
 
-                    profile = parse_qs(parsed.query).get("profile_key", [""])[0]
-                    self._send_json({"ok": True, "data": journal_feed(self.adapter, profile)})
-                    return
+                    profile = query.get("profile_key", [""])[0]
+                    return self._send_data(journal_feed(self.adapter, profile))
                 if parsed.path == "/api/diagnostics-text":
                     diag = self._get_diagnostics(fresh=True)
-                    self._send_json({"ok": True, "data": {"text": self._build_diagnostics_text(diag)}})
-                    return
+                    return self._send_data({"text": self._build_diagnostics_text(diag)})
             except ValueError as exc:
                 self._send_error_json(exc, HTTPStatus.BAD_REQUEST)
                 return
@@ -623,8 +603,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
                         raise ValueError('Не удалось сохранить файлы. Проверьте доступ к папке приложения и место на диске.') from None
                     finally:
                         self._clear_diagnostics_cache()
-                    self._send_json({'ok': True, 'data': {'recovered': True}})
-                    return
+                    return self._send_data({'recovered': True})
                 if parsed.path in {'/api/checks/run', '/api/checks/self-test'}:
                     from yara_app.diagnostic_service import DiagnosticService
                     if not self._diagnostic_run_lock.acquire(blocking=False):
@@ -633,7 +612,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     try:
                         report = DiagnosticService(self.adapter).run(str(payload.get('profile_key') or '') or None,
                                                                     self_test=parsed.path.endswith('/self-test'))
-                        self._send_json({'ok': True, 'data': report})
+                        self._send_data(report)
                     finally:
                         self._diagnostic_run_lock.release()
                     return
@@ -650,8 +629,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     if self.adapter.get_worker_status().running or self.adapter.get_telegram_bot_status().running:
                         raise ValueError('Сначала остановите отправку и управление Telegram.')
                     result = protection.restore(payload.get('package') or {}, str(payload.get('phrase') or ''))
-                    self._send_json({'ok': True, 'data': result})
-                    return
+                    return self._send_data(result)
                 if parsed.path.startswith('/api/login/'):
                     action = parsed.path.rsplit('/', 1)[-1]
                     sid = str(payload.get('id') or '')
@@ -664,8 +642,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
                         result = service.command(sid, action)
                     else:
                         raise ValueError('Неизвестный шаг входа.')
-                    self._send_json({'ok': True, 'data': result})
-                    return
+                    return self._send_data(result)
                 if parsed.path.startswith('/api/telegram/'):
                     setup = TelegramSetup(self.adapter)
                     token = str(payload.get('token') or '')
@@ -689,8 +666,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
                         result = {'opened': True}
                     else:
                         raise ValueError('Неизвестная операция Telegram.')
-                    self._send_json({'ok': True, 'data': result})
-                    return
+                    return self._send_data(result)
                 if parsed.path in {"/api/action", "/api/profile-action", "/api/launch-result"}:
                     with self._process_action_lock:
                         try:
@@ -709,22 +685,11 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     removed = self.adapter.worker_queue().cancel(
                         str(payload.get('profile') or '') or None, expected_token=payload.get('cancel_token') or ''
                     )
-                    self._send_json({'ok': True, 'data': {'removed': removed}})
-                    return
+                    return self._send_data({'removed': removed})
                 if parsed.path == '/api/worker-queue/resume':
                     self.adapter.resume_displayed_queue(str(payload.get('resume_token') or ''))
                     self._clear_diagnostics_cache()
-                    self._send_json({'ok': True, 'data': {'resumed': True}})
-                    return
-                if parsed.path == "/api/schedule":
-                    self._handle_schedule(payload)
-                    return
-                if parsed.path == "/api/message-pool":
-                    self._handle_message_pool(payload)
-                    return
-                if parsed.path == "/api/message-pool/backup":
-                    self._handle_message_pool_backup(payload)
-                    return
+                    return self._send_data({'resumed': True})
                 if parsed.path == '/api/profile-messages':
                     revision = str(payload.get('revision') or '')
                     if not revision:
@@ -736,26 +701,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     result = self.adapter.save_profile_messages(str(payload.get('profile_key') or ''),
                         str(payload.get('text') or ''), use_shared=shared,
                         expected_revision=revision, expected_shared_revision=pool_revision if shared else None)
-                    self._send_json({'ok': True, 'data': result})
-                    return
-                if parsed.path == "/api/target-action":
-                    self._handle_target_action(payload)
-                    return
-                if parsed.path == "/api/open-path":
-                    self._handle_open_path(payload)
-                    return
-                if parsed.path == "/api/export-diagnostics":
-                    self._handle_export_diagnostics(payload)
-                    return
-                if parsed.path == "/api/project-backup":
-                    self._handle_project_backup(payload)
-                    return
-                if parsed.path == "/api/auth-backup":
-                    self._handle_auth_backup(payload)
-                    return
-                if parsed.path == "/api/import-chrome":
-                    self._handle_import_chrome(payload)
-                    return
+                    return self._send_data(result)
                 if parsed.path in {"/api/dedicated-login/open", "/api/dedicated-login/verify", "/api/dedicated-login/cancel"}:
                     profile_key = self._browser_profile_key(payload.get("bot_profile_key"))
                     if parsed.path.endswith("/open"):
@@ -765,35 +711,33 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     else:
                         result = self.adapter.cancel_dedicated_login(profile_key, expected_revision=payload.get("revision") or "")
                     self._clear_diagnostics_cache()
-                    self._send_json({"ok": True, "data": result})
-                    return
+                    return self._send_data(result)
                 if parsed.path == "/api/import-chrome-request":
                     result = self.adapter.import_chrome_request(
                         request_text=payload.get("request_text", ""),
                         bot_profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
                     )
-                    self._send_json({"ok": True, "data": result})
-                    return
-                if parsed.path == "/api/compact-browser":
-                    self._handle_compact_browser(payload)
-                    return
-                if parsed.path == "/api/prune-browser-backups":
-                    self._handle_prune_browser_backups(payload)
-                    return
-                if parsed.path == "/api/delete-backups":
-                    self._handle_delete_backups(payload)
-                    return
-                if parsed.path == "/api/restore-auth-backup":
-                    self._handle_restore_auth_backup(payload)
-                    return
-                if parsed.path == "/api/validate-auth-backup":
-                    self._handle_validate_auth_backup(payload)
-                    return
-                if parsed.path == "/api/maintenance":
-                    self._handle_maintenance(payload)
-                    return
-                if parsed.path == "/api/worker-self-test":
-                    self._handle_worker_self_test(payload)
+                    return self._send_data(result)
+                handler = {
+                    "/api/schedule": self._handle_schedule,
+                    "/api/message-pool": self._handle_message_pool,
+                    "/api/message-pool/backup": self._handle_message_pool_backup,
+                    "/api/target-action": self._handle_target_action,
+                    "/api/open-path": self._handle_open_path,
+                    "/api/export-diagnostics": self._handle_export_diagnostics,
+                    "/api/project-backup": self._handle_project_backup,
+                    "/api/auth-backup": self._handle_auth_backup,
+                    "/api/import-chrome": self._handle_import_chrome,
+                    "/api/compact-browser": self._handle_compact_browser,
+                    "/api/prune-browser-backups": self._handle_prune_browser_backups,
+                    "/api/delete-backups": self._handle_delete_backups,
+                    "/api/restore-auth-backup": self._handle_restore_auth_backup,
+                    "/api/validate-auth-backup": self._handle_validate_auth_backup,
+                    "/api/maintenance": self._handle_maintenance,
+                    "/api/worker-self-test": self._handle_worker_self_test,
+                }.get(parsed.path)
+                if handler:
+                    handler(payload)
                     return
             except ValueError as exc:
                 self._send_error_json(exc, HTTPStatus.BAD_REQUEST)
@@ -861,7 +805,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
             raise
         except OSError:
             raise ValueError("Файлы обновления заняты или недоступны. Повторите попытку позже.") from None
-        self._send_json({"ok": True, "data": result})
+        self._send_data(result)
 
     @contextmanager
     def _idle_for_update(self):
@@ -922,7 +866,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
         if len(receipts) > 128:
             del receipts[next(iter(receipts))]
         if lookup:
-            self._send_json({'ok': True, 'data': receipt})
+            self._send_data(receipt)
             return False
         self._launch_receipt = receipt
         return True
@@ -971,12 +915,12 @@ class AppShellHandler(BaseHTTPRequestHandler):
             raise ValueError(f"Unknown action: {action}")
         if action in {"set_pause", "reset_runtime_flags"}:
             result = {"paused": bool(result["paused"]), "stop_requested": bool(result.get("stop_requested"))}
-        self._send_json({"ok": True, "data": result})
+        self._send_data(result)
 
     def _handle_get_logs(self, raw_query: str) -> None:
         params = parse_qs(raw_query, keep_blank_values=True)
         lines = int_query(params, "lines", 160, 40, 900)
-        self._send_json({"ok": True, "data": read_journal(self.adapter, params, lines)})
+        self._send_data(read_journal(self.adapter, params, lines))
 
     def _build_diagnostics_text(self, diag: dict[str, Any]) -> str:
         health = dict(diag.get("health") or {})
@@ -1026,8 +970,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
             raise ValueError("Проверьте параметры автозапуска и повтора.")
         if not self.__class__._schedule_lock.acquire(blocking=False):
             cached = self.adapter.get_worker_schedule_status_cached(max_age_seconds=300.0)
-            self._send_json({"ok": True, "data": {**cached, "busy": True}})
-            return
+            return self._send_data({**cached, "busy": True})
         try:
             current = self.adapter.get_worker_schedule_status_cached(max_age_seconds=0)
             if current.get("other_installation"):
@@ -1046,7 +989,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
             confirmed = schedule_enabled(result) is enabled and not result.get("other_installation")
             if enabled:
                 confirmed = confirmed and result.get("at_logon") is True and result.get("every_12_hours") is repeat
-            self._send_json({"ok": True, "data": {**result, "save_confirmed": confirmed}})
+            self._send_data({**result, "save_confirmed": confirmed})
         finally:
             self.__class__._schedule_lock.release()
 
@@ -1071,12 +1014,12 @@ class AppShellHandler(BaseHTTPRequestHandler):
         result = self.adapter.save_message_pool_text_raw(
             text, expected_revision=revision, backup=bool(payload.get("backup", True)),
         )
-        self._send_json({"ok": True, "data": result})
+        self._send_data(result)
 
     def _handle_message_pool_backup(self, payload: dict[str, Any]) -> None:
         text = payload.get("text")
         backup = self.adapter.create_message_pool_backup(str(text) if text is not None else None)
-        self._send_json({"ok": True, "data": {"path": str(backup), "name": backup.name}})
+        self._send_data({"path": str(backup), "name": backup.name})
 
     def _handle_profile_action(self, payload: dict[str, Any]) -> None:
         action = str(payload.get("action") or "").strip()
@@ -1108,7 +1051,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
             )}
         else:
             raise ValueError(f"Unknown profile action: {action}")
-        self._send_json({"ok": True, "data": result})
+        self._send_data(result)
 
     def _handle_target_action(self, payload: dict[str, Any]) -> None:
         action = str(payload.get("action") or "").strip()
@@ -1143,7 +1086,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     result = {"written": written, "path": path, "value": value}
         else:
             raise ValueError(f"Unknown target action: {action}")
-        self._send_json({"ok": True, "data": result})
+        self._send_data(result)
 
     def _browser_profile_key(self, value: Any) -> str:
         # Удалённый или пустой профиль не должен незаметно стать профилем расписания.
@@ -1196,7 +1139,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
 
             opener = "open" if sys.platform == "darwin" else "xdg-open"
             subprocess.Popen([opener, str(target)])
-        self._send_json({"ok": True, "data": {"path": str(target)}})
+        self._send_data({"path": str(target)})
 
     def _handle_export_diagnostics(self, payload: dict[str, Any]) -> None:
         fmt = str(payload.get("format") or "json").strip().lower()
@@ -1212,17 +1155,17 @@ class AppShellHandler(BaseHTTPRequestHandler):
         else:
             target = target_dir / f"diagnostics_export_{stamp}.txt"
             target.write_text(self._build_diagnostics_text(diag), encoding="utf-8")
-        self._send_json({"ok": True, "data": {"path": str(target), "name": target.name}})
+        self._send_data({"path": str(target), "name": target.name})
 
     def _handle_project_backup(self, _payload: dict[str, Any]) -> None:
         result = self.adapter.create_public_project_backup()
-        self._send_json({"ok": True, "data": result})
+        self._send_data(result)
 
     def _handle_auth_backup(self, payload: dict[str, Any]) -> None:
         result = self.adapter.create_auth_backup(
             profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
         )
-        self._send_json({"ok": True, "data": result})
+        self._send_data(result)
 
     def _handle_import_chrome(self, payload: dict[str, Any]) -> None:
         result = self.adapter.import_google_chrome_profile(
@@ -1230,14 +1173,14 @@ class AppShellHandler(BaseHTTPRequestHandler):
             bot_profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
             copy_mode=str(payload.get("copy_mode") or "tiktok_session"),
         )
-        self._send_json({"ok": True, "data": result})
+        self._send_data(result)
 
     def _handle_compact_browser(self, payload: dict[str, Any]) -> None:
         result = self.adapter.compact_browser_profile(
             profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
             filter_cookies=bool(payload.get("filter_cookies", True)),
         )
-        self._send_json({"ok": True, "data": result})
+        self._send_data(result)
 
     def _handle_prune_browser_backups(self, payload: dict[str, Any]) -> None:
         profile_key = self._browser_profile_key(payload.get("bot_profile_key"))
@@ -1251,7 +1194,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
             "browser_backups": browser_result,
             "auth_backups": auth_result,
         }
-        self._send_json({"ok": True, "data": result})
+        self._send_data(result)
 
     def _handle_delete_backups(self, payload: dict[str, Any]) -> None:
         raw_items = payload.get("items") or []
@@ -1262,7 +1205,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
             profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
             selections=items,
         )
-        self._send_json({"ok": True, "data": result})
+        self._send_data(result)
 
     def _handle_restore_auth_backup(self, payload: dict[str, Any]) -> None:
         include_global = payload.get("include_global", False)
@@ -1274,7 +1217,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
             include_global=include_global,
             expected_revision=payload.get('revision'),
         )
-        self._send_json({"ok": True, "data": result})
+        self._send_data(result)
 
     def _handle_validate_auth_backup(self, payload: dict[str, Any]) -> None:
         result = self.adapter.validate_auth_backup(
@@ -1283,19 +1226,19 @@ class AppShellHandler(BaseHTTPRequestHandler):
             include_global=bool(payload.get("include_global", False)),
             deep=bool(payload.get("deep", False)),
         )
-        self._send_json({"ok": True, "data": result})
+        self._send_data(result)
 
     def _handle_maintenance(self, payload: dict[str, Any]) -> None:
         result = self.adapter.run_maintenance(
             profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
         )
-        self._send_json({"ok": True, "data": result})
+        self._send_data(result)
 
     def _handle_worker_self_test(self, payload: dict[str, Any]) -> None:
         result = self.adapter.worker_starter_self_test(
             no_browser=bool(payload.get("no_browser", True)),
         )
-        self._send_json({"ok": True, "data": result})
+        self._send_data(result)
 
 
 def main() -> int:

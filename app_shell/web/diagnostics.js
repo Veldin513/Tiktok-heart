@@ -164,8 +164,9 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
       summary.scrollIntoView({block: "nearest"});
     }
     try {
-      const report = await api(run ? `/api/checks/${mode}` : `/api/checks?profile_key=${encodeURIComponent(key)}`,
-        run ? {method: "POST", body: JSON.stringify({profile_key: key}), timeoutMs: 110000} : {});
+      const report = run
+        ? await postJson(`/api/checks/${mode}`, {profile_key: key}, {timeoutMs: 110000})
+        : await api(`/api/checks?profile_key=${encodeURIComponent(key)}`);
       if (request !== checkRequest) return;
       renderAppChecks(report);
       if (run) loadCheckHistory();

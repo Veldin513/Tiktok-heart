@@ -24,6 +24,22 @@ def keyboard(rows):
     return {'inline_keyboard': [[{'text': label, 'callback_data': data} for label, data in row] for row in rows]}
 
 
+def _page(items, page, size=6):
+    pages = max(1, (len(items) + size - 1) // size)
+    page = min(max(0, page), pages - 1)
+    return items[page * size:(page + 1) * size], page, pages
+
+
+def _add_pager(rows, page, pages, prefix, back='⬅ Назад', forward='Далее ➡'):
+    pager = []
+    if page:
+        pager.append((back, f'{prefix}{page - 1}'))
+    if page + 1 < pages:
+        pager.append((forward, f'{prefix}{page + 1}'))
+    if pager:
+        rows.append(pager)
+
+
 def profile_edit_notice(message: str, result: dict) -> str:
     if result.get('queue_update_failed'):
         return message + ' Не удалось обновить очередь. Проверьте ожидающие заявки.'
@@ -145,16 +161,9 @@ class PersonalProfileControls:
         if len(profiles) == 1 and not self._is_admin(chat_id):
             self._send_profile_panel(chat_id, profiles[0], message_id, personal_home=True)
             return
-        pages = max(1, (len(profiles) + 5) // 6)
-        page = min(max(0, page), pages - 1)
-        rows = [[(profile.label[:55], f'p:{profile_token(profile.key)}:open')] for profile in profiles[page * 6:page * 6 + 6]]
-        pager = []
-        if page:
-            pager.append(('⬅ Назад', f'nav:recipients:{page - 1}'))
-        if page + 1 < pages:
-            pager.append(('Далее ➡', f'nav:recipients:{page + 1}'))
-        if pager:
-            rows.append(pager)
+        visible, page, pages = _page(profiles, page)
+        rows = [[(profile.label[:55], f'p:{profile_token(profile.key)}:open')] for profile in visible]
+        _add_pager(rows, page, pages, 'nav:recipients:')
         rows.append([('🆔 Мой ID', 'nav:myid'), ('⬅ Главное меню', 'nav:main')])
         text = 'Выберите профиль' if profiles else self._no_profiles_text(chat_id)
         if pages > 1:
@@ -245,12 +254,11 @@ class PersonalProfileControls:
             lines.append(f'Текст: {preview}' if messages['count'] == 1 else f'Своих вариантов: {messages["count"]}')
         else:
             lines.append('Текст из общего набора' if messages['count'] else 'Добавьте текст сообщения.')
-        pages = max(1, (len(targets) + 7) // 8)
-        page = min(max(0, page), pages - 1)
+        visible, page, pages = _page(targets, page, size=8)
         if not targets:
             rows.append([('＋ Добавить адресата', prefix + 'target:0')])
         rows.append([('✏ Мой текст', prefix + 'messages'), ('🕘 История', prefix + 'history')])
-        for index, target in enumerate(targets[page * 8:page * 8 + 8], start=page * 8):
+        for index, target in enumerate(visible, start=page * 8):
             state = self.adapter.get_target_state(target['name'], profile.key)
             label = (target.get('url') or target['name']).rstrip('/').split('/')[-1]
             number = f'{index + 1}. ' if len(targets) > 1 else ''
@@ -261,13 +269,7 @@ class PersonalProfileControls:
             rows.append([(f'Изменить {index + 1}' if number else 'Изменить', prefix + 'target' + suffix),
                          (f'🔥 Серия {index + 1}' if number else '🔥 Серия', prefix + 'streak' + suffix),
                          (f'Удалить {index + 1}' if number else 'Удалить', prefix + 'remove' + suffix)])
-        pager = []
-        if page:
-            pager.append(('⬅ Адресаты', prefix + f'open:{page - 1}'))
-        if page + 1 < pages:
-            pager.append(('Адресаты ➡', prefix + f'open:{page + 1}'))
-        if pager:
-            rows.append(pager)
+        _add_pager(rows, page, pages, prefix + 'open:', '⬅ Адресаты', 'Адресаты ➡')
         if targets:
             rows.append([('＋ Добавить адресата', prefix + 'add')])
         if admin:
@@ -700,19 +702,12 @@ class PersonalProfileControls:
             raise PermissionError('Только для администратора.')
         self._clear_pending(chat_id)
         ids = sorted(self.settings.allowed_chat_ids)
-        pages = max(1, (len(ids) + 5) // 6)
-        page = min(max(0, page), pages - 1)
+        visible, page, pages = _page(ids, page)
         rows = [[('➕ Добавить пользователя', 'access:add')]]
-        for user_id in ids[page * 6:page * 6 + 6]:
+        for user_id in visible:
             role = 'Администратор' if self._is_admin(user_id) else 'Пользователь'
             rows.append([(f'{role} · {user_id}', f'access:user:{user_id}')])
-        pager = []
-        if page:
-            pager.append(('⬅ Назад', f'access:page:{page - 1}'))
-        if page + 1 < pages:
-            pager.append(('Далее ➡', f'access:page:{page + 1}'))
-        if pager:
-            rows.append(pager)
+        _add_pager(rows, page, pages, 'access:page:')
         rows.append([('🏠 Главное меню', 'nav:main')])
         self._safe_edit_or_send(chat_id, 'Пользователи и права\n\n'
             'Пользователь управляет своим профилем. Администратор — всеми профилями и доступом.\n'

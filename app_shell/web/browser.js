@@ -375,9 +375,7 @@ function bindSimpleLogin() {
     try {
       setLoginBusy(true, key);
       $("#simple-login-status").textContent = "Открываем вход…";
-      const result = await api('/api/login/start', { method: 'POST', body: JSON.stringify({
-        profile: key, method: button.dataset.loginMethod,
-      }) });
+      const result = await postJson('/api/login/start', {profile: key, method: button.dataset.loginMethod});
       loginId = result.id;
       revision = null;
       remember(loginId);
@@ -394,14 +392,14 @@ function bindSimpleLogin() {
     const value = input.value;
     input.value = "";
     try {
-      show(await api('/api/login/input', { method: 'POST', body: JSON.stringify({ id: loginId, value }) }));
+      show(await postJson('/api/login/input', {id: loginId, value}));
     } catch (error) { $("#simple-login-status").textContent = error.message; }
   });
   for (const action of ["check", "refresh", "cancel", "request_code"]) {
     $(`#simple-login-${action}`).addEventListener("click", async () => {
       try {
         $("#simple-login-value").value = "";
-        show(await api(`/api/login/${action}`, { method: 'POST', body: JSON.stringify({ id: loginId }) }));
+        show(await postJson(`/api/login/${action}`, {id: loginId}));
       } catch (error) { $("#simple-login-status").textContent = error.message; }
     });
   }
@@ -475,7 +473,7 @@ function bindLegacyRecovery() {
     const request = recoveryRequest;
     button.disabled = true;
     try {
-      const data = await api('/api/protection/recovery', { method: 'POST', body: '{}' });
+      const data = await postJson('/api/protection/recovery', {});
       if (request !== recoveryRequest || state.activeView !== "browser") return;
       if (data.key_id && data.key_id !== protectionKeyId) {
         throw new Error("Ключ изменился. Обновите данные и создайте файл восстановления заново.");
@@ -509,7 +507,7 @@ function bindLegacyRecovery() {
       if (!file || file.size > 65536) throw new Error('Выберите небольшой файл восстановления .heart-recovery.');
       const packageData = JSON.parse(await file.text());
       if (request !== recoveryRequest || state.activeView !== "browser") return;
-      await api('/api/protection/restore', { method: 'POST', body: JSON.stringify({ package: packageData, phrase }) });
+      await postJson('/api/protection/restore', {package: packageData, phrase});
       await loadLegacyRecovery();
       await refresh({ full: true });
       toast("Прежний ключ восстановлен.");
@@ -536,15 +534,11 @@ function bindBrowserActions() {
     if (event.target.closest(".backup-check")) updateSelectedBackupButton();
   });
 
-  $("#auth-backup-button").addEventListener("click", async () => {
-    const button = $("#auth-backup-button");
+  $("#auth-backup-button").addEventListener("click", async ({currentTarget: button}) => {
     const key = $("#bot-profile").value;
     button.disabled = true;
     try {
-      const result = await api("/api/auth-backup", {
-        method: "POST",
-        body: JSON.stringify({ bot_profile_key: key }),
-      });
+      const result = await postJson("/api/auth-backup", { bot_profile_key: key });
       if ($("#bot-profile").value !== key) { toast(`Копия авторизации создана для профиля «${key}».`); return; }
       renderMaintenanceResult("Резервная копия авторизации", result);
       const status = $("#auth-backup-result");
@@ -562,30 +556,21 @@ function bindBrowserActions() {
     }
   });
 
-  $("#maintenance-button").addEventListener("click", async () => {
-    const button = $("#maintenance-button");
+  $("#maintenance-button").addEventListener("click", async ({currentTarget: button}) => {
     const confirmed = await confirmBrowserAction({
       title: "Очистить кэш и старые копии?",
       message: `Профиль «${$("#bot-profile").value}». Будут удалены ненужные временные данные. Последние резервные копии сохранятся.`,
       confirmLabel: "Очистить",
     });
     if (!confirmed) return;
-    button.disabled = true;
-    try {
-      const result = await api("/api/maintenance", {
-        method: "POST",
-        body: JSON.stringify({
-          bot_profile_key: $("#bot-profile").value,
-        }),
+    return runButtonTask(button, async () => {
+      const result = await postJson("/api/maintenance", {
+        bot_profile_key: $("#bot-profile").value,
       });
       renderMaintenanceResult("Обслуживание", result);
       toast(`Обслуживание завершено · ${formatBytes(result.freed_bytes || 0)}`);
       await refresh();
-    } catch (error) {
-      toast(error.message);
-    } finally {
-      button.disabled = false;
-    }
+    });
   });
 
   for (const action of ["open", "verify", "cancel"]) {
@@ -652,8 +637,7 @@ function bindBrowserActions() {
     });
   }
 
-  $("#session-import-button").addEventListener("click", async () => {
-    const button = $("#session-import-button");
+  $("#session-import-button").addEventListener("click", async ({currentTarget: button}) => {
     const key = $("#bot-profile").value;
     const input = $("#session-request");
     const status = $("#session-import-result");
@@ -680,8 +664,7 @@ function bindBrowserActions() {
     }
   });
 
-  $("#import-button").addEventListener("click", async () => {
-    const button = $("#import-button");
+  $("#import-button").addEventListener("click", async ({currentTarget: button}) => {
     const confirmed = await confirmBrowserAction({
       title: "Импортировать данные из Chrome?",
       message: "Данные выбранного профиля Chrome будут скопированы в профиль приложения. Текущая авторизация может измениться.",
@@ -689,15 +672,11 @@ function bindBrowserActions() {
       danger: false,
     });
     if (!confirmed) return;
-    button.disabled = true;
-    try {
-      const result = await api("/api/import-chrome", {
-        method: "POST",
-        body: JSON.stringify({
-          chrome_profile_id: $("#chrome-profile").value,
-          bot_profile_key: $("#bot-profile").value,
-          copy_mode: $("#import-mode").value,
-        }),
+    return runButtonTask(button, async () => {
+      const result = await postJson("/api/import-chrome", {
+        chrome_profile_id: $("#chrome-profile").value,
+        bot_profile_key: $("#bot-profile").value,
+        copy_mode: $("#import-mode").value,
       });
       const cookies = result.cookies || {};
       const cookieText = cookies.copied ? ` · записей авторизации: ${cookies.kept}/${cookies.before}` : "";
@@ -706,39 +685,26 @@ function bindBrowserActions() {
       const backoffText = result.auth_backoff_preserved ? " · пауза входа сохранена до подтверждения сессии" : "";
       toast(`Импортирована ${modeText} · ${formatBytes(result.size_bytes)}${cookieText}${recoveryText}${backoffText}`);
       await refresh();
-    } catch (error) {
-      toast(error.message);
-    } finally {
-      button.disabled = false;
-    }
+    });
   });
 
-  $("#compact-browser-button").addEventListener("click", async () => {
-    const button = $("#compact-browser-button");
+  $("#compact-browser-button").addEventListener("click", async ({currentTarget: button}) => {
     const confirmed = await confirmBrowserAction({
       title: "Очистить кэш профиля?",
       message: "Временные файлы браузера будут удалены. Авторизация и рабочие cookies сохранятся.",
       confirmLabel: "Очистить",
     });
     if (!confirmed) return;
-    button.disabled = true;
-    try {
-      const result = await api("/api/compact-browser", {
-        method: "POST",
-        body: JSON.stringify({
-          bot_profile_key: $("#bot-profile").value,
-          filter_cookies: true,
-        }),
+    return runButtonTask(button, async () => {
+      const result = await postJson("/api/compact-browser", {
+        bot_profile_key: $("#bot-profile").value,
+        filter_cookies: true,
       });
       const cookies = (result.cookies || [])[0] || {};
       const cookieText = cookies.copied ? ` · cookies ${cookies.kept}/${cookies.before}` : "";
       toast(`Профиль очищен · освобождено ${formatBytes(result.freed_bytes)}${cookieText}`);
       await refresh();
-    } catch (error) {
-      toast(error.message);
-    } finally {
-      button.disabled = false;
-    }
+    });
   });
 
   $("#prune-backups-button").addEventListener("click", async () => {
@@ -753,12 +719,9 @@ function bindBrowserActions() {
         confirmLabel: "Удалить",
       });
       if (!confirmed) return;
-      const result = await api("/api/prune-browser-backups", {
-        method: "POST",
-        body: JSON.stringify({
-          bot_profile_key: $("#bot-profile").value,
-          keep_latest: 1,
-        }),
+      const result = await postJson("/api/prune-browser-backups", {
+        bot_profile_key: $("#bot-profile").value,
+        keep_latest: 1,
       });
       toast(`Старые копии удалены · ${result.removed_count} · освобождено ${formatBytes(result.freed_bytes)}`);
       await loadSelectedBrowserProfile();
@@ -791,9 +754,8 @@ function bindBrowserActions() {
     const status = $("#auth-backup-result");
     status.textContent = "Проверяем копию и сохраняем текущие данные…";
     try {
-      const result = await api("/api/restore-auth-backup", {
-        method: "POST",
-        body: JSON.stringify({ bot_profile_key: key, name: item.name, revision: item.revision, include_global: false }),
+      const result = await postJson("/api/restore-auth-backup", {
+        bot_profile_key: key, name: item.name, revision: item.revision, include_global: false,
       });
       const outcome = result.browser_restored === false
         ? "В копии нет файлов браузера. Вход не изменён."
@@ -816,8 +778,7 @@ function bindBrowserActions() {
     }
   });
 
-  $("#delete-selected-backups-button").addEventListener("click", async () => {
-    const button = $("#delete-selected-backups-button");
+  $("#delete-selected-backups-button").addEventListener("click", async ({currentTarget: button}) => {
     const items = selectedBackupItems();
     if (!items.length) {
       toast("Выберите копию для удаления");
@@ -831,12 +792,9 @@ function bindBrowserActions() {
     if (!confirmed) return;
     button.disabled = true;
     try {
-      const result = await api("/api/delete-backups", {
-        method: "POST",
-        body: JSON.stringify({
-          bot_profile_key: $("#bot-profile").value,
-          items,
-        }),
+      const result = await postJson("/api/delete-backups", {
+        bot_profile_key: $("#bot-profile").value,
+        items,
       });
       toast(result.skipped_count ? "Часть копий изменилась или недоступна. Обновите список."
         : "Удалено " + result.removed_count + " · освобождено " + formatBytes(result.freed_bytes));

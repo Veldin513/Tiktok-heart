@@ -1,7 +1,6 @@
 """Profile-local summaries for the desktop journal and Telegram. Never return raw event payloads."""
 from __future__ import annotations
 
-import math
 import re
 from pathlib import Path
 
@@ -20,6 +19,7 @@ from yara_app.run_results import (
 
 _TERMINAL_STATUS = {'run_failed': 'failed', 'run_skipped': 'skipped', 'run_stopped': 'stopped'}
 _END = ('run_finished', *_TERMINAL_STATUS)
+_VERIFY_CHAT = 'Перед повтором проверьте чат TikTok.'
 _REASONS = {
     'cooldown': 'Ещё не закончилась пауза между отправками.',
     'recent_guard': 'Недавно уже отправляли сообщение.',
@@ -37,8 +37,8 @@ _REASONS = {
     'auth_check_inconclusive': 'Не удалось проверить вход в TikTok. Повторите проверку позже.',
     'session_import_required': 'Войдите в TikTok заново.',
     'previous_unconfirmed': PREVIOUS_UNCONFIRMED,
-    'delivery_unconfirmed': 'Перед повтором проверьте чат TikTok.',
-    'send_failed': 'Перед повтором проверьте чат TikTok.',
+    'delivery_unconfirmed': _VERIFY_CHAT,
+    'send_failed': _VERIFY_CHAT,
     'send_rejected': 'TikTok отклонил сообщение.',
     'send_not_attempted': 'Чат недоступен. Отправка не начиналась.',
     'target_error': 'Не удалось обработать адресата. Подробности в событиях журнала.',
@@ -49,7 +49,15 @@ _REASONS = {
 
 
 def _number(value):
-    return value if type(value) in (float, int) and 0 <= value < 10**12 and math.isfinite(value) else None
+    return value if type(value) in (float, int) and 0 <= value < 10**12 else None
+
+
+def _completed_at(record):
+    return _number(record.get('completed_at')) or _number(record.get('timestamp'))
+
+
+def _report_counts(report):
+    return {field: _number(report.get(field)) for field in ('sent_count', 'failed_count')}
 
 
 def _target(item):
@@ -192,7 +200,7 @@ def _last_history_id(history):
         if event.get('event') in ('run_started', 'target_result', 'phase_timing', *_END):
             identity = event.get('run_id')
             if (event['event'] in _END and isinstance(identity, str) and re.fullmatch('[a-f0-9]{32}', identity)
-                    and (_number(event.get('timestamp')) or _number(event.get('completed_at')))):
+                    and _completed_at(event)):
                 return identity
             break
     return None
@@ -224,7 +232,7 @@ def display_run(adapter, run, running, *, revision=None):
         group['marker'] = _interrupted(run) if interrupted else _incomplete(run)
     record = _terminal_record(group)
     incomplete = record['reason'] == 'run_incomplete'
-    stamp = _number(record.get('completed_at')) or _number(record.get('timestamp'))
+    stamp = _completed_at(record)
     fields = {
         'status': record.get('status') or 'unknown', 'is_active': False, 'reason': record['reason'],
         'dry_run': record['dry_run'], 'outcome': outcome(record), 'updated_at': stamp or run['updated_at'],
@@ -236,8 +244,7 @@ def display_run(adapter, run, running, *, revision=None):
     if missing:
         fields.update(run_id=identity, duration_seconds=_number(record.get('duration_seconds')) or 0)
     if not run.get('notification') and group.get('notification'):
-        fields['notification'] = {name: _number(group['notification'].get(name))
-                                  for name in ('sent_count', 'failed_count')}
+        fields['notification'] = _report_counts(group['notification'])
     if key and history.get('status') == 'ok':
         adapter._last_run_display = key, fields
     return {**run, **fields, 'outcome': dict(fields['outcome'])}
@@ -307,20 +314,20 @@ def _rows(groups):
             continue
         record = _terminal_record(group)
         view = group.get('saved_outcome') or outcome(record)
-        reason = _REASONS.get(str(record.get('reason') or ''), '')
-        if not group['targets'] and record.get('reason') in SAVE_WARNINGS:
-            reason = SAVE_WARNINGS[record['reason']]
-        if view['code'] == 'unknown' and reason != _REASONS['delivery_unconfirmed']:
-            reason = (reason + ' ' + _REASONS['delivery_unconfirmed']).strip()
-        report = group.get('notification', {})
+        code = record['reason']
+        reason = _REASONS.get(code, '')
+        if not group['targets'] and code in SAVE_WARNINGS:
+            reason = SAVE_WARNINGS[code]
+        if view['code'] == 'unknown' and reason != _VERIFY_CHAT:
+            reason = (reason + ' ' + _VERIFY_CHAT).strip()
         rows.append({
             'run_id': identity if isinstance(identity, str) else '',
-            'at': _number(record.get('completed_at')) or _number(record.get('timestamp')),
+            'at': _completed_at(record),
             'duration': _number(record.get('duration_seconds')),
             'total': _number(record.get('total_targets')),
             'check': record.get('dry_run') is True,
             'outcome': view, 'reason': reason,
-            'reports': {field: _number(report.get(field)) for field in ('sent_count', 'failed_count')},
+            'reports': _report_counts(group.get('notification', {})),
             'steps': group.get('steps', []),
             'targets': [_target(item) for item in group['targets']],
         })

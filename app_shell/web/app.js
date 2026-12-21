@@ -152,6 +152,10 @@ async function api(path, options = {}) {
   }
 }
 
+function postJson(path, fields, options = {}) {
+  return api(path, {...options, method: "POST", body: JSON.stringify(fields)});
+}
+
 function text(value, fallback = "--") {
   if (value === null || value === undefined || value === "") return fallback;
   return String(value);
@@ -884,8 +888,8 @@ function validQueuePosition(position) {
 }
 
 async function readLaunchReceipt(token) {
-  const receipt = await api("/api/launch-result", {
-    method: "POST", headers: {"X-Launch-Id": token}, body: "{}", timeoutMs: 12000,
+  const receipt = await postJson("/api/launch-result", {}, {
+    headers: {"X-Launch-Id": token}, timeoutMs: 12000,
   });
   if (receipt?.status === "queued" && validQueuePosition(receipt.queue_position)) {
     return {queued: true, queue_position: receipt.queue_position};
@@ -901,7 +905,7 @@ async function sendLaunch(path, payload) {
   const dryRun = payload.dry_run ?? (key === state.launchProfileKey && state.activeView === "overview"
     ? $("#launch-selected").dataset.dryRun === "true" : state.diagnostics?.state?.dry_run);
   try {
-    const data = await api(path, {method: "POST", headers: {"X-Launch-Id": token}, body: JSON.stringify(payload)});
+    const data = await postJson(path, payload, {headers: {"X-Launch-Id": token}});
     const worker = data?.worker || data;
     if (worker?.queued === true && validQueuePosition(worker.queue_position)) return data;
     if (worker?.running === true && !worker.queued) return data;
@@ -950,7 +954,7 @@ async function verifyLaunches() {
 function postProfileAction(payload) {
   return trackProfileAction(payload.action, payload.profile_key, () => payload.action === "start"
     ? sendLaunch("/api/profile-action", payload)
-    : api("/api/profile-action", {method: "POST", body: JSON.stringify(payload)}));
+    : postJson("/api/profile-action", payload));
 }
 
 async function trackProfileAction(action, key, send) {
@@ -1831,8 +1835,7 @@ function bindSettingsRecovery() {
     try {
       if (recreate) {
         try {
-          await api(copy ? "/api/recover-profiles" : "/api/recover-controls",
-            {method: "POST", body: JSON.stringify({revision, copy})});
+          await postJson(copy ? "/api/recover-profiles" : "/api/recover-controls", {revision, copy});
         } catch (error) {
           message = error.message;
         }
@@ -2040,7 +2043,7 @@ async function refresh(options = {}) {
 // A lost reply is not a rejected command. Read fresh state without replaying the POST.
 async function postSetup(path, fields) {
   try {
-    const data = await api(path, {method: "POST", body: JSON.stringify(fields)});
+    const data = await postJson(path, fields);
     return {confirmed: true, data};
   } catch (error) {
     if (!(error instanceof ConnectionError)) throw error;
@@ -2253,7 +2256,7 @@ async function performAction(payload) {
   try {
     result = action === "restart_worker" || action === "restart_all"
       ? await sendLaunch("/api/action", payload)
-      : await api("/api/action", {method: "POST", body: JSON.stringify(payload)});
+      : await postJson("/api/action", payload);
   } catch (error) {
     if (error instanceof UnconfirmedLaunch) return false;
     if (stopping) {
@@ -2328,7 +2331,7 @@ function renderMaintenanceResult(title, result = {}) {
 }
 
 function openAppPath(payload) {
-  return api("/api/open-path", {method: "POST", body: JSON.stringify(payload)});
+  return postJson("/api/open-path", payload);
 }
 
 function parentPath(path) {
@@ -2337,22 +2340,25 @@ function parentPath(path) {
   return index > 0 ? normalized.slice(0, index) : normalized;
 }
 
-async function runWorkerSelfTestFromButton(button) {
-  if (!button) return;
+async function runButtonTask(button, task) {
   button.disabled = true;
   try {
-    const result = await api("/api/worker-self-test", {
-      method: "POST",
-      body: JSON.stringify({ no_browser: true }),
-    });
-    renderMaintenanceResult("Проверка worker", result);
-    toast(result.ok ? "Self-test пройден" : "Self-test требует внимания");
-    await refresh();
+    await task();
   } catch (error) {
     toast(error.message);
   } finally {
     button.disabled = false;
   }
+}
+
+function runWorkerSelfTestFromButton(button) {
+  if (!button) return;
+  return runButtonTask(button, async () => {
+    const result = await postJson("/api/worker-self-test", { no_browser: true });
+    renderMaintenanceResult("Проверка worker", result);
+    toast(result.ok ? "Self-test пройден" : "Self-test требует внимания");
+    await refresh();
+  });
 }
 
 function restoreServiceFocus(control, status) {
@@ -2456,6 +2462,13 @@ async function refreshEditor(load) {
   }
 }
 
+function onButtonClick(selector, handle) {
+  document.addEventListener("click", event => {
+    const button = event.target.closest(selector);
+    if (button) handle(button);
+  });
+}
+
 function bindActions() {
   $("#targets-list").addEventListener("input", event => {
     const field = event.target.closest("[data-streak-input]");
@@ -2504,17 +2517,14 @@ function bindActions() {
     }
   });
   const refreshMessages = bindMessageEditor();
-  document.addEventListener("click", async event => {
-    const button = event.target.closest('[data-remove-target]');
-    if (!button) return;
+  onButtonClick("[data-remove-target]", async button => {
     const profile = state.diagnostics?.profiles?.items?.find(p => p.key === button.dataset.profileKey);
     const index = Number(button.dataset.removeTarget);
     const target = profile?.targets?.[index];
     if (!target) return;
     const profileName = distinctProfileNames(state.diagnostics.profiles.items).get(profile.key);
     if (!await confirmAction({title: "Удалить адресата?", message: `Убрать ${target.name} из профиля ${profileName}? История сохранится.`, confirmLabel: "Удалить", danger:true})) return;
-    button.disabled = true;
-    try {
+    return runButtonTask(button, async () => {
       const {confirmed, data} = await postSetup("/api/target-action", {
         action: "remove", profile_key: profile.key, index, target_name: target.name, profile_url: target.url || null,
       });
@@ -2533,11 +2543,7 @@ function bindActions() {
       }
       const notice = profileEditNotice("Адресат удалён", data);
       toast(refreshed ? notice : notice + " Обновите список адресатов.");
-    } catch (error) {
-      toast(error.message);
-    } finally {
-      button.disabled = false;
-    }
+    });
   });
   bindBrowserActions();
   bindQueueActions();
@@ -2669,9 +2675,7 @@ function bindActions() {
     loadSelectedBrowserProfile().catch((error) => toast(error.message));
   });
 
-  document.addEventListener("click", async (event) => {
-    const button = event.target.closest("[data-action]");
-    if (!button) return;
+  onButtonClick("[data-action]", async button => {
     const restoreFocus = document.activeElement === button;
     button.disabled = true;
     button.setAttribute("aria-busy", "true");
@@ -2690,9 +2694,7 @@ function bindActions() {
     }
   });
 
-  document.addEventListener("click", async (event) => {
-    const button = event.target.closest("[data-profile-select], [data-queue-profile]");
-    if (!button) return;
+  onButtonClick("[data-profile-select], [data-queue-profile]", button => {
     if (button.dataset.queueProfile) $("#profile-search").value = "";
     state.selectedProfileKey = button.dataset.profileSelect || button.dataset.queueProfile;
     renderProfiles(state.diagnostics || {});
@@ -2702,23 +2704,16 @@ function bindActions() {
     else $("#profiles-list .selected [data-profile-select]")?.focus({preventScroll: !button.dataset.queueProfile});
   });
 
-  document.addEventListener("click", (event) => {
-    const button = event.target.closest("[data-go-view]");
-    if (!button) return;
+  onButtonClick("[data-go-view]", button => {
     activateView(button.dataset.goView);
   });
 
-  document.addEventListener("click", (event) => {
-    const button = event.target.closest("[data-open-log-source]");
-    if (!button) return;
+  onButtonClick("[data-open-log-source]", button => {
     activateView("logs", button.dataset.openLogSource);
   });
 
-  document.addEventListener("click", async (event) => {
-    const button = event.target.closest("[data-open-kind], [data-open-path], [data-open-current-log]");
-    if (!button) return;
-    button.disabled = true;
-    try {
+  onButtonClick("[data-open-kind], [data-open-path], [data-open-current-log]", button => {
+    return runButtonTask(button, async () => {
       let payload = {};
       if (button.hasAttribute("data-open-current-log")) {
         payload = { path: state.currentLogPath };
@@ -2737,16 +2732,10 @@ function bindActions() {
       }
       const result = await openAppPath(payload);
       toast(`Открыто: ${result.path}`);
-    } catch (error) {
-      toast(error.message);
-    } finally {
-      button.disabled = false;
-    }
+    });
   });
 
-  document.addEventListener("click", async (event) => {
-    const button = event.target.closest("[data-copy-path], [data-copy-text]");
-    if (!button) return;
+  onButtonClick("[data-copy-path], [data-copy-text]", async button => {
     const value = button.dataset.copyText ?? button.dataset.copyPath ?? "";
     const label = button.dataset.copyLabel || (button.dataset.copyText !== undefined ? "Ссылка" : "Путь");
     const success = button.dataset.copyText !== undefined ? `${label} скопирована` : `${label} скопирован`;
@@ -2758,27 +2747,15 @@ function bindActions() {
     }
   });
 
-  document.addEventListener("click", async (event) => {
-    const button = event.target.closest("[data-export-diagnostics]");
-    if (!button) return;
-    button.disabled = true;
-    try {
-      const result = await api("/api/export-diagnostics", {
-        method: "POST",
-        body: JSON.stringify({ format: button.dataset.exportDiagnostics }),
-      });
+  onButtonClick("[data-export-diagnostics]", button => {
+    return runButtonTask(button, async () => {
+      const result = await postJson("/api/export-diagnostics", { format: button.dataset.exportDiagnostics });
       toast(`Диагностика экспортирована: ${result.name}`);
       await openAppPath({ path: result.path });
-    } catch (error) {
-      toast(error.message);
-    } finally {
-      button.disabled = false;
-    }
+    });
   });
 
-  document.addEventListener("click", async (event) => {
-    const button = event.target.closest("[data-profile-action]");
-    if (!button) return;
+  onButtonClick("[data-profile-action]", async button => {
     const op = button.dataset.profileAction;
     const key = button.dataset.profileKey;
     if (profileActionPending(op, key)) return;
@@ -2804,9 +2781,8 @@ function bindActions() {
     }
   });
 
-  document.addEventListener("click", async (event) => {
-    const button = event.target.closest("[data-target-action]");
-    if (!button || button.disabled) return;
+  onButtonClick("[data-target-action]", async button => {
+    if (button.disabled) return;
     const row = button.closest(".target-item");
     const profileKey = button.dataset.profileKey;
     const displayedRecipient = () => {
@@ -2853,17 +2829,14 @@ function bindActions() {
           }
         }
       }
-      const result = await api("/api/target-action", {
-        method: "POST",
-        body: JSON.stringify({
-          action: button.dataset.targetAction,
-          expected_streak: expectedStreak,
-          reviewed_guard: button.dataset.unconfirmed === "true" ? button.dataset.guardRevision : "",
-          profile_key: button.dataset.profileKey,
-          profile_url: profileUrl,
-          target_name: button.dataset.targetName,
-          value,
-        }),
+      const result = await postJson("/api/target-action", {
+        action: button.dataset.targetAction,
+        expected_streak: expectedStreak,
+        reviewed_guard: button.dataset.unconfirmed === "true" ? button.dataset.guardRevision : "",
+        profile_key: button.dataset.profileKey,
+        profile_url: profileUrl,
+        target_name: button.dataset.targetName,
+        value,
       });
       if (streakInput) {
         if (result?.value !== value) throw new ConnectionError("Число дней не подтверждено.");
@@ -3096,22 +3069,13 @@ function bindActions() {
     button.addEventListener("click", () => runWorkerSelfTestFromButton(button));
   }
 
-  $("#project-backup-button").addEventListener("click", async () => {
-    const button = $("#project-backup-button");
-    button.disabled = true;
-    try {
-      const result = await api("/api/project-backup", {
-        method: "POST",
-        body: JSON.stringify({}),
-      });
+  $("#project-backup-button").addEventListener("click", ({currentTarget: button}) => {
+    return runButtonTask(button, async () => {
+      const result = await postJson("/api/project-backup", {});
       renderMaintenanceResult("Резервная копия исходников", result);
       toast(`Копия исходников создана · ${formatBytes(result.size_bytes || 0)}`);
       if (result.path) await openAppPath({path: parentPath(result.path)});
-    } catch (error) {
-      toast(error.message);
-    } finally {
-      button.disabled = false;
-    }
+    });
   });
 }
 

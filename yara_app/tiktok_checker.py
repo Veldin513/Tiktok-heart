@@ -209,52 +209,52 @@ def cooldown_bypass_reason() -> str | None:
     return 'pc_startup' if force_send_on_boot() else None
 
 
+def _record_skip(summary: RunSummary, target: str, reason: str, *, error=None, **history) -> None:
+    result = dict(target=target, success=False, skipped=True, reason=reason)
+    if error is not None:
+        result['error'] = error
+    summary.add_result(**result)
+    _append_run_history('target_result', **result, **history)
+
+
+def _record_cooldown(summary: RunSummary, target: str, cooldown, bypass: str | None, *, preflight=False) -> None:
+    details = {'seconds_left': cooldown.seconds_left}
+    if preflight:
+        details['preflight'] = True
+    if bypass:
+        if not preflight:
+            logger.info('[%s] Запуск без ожидания конца паузы. Осталось %s.', target, format_duration(cooldown.seconds_left))
+        _append_run_history('target_cooldown_bypass', target=target, reason=bypass, **details)
+        return
+    passed = 'unknown' if preflight else 'неизвестно'
+    if cooldown.hours_passed is not None:
+        passed = format_duration(int(cooldown.hours_passed * 3600))
+    message = '[%s] Пауза между отправками. Прошло %s, осталось %s.' if preflight else '[%s] Рано. Прошло %s. Осталось %s.'
+    logger.info(message, target, passed, format_duration(cooldown.seconds_left))
+    _record_skip(summary, target, 'cooldown', **details)
+
+
 def ready_targets_for_run(targets: list[Target], summary: RunSummary) -> list[Target]:
     ready: list[Target] = []
     bypass_reason = cooldown_bypass_reason()
     for target in targets:
         guard = read_send_guard(target_guard_path(target.name))
         if guard and guard['status'] == 'unconfirmed':
-            summary.add_result(target=target.name, success=False, skipped=True, reason='previous_unconfirmed')
-            _append_run_history('target_result', target=target.name, success=False, skipped=True, reason='previous_unconfirmed')
+            _record_skip(summary, target.name, 'previous_unconfirmed')
             continue
         try:
             cooldown = store.get_cooldown_status(target.name)
         except InvalidSendTime as exc:
-            summary.add_result(target=target.name, success=False, skipped=True, reason='previous_unconfirmed', error=str(exc))
-            _append_run_history('target_result', target=target.name, success=False, skipped=True,
-                                reason='previous_unconfirmed', error=str(exc))
+            _record_skip(summary, target.name, 'previous_unconfirmed', error=str(exc))
             continue
         if (cooldown.allowed or bypass_reason) and guard and time.time() < guard_deadline(guard, TARGET_SEND_GUARD_SECONDS):
-            summary.add_result(target=target.name, success=False, skipped=True, reason='recent_guard')
-            _append_run_history('target_result', target=target.name, success=False, skipped=True, reason='recent_guard')
+            _record_skip(summary, target.name, 'recent_guard')
             continue
-        if cooldown.allowed:
-            ready.append(target)
-            continue
-        if bypass_reason:
-            _append_run_history(
-                'target_cooldown_bypass',
-                target=target.name,
-                reason=bypass_reason,
-                seconds_left=cooldown.seconds_left,
-                preflight=True,
-            )
-            ready.append(target)
-            continue
-        passed_text = 'unknown' if cooldown.hours_passed is None else format_duration(int(cooldown.hours_passed * 3600))
-        left_text = format_duration(cooldown.seconds_left)
-        logger.info('[%s] Пауза между отправками. Прошло %s, осталось %s.', target.name, passed_text, left_text)
-        summary.add_result(target=target.name, success=False, skipped=True, reason='cooldown')
-        _append_run_history(
-            'target_result',
-            target=target.name,
-            success=False,
-            skipped=True,
-            reason='cooldown',
-            seconds_left=cooldown.seconds_left,
-            preflight=True,
-        )
+        if not cooldown.allowed:
+            _record_cooldown(summary, target.name, cooldown, bypass_reason, preflight=True)
+            if not bypass_reason:
+                continue
+        ready.append(target)
     return ready
 
 
@@ -419,8 +419,7 @@ def _check_submission() -> None:
 def _skip_before_send(summary: RunSummary, target: str, reason: str) -> None:
     if reason == 'dry_run':
         logger.info('[%s] Проверка без отправки завершена.', target)
-    summary.add_result(target=target, success=False, skipped=True, reason=reason)
-    _append_run_history('target_result', target=target, success=False, skipped=True, reason=reason)
+    _record_skip(summary, target, reason)
 
 
 def process_target(page, target: Target, summary: RunSummary) -> None:
@@ -431,15 +430,8 @@ def process_target(page, target: Target, summary: RunSummary) -> None:
         cooldown = store.get_cooldown_status(target.name)
     if not cooldown.allowed:
         bypass_reason = cooldown_bypass_reason()
-        if bypass_reason:
-            logger.info('[%s] Запуск без ожидания конца паузы. Осталось %s.', target.name, format_duration(cooldown.seconds_left))
-            _append_run_history('target_cooldown_bypass', target=target.name, reason=bypass_reason, seconds_left=cooldown.seconds_left)
-        else:
-            passed_text = 'неизвестно' if cooldown.hours_passed is None else format_duration(int(cooldown.hours_passed * 3600))
-            left_text = format_duration(cooldown.seconds_left)
-            logger.info('[%s] Рано. Прошло %s. Осталось %s.', target.name, passed_text, left_text)
-            summary.add_result(target=target.name, success=False, skipped=True, reason='cooldown')
-            _append_run_history('target_result', target=target.name, success=False, skipped=True, reason='cooldown', seconds_left=cooldown.seconds_left)
+        _record_cooldown(summary, target.name, cooldown, bypass_reason)
+        if not bypass_reason:
             return
 
     with watch_chat_updates(page) as check_updates:
@@ -495,8 +487,7 @@ def _process_ready_target(page, target: Target, summary: RunSummary, check_updat
     if not guard_ok:
         reason = 'previous_unconfirmed' if guard.get('reason') == 'delivery_unconfirmed' else 'recent_guard'
         logger.warning('[%s] Повтор заблокирован. Проверьте предыдущую отправку.', target.name)
-        summary.add_result(target=target.name, success=False, skipped=True, reason=reason)
-        _append_run_history('target_result', target=target.name, success=False, skipped=True, reason=reason, guard=guard)
+        _record_skip(summary, target.name, reason, guard=guard)
         return
 
     def before_submit():
@@ -809,7 +800,7 @@ def check_tiktok_streak() -> None:
             return
         with sync_playwright() as playwright:
             logged_in, work_context, work_page = open_logged_in_work_browser(playwright)
-            if not logged_in:
+            if not logged_in or work_context is None or work_page is None:
                 terminal_status = 'failed'
                 terminal_reason = 'auth_failed'
                 log_lifecycle('worker_failed_auth', profile=ACTIVE_PROFILE)
@@ -817,14 +808,6 @@ def check_tiktok_streak() -> None:
                 _append_run_history('run_failed', reason='auth_failed')
                 return
             try:
-                if work_context is None or work_page is None:
-                    with timed_phase('work_browser_launch_reopen'):
-                        work_context = init_work_browser(playwright, PATHS.user_data_dir)
-                    work_page = work_context.pages[0] if work_context.pages else work_context.new_page()
-                    with timed_phase('work_browser_goto_messages_reopen'):
-                        goto_inbox(work_page, timeout=60000)
-                    with timed_phase('work_browser_captcha_check_reopen'):
-                        require_work_session(work_page)
                 stop_reason = stop_or_pause_reason()
                 if stop_reason:
                     terminal_status = 'stopped'

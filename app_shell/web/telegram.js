@@ -97,8 +97,7 @@ function bindTelegramSettings() {
   const choices = $('#telegram-chat-choices');
   const status = $('#telegram-settings-status');
   const token = $('#telegram-token');
-  const post = (action, data = {}) => api('/api/telegram/' + action, {
-    method: 'POST', body: JSON.stringify(data),
+  const post = (action, data = {}) => postJson('/api/telegram/' + action, data, {
     timeoutMs: action === 'test' ? Math.max(20000, 10000 + state.telegramRecipientCount * 12000) : 20000,
   });
   const changed = () => {

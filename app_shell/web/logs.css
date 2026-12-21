@@ -63,7 +63,6 @@
   text-decoration: none;
 }
 
-.log-block:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 @media (max-width: 760px) {
   .run-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   #view-logs > .panel { padding: 12px; }
@@ -591,12 +590,12 @@
   border-color: currentColor;
   background: var(--blue-soft);
 }
+.log-block:focus-visible,
 #logs .log-repeat:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 
 @container journal-lines (max-width: 410px) {
   #logs .log-event {
     grid-template-columns: auto minmax(0, 1fr) auto;
-    gap: 5px 12px;
     padding: 7px 4px;
   }
   #logs .log-level { text-indent: 0; width: auto; font-weight: 600; }
@@ -625,11 +624,11 @@
   align-items: baseline;
   gap: 4px 12px;
   min-width: 0;
-  font-size: 13px;
   line-height: 1.4;
   overflow-wrap: anywhere;
 }
 .prior-run, .availability-row, .run-target {
+  font-size: 13px;
   padding: 10px 0;
   border-top: 1px solid var(--line);
 }
@@ -644,7 +643,6 @@ button.prior-run {
   cursor: pointer;
   border-width: 1px 0 0;
 }
-button.prior-run:is(:hover, :focus-visible) strong { text-decoration: underline; text-underline-offset: 3px; }
 #home-last-result {
   display: block;
   padding: 0;
@@ -657,8 +655,9 @@ button.prior-run:is(:hover, :focus-visible) strong { text-decoration: underline;
 }
 #home-last-result:not(:is(.result-ok, .result-warn, .result-bad)) { color: inherit; }
 #home-last-result:enabled { cursor: pointer; }
+button.prior-run:is(:hover, :focus-visible) strong,
 #home-last-result:enabled:is(:hover, :focus-visible) { text-decoration: underline; text-underline-offset: 3px; }
-.availability-row, .run-target { grid-template-columns: minmax(0, 1fr) auto; }
+.availability-row { grid-template-columns: minmax(0, 1fr) auto; }
 .availability-row span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .prior-run time, .run-entry time, .run-count, .run-target span { color: var(--muted); }
 .run-count, .availability-row strong, .prior-run time { font-variant-numeric: tabular-nums; }

@@ -185,8 +185,8 @@ function renderWorkerQueue(queue, stopping = false) {
         (profileButton.disabled ? statusLine : profileButton).focus({preventScroll: true});
       }
       try {
-        await trackProfileAction("cancel_queue", item.profile, () => api("/api/worker-queue/cancel", {
-          method: "POST", body: JSON.stringify({profile: item.profile, cancel_token: item.cancel_token})
+        await trackProfileAction("cancel_queue", item.profile, () => postJson("/api/worker-queue/cancel", {
+          profile: item.profile, cancel_token: item.cancel_token,
         }));
       } catch (error) { toast(error.message); }
       await refresh().catch(error => toast(error.message));
@@ -223,7 +223,7 @@ function bindQueueActions() {
     button.addEventListener("click", async () => {
       button.disabled = true;
       try {
-        await api(path, {method: "POST", body: JSON.stringify(makePayload(button.dataset))});
+        await postJson(path, makePayload(button.dataset));
         toast(message);
       } catch (error) {
         toast(error.message);

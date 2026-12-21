@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,7 +24,13 @@ from urllib.parse import urlparse
 
 from yara_app.backups import BackupService
 from yara_app.delivery import guard_deadline, read_send_guard, send_guard_seconds
-from yara_app.desktop_diagnostics import DesktopDiagnostics, process_summary, read_log_tail, safe_json_check
+from yara_app.desktop_diagnostics import (
+    DesktopDiagnostics,
+    desktop_status,
+    profile_summary,
+    read_log_tail,
+    safe_json_check,
+)
 from yara_app.fileio import atomic_write_text, file_lock, missing_file, read_json, read_text
 from yara_app.journal_writer import append_event, login_action, rotate_if_full
 from yara_app.native_login import (
@@ -60,7 +67,6 @@ from yara_app.run_history import read_history_tail, run_file_stat
 from yara_app.run_results import attempt_reason, is_check_run, outcome
 from yara_app.runtime_paths import browser_profile_needs_recovery, extend_env_with_site_packages
 from yara_app.scheduler import WorkerScheduleService
-from yara_app.telegram_errors import polling_issue
 from yara_app.ttbot.models import (
     DUPLICATE_RECIPIENTS,
     InvalidSendTime,
@@ -325,7 +331,6 @@ class ProjectAdapter:
         profile_key = str(profile_name or self._read_active_profile_name_quick() or "default")
         self.active_profile_logs_dir = self._profile_logs_dir(profile_key)
         self.log_path = self.active_profile_logs_dir / LOG_NAME
-        self.auth_debug_log_path = self.active_profile_logs_dir / AUTH_DEBUG_LOG_NAME
         self.worker_stdout_path = self.active_profile_logs_dir / WORKER_STDOUT_NAME
         self.launcher_log_path = self.common_logs_dir / LAUNCHER_LOG_NAME
         self.telegram_log_path = self.common_logs_dir / TELEGRAM_LOG_NAME
@@ -1544,34 +1549,26 @@ class ProjectAdapter:
             raise FileNotFoundError(f"Chromium profile not found: {default_dir}")
 
         removed: list[dict[str, Any]] = []
-        freed_bytes = 0
+
+        def remove(path: Path, kind: str) -> None:
+            size = self._remove_profile_path_for_compact(path, user_data_dir)
+            if size:
+                removed.append({"path": str(path), "bytes": size, "type": kind})
+
         for base_dir in (default_dir, user_data_dir):
             for name in CHROMIUM_COMPACT_DIRS:
                 # Site/service-worker storage may hold device and session state.
-                if name == 'Service Worker':
-                    continue
-                target = base_dir / name
-                size = self._remove_profile_path_for_compact(target, user_data_dir)
-                if size:
-                    freed_bytes += size
-                    removed.append({"path": str(target), "bytes": size, "type": "dir"})
+                if name != "Service Worker":
+                    remove(base_dir / name, "dir")
             for name in CHROMIUM_COMPACT_FILES:
-                target = base_dir / name
-                size = self._remove_profile_path_for_compact(target, user_data_dir)
-                if size:
-                    freed_bytes += size
-                    removed.append({"path": str(target), "bytes": size, "type": "file"})
+                remove(base_dir / name, "file")
 
         indexeddb_dir = default_dir / "IndexedDB"
         dedicated = uses_google_chrome(user_data_dir)
         if indexeddb_dir.exists() and not dedicated:
             for item in indexeddb_dir.iterdir():
-                if self._is_tiktok_storage_name(item.name):
-                    continue
-                size = self._remove_profile_path_for_compact(item, user_data_dir)
-                if size:
-                    freed_bytes += size
-                    removed.append({"path": str(item), "bytes": size, "type": "indexeddb"})
+                if not self._is_tiktok_storage_name(item.name):
+                    remove(item, "indexeddb")
 
         cookie_results: list[dict[str, Any]] = []
         if filter_cookies and not dedicated:
@@ -1585,9 +1582,7 @@ class ProjectAdapter:
         return {
             "profile_key": profile_root.name,
             "user_data_dir": str(user_data_dir),
-            "removed_count": len(removed),
-            "removed": removed,
-            "freed_bytes": freed_bytes,
+            **self._cleanup_summary(removed),
             "size_bytes": self._dir_size_bytes(user_data_dir),
             "cookies": cookie_results,
         }
@@ -1978,17 +1973,13 @@ class ProjectAdapter:
     @staticmethod
     def _format_seconds_short(seconds: int) -> str:
         seconds = max(0, int(seconds))
-        if seconds <= 0:
+        if not seconds:
             return 'сейчас'
-        hours = seconds // 3600
-        minutes = (seconds % 3600) // 60
-        if hours and minutes:
-            return f'{hours} ч {minutes} мин'
-        if hours:
-            return f'{hours} ч'
+        hours, minutes = divmod(seconds // 60, 60)
+        parts = [f'{hours} ч'] if hours else []
         if minutes:
-            return f'{minutes} мин'
-        return 'меньше минуты'
+            parts.append(f'{minutes} мин')
+        return ' '.join(parts) or 'меньше минуты'
 
     @staticmethod
     def _review_revision(guard, invalid_time):
@@ -3508,50 +3499,21 @@ class ProjectAdapter:
     def live_status(self, *, defer_schedule: bool = False) -> dict[str, Any]:
         state = self.get_control_state()
         active_profile = str(state.get("active_profile") or "") or None
-        worker = self.get_worker_status()
-        telegram_status = self.get_telegram_bot_status()
-        telegram_ready, telegram_reason = self.telegram_bot_ready()
         profiles = self.get_profiles()
-        message_pool = self.active_message_stats(profiles, state)
-        run = self.get_current_run_snapshot()
-        if run['is_active'] or run.get('reason') == 'queue_interrupted' or not run['run_id']:
-            run = display_run(self, run, self._running_worker_profile(worker) == run['profile_name'])
+        status = desktop_status(self, profiles, state)
+        if defer_schedule:
+            # Populate the launch picker right away. Later live updates must
+            # preserve the detailed profile list from the full diagnostics.
+            status["profiles"]["items"] = [profile_summary(profile) for profile in profiles]
         return {
-            "app": self.app_metadata(),
+            **status,
             "mode": "live",
             "worker_queue": self.worker_queue().snapshot(),
-            "profile_login_confirmed": {profile.key: self.profile_login_confirmed(profile.key) for profile in profiles},
             "updated_at": time.time(),
-            "base_dir": str(self.base_dir),
-            "telegram_ready": telegram_ready,
-            "telegram_ready_reason": telegram_reason,
-            "worker": process_summary(worker),
-            "telegram_bot": {
-                "issue": polling_issue(self, telegram_status.pid if telegram_status.running else None),
-                **process_summary(telegram_status),
-            },
-            "state": state,
-            "profiles": {
-                "revision": self._profile_list_revision(profiles, state),
-                "total": len(profiles),
-                "enabled": sum(1 for profile in profiles if profile.enabled),
-                "active": sum(1 for profile in profiles if profile.active),
-                # Populate the launch picker before the scheduler and detailed
-                # recipient states are ready. Later live updates merge into the
-                # full list and must not overwrite those details.
-                **({"items": [
-                    {"key": profile.key, "label": profile.label, "active": profile.active,
-                     "enabled": profile.enabled, "target_count": profile.raw.get("target_count", 0)}
-                    for profile in profiles
-                ]} if defer_schedule else {}),
-            },
-            "message_pool": message_pool,
-            "message_pool_details": message_pool,
             "browser_profile": self.browser_profile_live_status(active_profile),
             # Startup immediately follows this snapshot with full diagnostics.
             "worker_schedule": ({"state": "pending"} if defer_schedule
                                 else self.get_worker_schedule_status_cached(max_age_seconds=180.0)),
-            "run": run,
             "queue": self.queue_snapshot(active_profile),
         }
 
@@ -3568,68 +3530,56 @@ class ProjectAdapter:
         shutil.rmtree(path, ignore_errors=True)
         return size if not path.exists() else 0
 
+    def _project_cache_dirs(self) -> Iterator[Path]:
+        yield self.base_dir / ".pytest_cache"
+        yield self.base_dir / "__pycache__"
+        for name in ("yara_app", "tests", "app_shell", "scripts"):
+            root = self.base_dir / name
+            if root.exists():
+                candidates = (
+                    path for path in root.rglob("*")
+                    if path.name in {"__pycache__", ".pytest_cache"} and path.is_dir()
+                )
+                yield from sorted(candidates, key=lambda path: len(path.parts), reverse=True)
+
     def clean_project_caches(self) -> dict[str, Any]:
-        roots = [
-            self.base_dir / "yara_app",
-            self.base_dir / "tests",
-            self.base_dir / "app_shell",
-            self.base_dir / "scripts",
-        ]
         removed: list[dict[str, Any]] = []
-        freed_bytes = 0
-        for path in (self.base_dir / ".pytest_cache", self.base_dir / "__pycache__"):
+        for path in self._project_cache_dirs():
             size = self._remove_dir_inside_project(path)
             if size:
-                freed_bytes += size
                 removed.append({"path": str(path), "bytes": size})
-        for root in roots:
-            if not root.exists():
-                continue
-            candidates = [
-                path for path in root.rglob("*")
-                if path.is_dir() and path.name in {"__pycache__", ".pytest_cache"}
-            ]
-            candidates.sort(key=lambda item: len(item.parts), reverse=True)
-            for path in candidates:
-                size = self._remove_dir_inside_project(path)
-                if size:
-                    freed_bytes += size
-                    removed.append({"path": str(path), "bytes": size})
+        return self._cleanup_summary(removed)
+
+    @staticmethod
+    def _cleanup_summary(removed: list[dict[str, Any]]) -> dict[str, Any]:
         return {
             "removed_count": len(removed),
             "removed": removed,
-            "freed_bytes": freed_bytes,
+            "freed_bytes": sum(item["bytes"] for item in removed),
         }
 
     def run_maintenance(self, profile_key: str | None = None) -> dict[str, Any]:
-        profile_root = self._bot_profile_root(profile_key)
-        actions: list[dict[str, Any]] = []
-        freed_bytes = 0
-
+        profile = self._bot_profile_root(profile_key).name
         caches = self.clean_project_caches()
-        freed_bytes += int(caches.get("freed_bytes") or 0)
-        actions.append({"name": "project_caches", "ok": True, **caches})
-
-        try:
-            compact = self.compact_browser_profile(profile_root.name, filter_cookies=True)
-            freed_bytes += int(compact.get("freed_bytes") or 0)
-            actions.append({"name": "browser_compact", "ok": True, **compact})
-        except Exception as exc:  # noqa: BLE001
-            actions.append({"name": "browser_compact", "ok": False, "error": str(exc)})
-
-        try:
-            backups = self.prune_browser_backups(profile_root.name, keep_latest=1)
-            freed_bytes += int(backups.get("freed_bytes") or 0)
-            actions.append({"name": "browser_backups", "ok": True, **backups})
-        except Exception as exc:  # noqa: BLE001
-            actions.append({"name": "browser_backups", "ok": False, "error": str(exc)})
+        actions = [{"name": "project_caches", "ok": True, **caches}]
+        freed_bytes = int(caches.get("freed_bytes") or 0)
+        for name, operation, options in (
+            ("browser_compact", self.compact_browser_profile, {"filter_cookies": True}),
+            ("browser_backups", self.prune_browser_backups, {"keep_latest": 1}),
+        ):
+            try:
+                result = operation(profile, **options)
+                freed_bytes += int(result.get("freed_bytes") or 0)
+                actions.append({"name": name, "ok": True, **result})
+            except Exception as exc:  # noqa: BLE001
+                actions.append({"name": name, "ok": False, "error": str(exc)})
 
         return {
-            "profile_key": profile_root.name,
+            "profile_key": profile,
             "ok": all(bool(item.get("ok")) for item in actions),
             "actions": actions,
             "freed_bytes": freed_bytes,
-            "browser_profile": self.browser_profile_summary(profile_root.name),
+            "browser_profile": self.browser_profile_summary(profile),
         }
 
     def worker_starter_self_test(self, *, no_browser: bool = True, diagnostic_only: bool = False,
