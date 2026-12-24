@@ -9,6 +9,9 @@ from pathlib import Path
 from yara_app.fileio import file_lock
 from yara_app.redaction import redact_secrets
 
+LOG_NAME = "tiktok_bot.log"
+WORKER_STDOUT_NAME = "tiktok_worker.out.log"
+AUTH_DEBUG_LOG_NAME = "auth_debug.log"
 _ROTATE_BYTES = 1024 * 1024
 
 
@@ -70,7 +73,7 @@ def append_event(path: Path, message: str, level: str = 'INFO') -> None:
 
 
 def login_event(profile_root: Path, message: str, level: str = 'INFO') -> None:
-    append_event(profile_root / 'logs' / 'auth_debug.log', message, level)
+    append_event(profile_root / 'logs' / AUTH_DEBUG_LOG_NAME, message, level)
 
 
 @contextmanager

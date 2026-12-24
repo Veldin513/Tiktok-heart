@@ -8,8 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
-import yara_app.project_adapter as project_adapter
 from tests.support.project import setup_project
+from yara_app import processes
 
 
 class FakeProcess:
@@ -45,12 +45,12 @@ class FakePsutil:
 
 def test_pid_exists_prefers_psutil_without_tasklist(tmp_path: Path, monkeypatch) -> None:
     adapter = setup_project(tmp_path, 'alpha')
-    monkeypatch.setattr(project_adapter, 'psutil', FakePsutil)
+    monkeypatch.setattr(processes, 'psutil', FakePsutil)
 
     def fail_run(*args, **kwargs):  # noqa: ARG001, ARG002
         raise AssertionError('tasklist/taskkill should not be used when psutil works')
 
-    monkeypatch.setattr(project_adapter.subprocess, 'run', fail_run)
+    monkeypatch.setattr(processes.subprocess, 'run', fail_run)
 
     assert adapter._pid_exists(321) is True
 
@@ -77,7 +77,7 @@ def test_worker_status_recognizes_its_script(tmp_path: Path, monkeypatch, launch
         cwd=lambda: str(tmp_path),
     )
     monkeypatch.setattr(adapter, '_pid_exists', lambda pid: pid == 321)
-    monkeypatch.setattr(project_adapter.psutil, 'Process', lambda _pid: proc)
+    monkeypatch.setattr(processes.psutil, 'Process', lambda _pid: proc)
 
     assert adapter.get_worker_status().running is True
     assert adapter.get_worker_status().pid == 321
@@ -92,7 +92,7 @@ def test_worker_status_rejects_reused_pid_even_for_the_same_script(tmp_path: Pat
         cwd=lambda: str(tmp_path),
     )
     monkeypatch.setattr(adapter, '_pid_exists', lambda pid: pid == 321)
-    monkeypatch.setattr(project_adapter.psutil, 'Process', lambda _pid: proc)
+    monkeypatch.setattr(processes.psutil, 'Process', lambda _pid: proc)
 
     assert adapter.get_worker_status().running is False
 
@@ -109,7 +109,7 @@ def test_start_worker_recovers_from_a_saved_unrelated_pid(tmp_path: Path, monkey
         launched.append(command)
         return SimpleNamespace(pid=987)
 
-    monkeypatch.setattr(project_adapter.subprocess, 'Popen', fake_popen)
+    monkeypatch.setattr(processes.subprocess, 'Popen', fake_popen)
 
     status = adapter.start_worker()
 
@@ -125,7 +125,7 @@ def test_stop_worker_never_terminates_an_unrelated_saved_pid(tmp_path: Path, mon
     def fail_run(*_args, **_kwargs):
         raise AssertionError('An unrelated process must not be terminated')
 
-    monkeypatch.setattr(project_adapter.subprocess, 'run', fail_run)
+    monkeypatch.setattr(processes.subprocess, 'run', fail_run)
 
     assert adapter.stop_worker(timeout=0).running is False
     assert adapter.get_control_state()['last_run_pid'] is None

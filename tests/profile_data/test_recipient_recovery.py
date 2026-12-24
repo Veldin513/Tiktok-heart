@@ -93,7 +93,7 @@ def test_storage_failure_leaves_original_recipient_and_guard_in_place(app, monke
     before = app.profiles_path.read_bytes()
     def fail(*_args):
         raise OSError('disk full')
-    monkeypatch.setattr('yara_app.project_adapter.atomic_write_text', fail)
+    monkeypatch.setattr('yara_app.profile_management.atomic_write_text', fail)
     with pytest.raises(OSError):
         app.remove_target('alpha', 0, expected_name='Alice', expected_url=first['url'])
     assert app.profiles_path.read_bytes() == before and guard.exists()

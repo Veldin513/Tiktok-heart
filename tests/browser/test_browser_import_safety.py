@@ -129,7 +129,7 @@ def test_unreadable_windows_cookie_key_rejects_import_without_replacing_profile(
     _write_cookies(chrome_root / 'Default/Network/Cookies', ['.tiktok.com'])
     old_profile = tmp_path / 'profiles/main/browser/user_data'
     _write(old_profile / 'Local State', 'old-profile')
-    monkeypatch.setattr('yara_app.project_adapter.browser_profile_needs_recovery', lambda _path: True)
+    monkeypatch.setattr('yara_app.chrome_storage.browser_profile_needs_recovery', lambda _path: True)
 
     with pytest.raises(RuntimeError, match='Windows'):
         adapter.import_google_chrome_profile(bot_profile_key='main')

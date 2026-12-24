@@ -7,6 +7,7 @@ import sys
 import time
 
 from yara_app.fileio import atomic_write_text, file_lock, read_json, read_text
+from yara_app.journal_writer import LOG_NAME, WORKER_STDOUT_NAME
 from yara_app.log_events import classify_log_line, diagnostic_worker_lines, visible_worker_lines
 from yara_app.profile_settings import RECOVERY_NOTICE, effective_messages, messages_revision, profile_record
 from yara_app.redaction import redact_value
@@ -168,12 +169,9 @@ class DiagnosticService:
             context['state'] = state
             raw = read_json(adapter.profiles_path)
             active = str(state.get('active_profile') or '')
-            if isinstance(raw, dict):
-                profiles = adapter._profiles_from_mapping(raw, active)
-            elif isinstance(raw, list):
-                profiles = adapter._profiles_from_sequence(raw, active)
-            else:
+            if not isinstance(raw, (dict, list)):
                 return result('error', 'Не читается список профилей', 'Восстановите настройки из своей резервной копии.', True)
+            profiles = adapter.profiles_from_data(raw, active)
             context['profiles'] = profiles
             context['raw_profiles'] = raw
             selected = str(profile_key or active)
@@ -453,7 +451,6 @@ class DiagnosticService:
         def logs():
             if profile is None:
                 return result('info', 'Профиль не выбран', 'Выберите профиль для проверки его журнала.')
-            from yara_app.project_adapter import LOG_NAME, WORKER_STDOUT_NAME
             directory = adapter._bot_profile_root(profile.key) / 'logs'
             # Start-up errors can be older than the most recent normal run.
             sources = [(directory / LOG_NAME, 'log'), (directory / WORKER_STDOUT_NAME, 'worker_stdout')]

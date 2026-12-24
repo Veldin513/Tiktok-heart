@@ -8,8 +8,8 @@ from datetime import datetime
 from pathlib import Path
 
 from yara_app.journal_reader import journal_page
+from yara_app.journal_writer import AUTH_DEBUG_LOG_NAME, LOG_NAME
 from yara_app.log_events import classify_log_line
-from yara_app.project_adapter import AUTH_DEBUG_LOG_NAME, LOG_NAME
 from yara_app.run_activity import profile_activity
 from yara_app.run_history import run_file_stat
 

@@ -30,7 +30,11 @@
 | `app_shell/web/` | `app.js` запускает интерфейс, `home.js` отвечает за главную. Остальные экраны названы по разделам. |
 | `app_shell/server.py` и `yara_app/desktop_commands.py` | Локальный API и команды окна |
 | `src-tauri/` | Окно Windows |
-| `yara_app/` | Профили, очередь, отправка, журнал и Telegram. Данные для экрана диагностики собирает `desktop_diagnostics.py`. |
+| `yara_app/project_adapter.py` | Запуск, остановка, восстановление и общие настройки приложения |
+| `yara_app/profile_management.py` | Профили, адресаты и сообщения |
+| `yara_app/chrome_storage.py` | Перенос данных Chrome и очистка кэша |
+| `yara_app/processes.py` и `yara_app/worker_queue.py` | Процессы Windows и очередь заданий |
+| `yara_app/run_overview.py` и `yara_app/desktop_diagnostics.py` | Готовность профиля, история запусков и диагностика |
 | `scripts/` | Сборка и восстановление. Запуск и расписание находятся в `scripts/windows/`. |
 | `tests/` | Восемь групп проверок и общие функции в `tests/support/` |
 

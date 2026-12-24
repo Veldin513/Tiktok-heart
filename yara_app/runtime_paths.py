@@ -14,7 +14,7 @@ from pathlib import Path
 from yara_app.config import BASE_DIR
 from yara_app.fileio import atomic_write_text, file_lock
 from yara_app.journal_watch import notify_change
-from yara_app.journal_writer import JournalHandler
+from yara_app.journal_writer import AUTH_DEBUG_LOG_NAME, LOG_NAME, JournalHandler
 from yara_app.paths import profile_directory
 from yara_app.redaction import RedactingFormatter
 
@@ -267,8 +267,8 @@ def worker_detail_logger(path: Path) -> logging.Logger:
 
 
 def configure_logging(paths: ProfilePaths) -> logging.Logger:
-    app_log_file = paths.logs_dir / 'tiktok_bot.log'
-    auth_log_file = paths.logs_dir / 'auth_debug.log'
+    app_log_file = paths.logs_dir / LOG_NAME
+    auth_log_file = paths.logs_dir / AUTH_DEBUG_LOG_NAME
 
     log_format = '%(asctime)s [%(levelname)s] %(message)s'
     date_format = '%d.%m.%Y %H:%M:%S'

@@ -104,6 +104,7 @@ def test_initialization_and_editor_save_do_not_reset_the_pool(tmp_path, monkeypa
         atomic_write(path, text, **kwargs)
 
     monkeypatch.setattr(project_adapter, 'atomic_write_text', hold_initialization)
+    monkeypatch.setattr('yara_app.profile_management.atomic_write_text', hold_initialization)
     with ThreadPoolExecutor(max_workers=1) as executor:
         initializing = executor.submit(setup.ensure_runtime_files)
         assert creating.wait(timeout=5)

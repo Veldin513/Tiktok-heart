@@ -1,9 +1,12 @@
 """Desktop commands. Validate input and return data without HTTP or UI state."""
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from yara_app.project_adapter import ProjectAdapter, StaleWorkerError
+from yara_app.project_types import StaleWorkerError
+
+if TYPE_CHECKING:
+    from yara_app.project_adapter import ProjectAdapter
 
 Payload = dict[str, Any]
 

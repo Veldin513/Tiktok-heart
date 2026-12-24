@@ -21,7 +21,8 @@ from yara_app.scheduler import schedule_enabled
 from yara_app.telegram_errors import polling_issue
 
 if TYPE_CHECKING:
-    from yara_app.project_adapter import ProfileEntry, ProjectAdapter, WorkerStatus
+    from yara_app.project_adapter import ProjectAdapter
+    from yara_app.project_types import ProfileEntry, WorkerStatus
 
 
 def process_summary(status: WorkerStatus) -> dict[str, Any]:
