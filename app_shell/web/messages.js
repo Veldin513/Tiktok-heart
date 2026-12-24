@@ -273,7 +273,7 @@ function bindMessageEditor() {
 
   $("#message-scope").addEventListener("change", async () => {
     if (await selectMessageScope($("#message-scope").value)) {
-      await loadMessages().catch(error => toast(error.message));
+      await loadMessages().catch(showError);
     }
   });
   $("#message-use-shared").addEventListener("click", () => refreshEditor(restoreSharedMessages));
@@ -359,7 +359,7 @@ function bindMessageEditor() {
       }
       displayMessages(data);
       showMessageResult("Профиль использует общий набор", data);
-      refresh().catch(error => toast(error.message));
+      refresh().catch(showError);
     } catch (error) {
       if (current()) {
         status.textContent = error.message;
@@ -489,7 +489,7 @@ function bindMessageEditor() {
       clearMessageComparison();
       showMessageResult("Сохранено", result);
       if (!result.queue_update_failed && !result.cancelled_jobs) toast("Сообщения сохранены");
-      refresh().catch(error => toast(error.message));
+      refresh().catch(showError);
     } catch (error) {
       if (request !== state.messageRequest) return;
       showMessageCheck(state.messageUnconfirmed

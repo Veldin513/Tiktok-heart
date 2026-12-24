@@ -62,20 +62,12 @@ function updateEventCount() {
 }
 
 function preferredWorkerLog() {
-  try {
-    return localStorage.getItem("tiktok-heart-worker-log") === "worker_stdout" ? "worker_stdout" : "log";
-  } catch {
-    return "log";
-  }
+  return readPreference("worker-log") === "worker_stdout" ? "worker_stdout" : "log";
 }
 
 function chooseLogSource(name) {
   state.logSource = name;
-  if (name === "worker_stdout" || name === "log") {
-    try {
-      localStorage.setItem("tiktok-heart-worker-log", name);
-    } catch { /* The current session can still switch sources. */ }
-  }
+  if (name === "worker_stdout" || name === "log") savePreference("worker-log", name);
 }
 
 function showLogMessage(message) {
@@ -283,21 +275,13 @@ async function loadLogs() {
   const local = source.selectedOptions[0]?.dataset.profile === "true";
   profile.disabled = !local;
   if (local) {
-    const choices = JSON.stringify(profiles.map(p => [p.key, p.label]));
-    if (profile.dataset.options !== choices || profile.lastElementChild?.disabled) {
-      profile.replaceChildren(...profileOptions(profiles));
-      profile.dataset.options = choices;
-    }
-    if (!profiles.some(p => p.key === key)) {
-      profile.add(new Option("Выберите профиль", "", false, true));
-      profile.lastElementChild.disabled = true;
+    if (!selectProfile(profile, profiles, key)) {
       state.logQuery = "";
       journal.clearIssue();
       $("#logs-meta").textContent = "Профиль не выбран";
       showLogMessage("Для просмотра записей выберите доступный профиль.");
       return;
     }
-    profile.value = key;
   } else {
     delete profile.dataset.options;
     profile.replaceChildren(new Option("Общий журнал", ""));
@@ -330,6 +314,11 @@ async function loadLogs() {
   }
 }
 
+function resetEventFilters() {
+  $("#log-search").value = "";
+  $("#log-filter").value = "all";
+}
+
 function bindEventViewer() {
   const wide = matchMedia("(min-width: 1070px) and (min-height: 635px)");
   const resizeSources = () => {
@@ -350,16 +339,12 @@ function bindEventViewer() {
     if (paused) {
       journal.stopWatch();
       if (eventPage) ++state.logRequest;
-    } else loadLogs().catch(error => toast(error.message));
+    } else loadLogs().catch(showError);
     updateEventMode();
   };
   $("#log-copy").onclick = async () => {
     const text = [...$("#logs").children].map(el => el.logItem?.text ?? el.innerText).join("\n");
-    if (!text) return;
-    try {
-      await navigator.clipboard.writeText(text);
-      toast("Показанные строки скопированы");
-    } catch { toast("Не удалось скопировать. Выделите текст и нажмите Ctrl+C."); }
+    if (text) await copyWithNotice(text, "Показанные строки скопированы", "Не удалось скопировать. Выделите текст и нажмите Ctrl+C.");
   };
   for (const button of $$("#log-latest, #log-alternate, #log-reset")) {
     button.addEventListener("click", () => {
@@ -369,22 +354,20 @@ function bindEventViewer() {
       } else if (button.id === "log-alternate") {
         chooseLogSource(button.dataset.source);
       }
-      $("#log-search").value = "";
-      $("#log-filter").value = "all";
+      resetEventFilters();
       $("#logs").scrollTop = 0;
       if (button.id === "log-reset" && eventSnapshot && (eventSnapshot.raw_lines || eventViewPaused() || eventScroll.browsing())) filterEventPage();
-      else loadLogs().catch(error => toast(error.message));
+      else loadLogs().catch(showError);
     });
   }
   $("#log-source").addEventListener("change", event => {
     chooseLogSource(event.target.value);
-    $("#log-search").value = "";
-    $("#log-filter").value = "all";
-    loadLogs().catch(error => toast(error.message));
+    resetEventFilters();
+    loadLogs().catch(showError);
   });
   $("#log-profile").addEventListener("change", event => {
     state.logProfile = event.target.value;
-    loadLogs().catch(error => toast(error.message));
+    loadLogs().catch(showError);
   });
   $("#log-filter").addEventListener("change", () => filterEventPage());
   $("#log-problems").onclick = () => {
@@ -394,7 +377,7 @@ function bindEventViewer() {
   };
   $("#log-lines").addEventListener("change", event => {
     event.target.value = Math.max(40, Math.min(900, Math.trunc(Number(event.target.value) || 160)));
-    loadLogs().catch(error => toast(error.message));
+    loadLogs().catch(showError);
   });
   $("#log-raw").addEventListener("click", event => {
     if (!eventSnapshot) return;

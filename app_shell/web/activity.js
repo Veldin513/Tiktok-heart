@@ -211,18 +211,7 @@ const activity = (() => {
       resetFilters();
     }
     const profiles = state.diagnostics?.profiles?.items || [];
-    const valid = profiles.some(p => p.key === key);
-    const signature = profileOptionsSignature(profiles);
-    if (select.dataset.options !== signature || !valid) {
-      select.replaceChildren(...profileOptions(profiles));
-      select.dataset.options = signature;
-      if (!valid) {
-        const placeholder = new Option("Выберите профиль", "");
-        placeholder.disabled = true;
-        select.prepend(placeholder);
-      }
-    }
-    select.value = valid ? key : "";
+    const valid = selectProfile(select, profiles, key);
     const info = $("#runs-info");
     const clear = () => {
       archive = null;

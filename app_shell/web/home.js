@@ -61,18 +61,17 @@ function renderProfileSelectors(diag) {
     setPlainText("#home-queue-status", "");
     return;
   }
+  const active = profiles.find(p => p.key === diag.state?.active_profile);
   if (!profiles.some(p => p.key === state.launchProfileKey)) {
-    state.launchProfileKey = profiles.find(p => p.key === diag.state?.active_profile)?.key || profiles[0].key;
+    state.launchProfileKey = active?.key || profiles[0].key;
     clearHomeProfile();
   }
   launch.value = state.launchProfileKey;
-  const scheduled = profiles.find(p => p.key === diag.state?.active_profile) || profiles.find(p => p.active);
+  const scheduled = active || profiles.find(p => p.active);
   launch.title = launch.selectedOptions[0]?.text || "";
   setText("#home-schedule-profile", scheduled ? "Профиль · " + launch.options[profiles.indexOf(scheduled)].text : "Профиль не выбран");
   const queue = diag.worker_queue || {};
-  const held = queue.awaiting_login || [];
-  const {waitingCount, changed, needsLogin} = queueCounts(queue);
-  const resumable = held.filter(canResumeAfterLogin).length;
+  const {waitingCount, changed, needsLogin, resumable} = queueCounts(queue);
   const counts = [
     waitingCount && `Ожидают запуска: ${waitingCount}`,
     changed && `${changedAccessLabel}: ${changed}`,
@@ -379,7 +378,7 @@ function renderHomeQueue() {
     // Recheck once at this deadline, including with automatic refresh disabled.
     // No launch and no repeated requests if the server still returns this date.
     state.homeDeadlineChecked = {key, deadline};
-    loadHomeProfile().catch(error => toast(error.message));
+    loadHomeProfile().catch(showError);
   }
   if (profileActionPending("start", key)) return homeStatus("info", "Запрашиваем запуск…");
   if (status.addTarget && status.action === "profiles" && !queue.duplicate_targets && !queue.unconfirmed_count && status.kind === "warn") {
@@ -429,7 +428,7 @@ function bindHomeActions() {
   for (const [id, destination] of [["home-next-step", null], ["home-open-queue", "queue"],
     ["home-messages", "messages"], ["home-targets", "targets"]]) {
     $("#" + id).addEventListener("click", event => {
-      openHomeDestination(destination || event.currentTarget.dataset.destination).catch(error => toast(error.message));
+      openHomeDestination(destination || event.currentTarget.dataset.destination).catch(showError);
     });
   }
   $("#home-edit-schedule").addEventListener("click", () => {
@@ -441,7 +440,7 @@ function bindHomeActions() {
     state.launchProfileKey = $("#launch-profile").value;
     clearHomeProfile();
     renderProfileSelectors(state.diagnostics || {});
-    loadHomeProfile().catch(error => toast(error.message));
+    loadHomeProfile().catch(showError);
   });
   $("#launch-selected").addEventListener("click", async () => {
     const button = $("#launch-selected");

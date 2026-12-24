@@ -8,7 +8,8 @@ function queueCounts(queue) {
   const waitingCount = waiting.filter(job => !job.access_changed).length;
   const heldChanged = held.filter(job => job.access_changed).length;
   const needsLogin = held.filter(job => !job.access_changed && !job.can_resume).length;
-  return {waitingCount, changed: waiting.length - waitingCount + heldChanged, heldChanged, needsLogin};
+  const resumable = held.length - heldChanged - needsLogin;
+  return {waitingCount, changed: waiting.length - waitingCount + heldChanged, heldChanged, needsLogin, resumable};
 }
 
 function canResumeAfterLogin(job) {
@@ -24,13 +25,12 @@ function profileEditNotice(message, result) {
 function renderWorkerQueue(queue, stopping = false) {
   const box = $("#worker-queue-list");
   if (!box) return;
-  box.classList.add("worker-queue-list");
   const current = queue.current;
   const entries = queue.waiting || [];
   const {waitingCount, changed, heldChanged} = queueCounts(queue);
   const held = queue.awaiting_login || [];
   const profileItems = state.diagnostics?.profiles?.items;
-  const profiles = new Map((profileItems || []).filter(Boolean).map(profile => [profile.key, profile]));
+  const profiles = indexBy(profileItems, "key");
   const names = distinctProfileNames([...profiles.values()]);
   const queueName = item => {
     const name = names.get(item.profile);
@@ -73,7 +73,6 @@ function renderWorkerQueue(queue, stopping = false) {
     if (!summary.length) summary.push("Нет ожидающих запусков");
   }
   const statusLine = $("#worker-queue-status");
-  statusLine.classList.add("worker-queue-summary");
   statusLine.classList.toggle("error", Boolean(queue.error));
   setPlainText("#worker-queue-status", summary.join(" "));
   const focusedControl = document.activeElement?.closest(".queue-actions button");
@@ -168,7 +167,7 @@ function renderWorkerQueue(queue, stopping = false) {
           if (state.loginInProgress) { toast("Сначала завершите или отмените вход."); return; }
           $("#bot-profile").value = item.profile;
           activateView("browser");
-          loadSelectedBrowserProfile().catch(error => toast(error.message));
+          loadSelectedBrowserProfile().catch(showError);
         });
       }
       actions.append(action);
@@ -189,7 +188,7 @@ function renderWorkerQueue(queue, stopping = false) {
           profile: item.profile, cancel_token: item.cancel_token,
         }));
       } catch (error) { toast(error.message); }
-      await refresh().catch(error => toast(error.message));
+      await refresh().catch(showError);
     });
     actions.append(cancel);
     row.append(title, actions);

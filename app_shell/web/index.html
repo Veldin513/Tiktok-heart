@@ -254,14 +254,14 @@
         <section class="view" id="view-profiles" tabindex="-1" aria-labelledby="page-title">
           <article class="panel profile-queue-panel">
             <div class="section-heading">
-              <div class="queue-heading"><h2 class="editor-title">Очередь</h2><p id="worker-queue-status" class="hint" role="status" tabindex="-1">Загрузка…</p></div>
+              <div class="queue-heading"><h2 class="editor-title">Очередь</h2><p id="worker-queue-status" class="hint worker-queue-summary" role="status" tabindex="-1">Загрузка…</p></div>
               <div class="queue-actions">
                 <button id="worker-queue-resume" class="btn primary" hidden>Продолжить очередь</button>
                 <button id="worker-queue-pause" class="btn secondary" data-action="set_pause" hidden>Пауза отправки</button>
                 <button id="worker-queue-clear" class="btn secondary" hidden>Отменить ожидающие</button>
               </div>
             </div>
-            <div id="worker-queue-list" class="list-block"></div>
+            <div id="worker-queue-list" class="list-block worker-queue-list"></div>
             <p class="hint queue-help">Запуски нескольких профилей выполняются по очереди.</p>
           </article>
           <div class="profile-layout">
@@ -289,7 +289,7 @@
             <article class="panel" id="profile-targets" aria-labelledby="target-profile-caption" tabindex="-1">
               <div class="editor-heading">
                 <h2 class="editor-title">Адресаты</h2>
-                <p id="target-profile-caption" class="hint" aria-live="polite"></p>
+                <p id="target-profile-caption" class="hint profile-item-caption" aria-live="polite"></p>
                 <button id="profile-import-shortcut" class="btn secondary" hidden>Войти в TikTok</button>
               </div>
               <div id="targets-list" class="target-list"></div>

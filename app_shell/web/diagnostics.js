@@ -65,16 +65,7 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
   }
 
   function renderDiagnosticProfiles(profiles, key) {
-    const selector = $("#diagnostic-profile");
-    const options = profileOptions(profiles);
-    const found = options.some(option => option.value === key);
-    if (!found) {
-      const missing = new Option(options.length ? "Выберите доступный профиль" : "Нет профилей", "");
-      missing.disabled = true;
-      options.unshift(missing);
-    }
-    selector.replaceChildren(...options);
-    selector.value = found ? key : "";
+    selectProfile($("#diagnostic-profile"), profiles, key, profiles.length ? "Выберите доступный профиль" : "Нет профилей");
   }
 
   function renderAppChecks(report, historical = false) {
@@ -124,7 +115,7 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
 
   function refreshAppChecks(contextProfile) {
     if (!state.diagnosticBusy && contextProfile) state.diagnosticProfileKey = contextProfile;
-    loadAppChecks().catch(error => toast(error.message));
+    loadAppChecks().catch(showError);
     loadCheckHistory();
   }
 
@@ -335,8 +326,8 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
     $("#diagnostic-self-test").addEventListener("click", () => loadAppChecks("self-test"));
     $("#diagnostic-copy").addEventListener("click", async () => {
       if (!state.diagnosticReport) return;
-      try { await navigator.clipboard.writeText(JSON.stringify(state.diagnosticReport, null, 2)); toast("Отчёт скопирован"); }
-      catch { toast("Не удалось скопировать отчёт. Результат сохранён в журнале проверок, если запись журнала доступна."); }
+      await copyWithNotice(JSON.stringify(state.diagnosticReport, null, 2), "Отчёт скопирован",
+        "Не удалось скопировать отчёт. Результат сохранён в журнале проверок, если запись журнала доступна.");
     });
     document.addEventListener("click", async event => {
       const history = event.target.closest('[data-check-history]');
@@ -387,7 +378,7 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
       if (check === "telegram") $("#telegram-state").scrollIntoView({block: "center"});
       if (check === "queue" || check === "controls") window.scrollTo(0, 0);
       if (["recipients", "timing"].includes(check) || (check === "delivery" && view === "profiles")) $("#profile-targets").scrollIntoView({block: "nearest"});
-      if (view === "browser") loadSelectedBrowserProfile().catch(error => toast(error.message));
+      if (view === "browser") loadSelectedBrowserProfile().catch(showError);
     });
   }
 
@@ -560,10 +551,9 @@ function renderWorkerLifecycle(summary = {}) {
   }).join("");
 }
 
-function renderOverviewSummary(diag) {
+function renderOverviewSummary(diag, schedule) {
   const health = diag.health || {};
   const browser = diag.browser_profile || {};
-  const schedule = diag.worker_schedule || {};
   const stateData = diag.state || {};
   const messages = diag.message_pool_details || {};
   const worker = diag.worker || {};
@@ -574,13 +564,12 @@ function renderOverviewSummary(diag) {
   const report = $("#setup-report");
   const timeline = $("#overview-timeline");
   if (!summary || !report) return;
-  const scheduleStale = scheduleIsStale(schedule);
   const auth = browserAuthStatus(browser);
 
   const cards = [
     ["Готовность", Number.isFinite(health.score) ? `${health.score}/100` : "Расчёт", health.status || "info"],
     ["Авторизация", auth.label, auth.kind],
-    ["Автозапуск", scheduleStale ? "Проверьте время" : scheduleStatusLabel(schedule), scheduleKind(schedule)],
+    ["Автозапуск", schedule.stale ? "Проверьте время" : schedule.label, schedule.kind],
     ["Профиль", stateData.active_profile || "—", "info"],
   ];
   summary.innerHTML = cards.map(([label, value, kind]) => `
@@ -617,8 +606,8 @@ function renderOverviewSummary(diag) {
     `Размер профиля     : ${formatBytes(browser.size_bytes)}`,
     `Резервные копии    : ${backupSummary(browser.backup_count, browser.backup_bytes)}`,
     `Сообщения          : ${messages.unique_count || messages.count || 0} уникальных`,
-    `Автозапуск         : ${scheduleStatusLabel(schedule)} · ${scheduleMetaLabel(schedule)}`,
-    `Следующий запуск   : ${scheduleNextLabel(schedule)}`,
+    `Автозапуск         : ${schedule.label} · ${schedule.meta}`,
+    `Следующий запуск   : ${schedule.next}`,
     "",
     "Что сделать",
     ...(recommendations.length ? recommendations.map((item) => `- ${item}`) : ["- Критичных действий сейчас нет."]),

@@ -4,13 +4,7 @@ const state = {
   autoRefreshIntervalMs: 30000,
   lastRefreshAt: 0,
   connectionNotice: "",
-  theme: (() => {
-    try {
-      return localStorage.getItem("tiktok-heart-theme") || "light";
-    } catch {
-      return "light";
-    }
-  })(),
+  theme: readPreference("theme"),
   refreshInFlight: false,
   refreshQueued: false,
   refreshQueuedFull: false,
@@ -65,17 +59,34 @@ const state = {
   telegramRevision: null,
   telegramRecipientCount: 0,
   telegramDirty: false,
-  uiMode: (() => {
-    try {
-      return localStorage.getItem("tiktok-heart-ui-mode") || "simple";
-    } catch {
-      return "simple";
-    }
-  })(),
+  uiMode: readPreference("ui-mode"),
 };
+
+function readPreference(key) {
+  try { return localStorage.getItem("tiktok-heart-" + key); }
+  catch { return null; }
+}
+
+function savePreference(key, value) {
+  // При запрете localStorage настройки действуют до закрытия окна.
+  try { localStorage.setItem("tiktok-heart-" + key, value); } catch {}
+}
 
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => Array.from(document.querySelectorAll(selector));
+
+async function copyWithNotice(value, success, failure) {
+  try {
+    await navigator.clipboard.writeText(value);
+    toast(success);
+  } catch {
+    toast(failure);
+  }
+}
+
+function showError(error) {
+  toast(error.message);
+}
 
 function toast(message) {
   // The first connection error already has an inline explanation and retry action.
@@ -104,15 +115,14 @@ class ConnectionError extends Error {}
 class UnconfirmedLaunch extends Error {}
 
 async function api(path, options = {}) {
-  const method = String(options.method || "GET").toUpperCase();
-  const timeoutMs = Number(options.timeoutMs || (method === "GET" ? 20000 : 180000));
+  const isGet = String(options.method || "GET").toUpperCase() === "GET";
+  const {timeoutMs, headers = {}, signal, ...fetchOptions} = options;
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), Math.max(1000, timeoutMs));
-  const { timeoutMs: _timeoutMs, headers = {}, signal, ...fetchOptions } = options;
   const cancel = () => controller.abort();
+  const timer = window.setTimeout(cancel, Math.max(1000, timeoutMs || (isGet ? 20000 : 180000)));
   if (signal?.aborted) cancel();
   else signal?.addEventListener("abort", cancel, {once: true});
-  const requestPath = method === "GET"
+  const requestPath = isGet
     ? `${path}${path.includes("?") ? "&" : "?"}_=${Date.now()}`
     : path;
   try {
@@ -122,7 +132,7 @@ async function api(path, options = {}) {
       signal: controller.signal,
       ...fetchOptions,
     });
-    if (method === "GET" && [502, 503, 504].includes(response.status) &&
+    if (isGet && [502, 503, 504].includes(response.status) &&
         /^\/api\/(?:logs|log-watch|journal-feed|run-activity)\?/.test(path)) {
       throw new ConnectionError("Приложение временно недоступно. Нажмите «Обновить».");
     }
@@ -140,7 +150,7 @@ async function api(path, options = {}) {
     }
     return payload.data;
   } catch (error) {
-    if (error && error.name === "AbortError") {
+    if (error?.name === "AbortError") {
       throw new ConnectionError("Приложение долго не отвечает. Обновите данные и проверьте результат.");
     }
     if (error instanceof TypeError) throw new ConnectionError("Нет связи с приложением. Нажмите «Обновить».");
@@ -183,7 +193,6 @@ function formatBytes(value) {
     }
     size /= 1024;
   }
-  return `${size.toFixed(1)} GB`;
 }
 
 function backupSummary(count, bytes) {
@@ -192,39 +201,14 @@ function backupSummary(count, bytes) {
 }
 
 function formatDuration(seconds) {
-  let left = Math.max(0, Math.round(Number(seconds || 0)));
+  const left = Math.round(Number(seconds || 0));
   if (left <= 0) return "сейчас";
   const hours = Math.floor(left / 3600);
-  left -= hours * 3600;
-  const minutes = Math.floor(left / 60);
-  const secs = left - minutes * 60;
+  const minutes = Math.floor(left / 60) % 60;
+  const secs = left % 60;
   if (hours > 0) return `${hours} ч ${minutes} мин`;
   if (minutes > 0) return `${minutes} мин ${secs.toString().padStart(2, "0")} с`;
   return `${secs} с`;
-}
-
-function compactDateTime(value) {
-  const raw = String(value || "").trim();
-  const match = raw.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/);
-  if (!match) return raw;
-  return `${match[3]}.${match[2]} ${match[4]}:${match[5]}`;
-}
-
-function scheduleNextRunTimestamp(schedule = {}) {
-  const direct = Number(schedule.next_run_timestamp);
-  if (Number.isFinite(direct) && direct > 0) return direct * 1000;
-  const raw = String(schedule.next_run_time || "").trim();
-  const match = raw.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
-  if (!match) return null;
-  const value = new Date(
-    Number(match[1]),
-    Number(match[2]) - 1,
-    Number(match[3]),
-    Number(match[4]),
-    Number(match[5]),
-    Number(match[6] || 0),
-  ).getTime();
-  return Number.isFinite(value) ? value : null;
 }
 
 function scheduleState(schedule = {}) {
@@ -232,37 +216,36 @@ function scheduleState(schedule = {}) {
   return schedule.installed && schedule.enabled !== false ? "enabled" : "disabled";
 }
 
-function scheduleStatusLabel(schedule) {
-  if (schedule?.state === "pending") return "Проверяем…";
-  return {unknown: "Нет данных", enabled: "Включён", disabled: "Выключен"}[scheduleState(schedule)];
+function scheduleSummary(schedule = {}) {
+  const status = scheduleState(schedule);
+  const enabled = status === "enabled";
+  const pending = schedule.state === "pending";
+  const time = schedule.next_run_time || "";
+  const raw = String(time).trim();
+  const date = raw.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+  const compact = date ? `${date[3]}.${date[2]} ${date[4]}:${date[5]}` : raw;
+  const seconds = Number(schedule.next_run_timestamp);
+  const next = Number.isFinite(seconds) && seconds > 0 ? seconds * 1000
+    : date ? new Date(date[1], date[2] - 1, date[3], date[4], date[5], date[6] || 0).getTime() : NaN;
+  const stale = Boolean(enabled && schedule.every_12_hours && (schedule.next_run_stale || next < Date.now() - 60000));
+  const label = pending ? "Проверяем…" : {unknown: "Нет данных", enabled: "Включён", disabled: "Выключен"}[status];
+  return {
+    status, label, stale,
+    kind: pending ? "info" : enabled && !stale ? "ok" : "warn",
+    short: !enabled ? label : stale ? "Проверьте время" : compact || "Включён",
+    next: !enabled ? "—" : stale ? "просрочен" : time || "—",
+    title: !enabled ? "" : stale ? "Просрочено: " + time : time,
+    meta: scheduleMetaLabel(schedule, status, stale),
+  };
 }
 
-function scheduleIsStale(schedule = {}) {
-  if (scheduleState(schedule) !== "enabled" || !schedule.every_12_hours) return false;
-  if (schedule.next_run_stale) return true;
-  const nextRun = scheduleNextRunTimestamp(schedule);
-  return nextRun !== null && nextRun < Date.now() - 60000;
-}
-
-function scheduleKind(schedule = {}) {
-  if (schedule.state === "pending") return "info";
-  if (scheduleState(schedule) !== "enabled" || scheduleIsStale(schedule)) return "warn";
-  return "ok";
-}
-
-function scheduleShortLabel(schedule = {}) {
-  if (scheduleState(schedule) !== "enabled") return scheduleStatusLabel(schedule);
-  if (scheduleIsStale(schedule)) return "Проверьте время";
-  return compactDateTime(schedule.next_run_time) || "Включён";
-}
-
-function scheduleMetaLabel(schedule = {}) {
+function scheduleMetaLabel(schedule, status, stale) {
   if (schedule.state === "pending") return "Читаем расписание Windows";
   if (schedule.other_installation) return "Расписание настроено для другой папки";
-  if (scheduleState(schedule) === "unknown") return "Состояние задач не удалось прочитать";
+  if (status === "unknown") return "Состояние задач не удалось прочитать";
   if (!schedule.installed) return "ручной режим";
   if (schedule.enabled === false) return "Задачи Windows отключены";
-  if (scheduleIsStale(schedule)) return "Дата в прошлом. Сохраните расписание заново.";
+  if (stale) return "Дата в прошлом. Сохраните расписание заново.";
   const trigger = schedule.at_logon ? "при входе в Windows" : schedule.at_startup ? "при запуске Windows" : "без запуска при входе";
   const repeat = schedule.every_12_hours ? "повтор 12 ч" : "без повтора";
   return `${trigger} · ${repeat}`;
@@ -279,17 +262,13 @@ function setPill(id, label, kind) {
 }
 
 function healthKind(status) {
-  if (status === "critical") return "critical";
-  if (status === "warning") return "warning";
-  if (status === "ok") return "ok";
-  return "info";
+  return ["critical", "warning", "ok"].includes(status) ? status : "info";
 }
 
 function badgeKind(status) {
-  if (status === "critical" || status === "bad" || status === "error") return "bad";
+  if (["critical", "bad", "error"].includes(status)) return "bad";
   if (status === "warning" || status === "warn") return "warn";
-  if (status === "ok" || status === "ready") return "ok";
-  return "";
+  return status === "ok" || status === "ready" ? "ok" : "";
 }
 
 const pendingEffects = new WeakMap();
@@ -317,22 +296,15 @@ function flashChange(node) {
 }
 
 function applyTheme(theme) {
-  const nextTheme = theme === "dark" ? "dark" : "light";
-  state.theme = nextTheme;
-  document.documentElement.dataset.theme = nextTheme;
+  const dark = theme === "dark";
+  state.theme = dark ? "dark" : "light";
+  document.documentElement.dataset.theme = state.theme;
   const button = $("#theme-toggle");
-  if (button) {
-    const dark = nextTheme === "dark";
-    button.classList.toggle("on", dark);
-    button.setAttribute("aria-pressed", String(dark));
-    button.setAttribute("title", dark ? "Темная тема включена" : "Светлая тема включена");
-    button.setAttribute("aria-label", dark ? "Темная тема включена" : "Светлая тема включена");
-  }
-  try {
-    localStorage.setItem("tiktok-heart-theme", nextTheme);
-  } catch {
-    // Local storage can be unavailable in restricted webview modes.
-  }
+  button.classList.toggle("on", dark);
+  button.setAttribute("aria-pressed", String(dark));
+  button.title = dark ? "Темная тема включена" : "Светлая тема включена";
+  button.setAttribute("aria-label", button.title);
+  savePreference("theme", state.theme);
 }
 
 function isAdvancedView(view) {
@@ -340,35 +312,15 @@ function isAdvancedView(view) {
 }
 
 function applyUiMode(mode) {
-  const nextMode = mode === "advanced" ? "advanced" : "simple";
-  state.uiMode = nextMode;
-  document.documentElement.dataset.uiMode = nextMode;
+  const advanced = mode === "advanced";
+  state.uiMode = advanced ? "advanced" : "simple";
+  document.documentElement.dataset.uiMode = state.uiMode;
   const button = $("#mode-toggle");
-  if (button) {
-    const advanced = nextMode === "advanced";
-    button.textContent = advanced ? "Простой режим" : "Расширенный режим";
-    button.setAttribute("aria-pressed", String(advanced));
-    button.setAttribute("title", advanced ? "Скрыть технические разделы" : "Показать технические разделы");
-  }
-  try {
-    localStorage.setItem("tiktok-heart-ui-mode", nextMode);
-  } catch {
-    // The app remains usable when local storage is unavailable.
-  }
-  if (nextMode === "simple" && isAdvancedView(state.activeView)) {
-    activateView("overview");
-  }
-}
-
-function pendingHealth() {
-  return {
-    score: null,
-    status: "info",
-    label: "Расчёт готовности",
-    summary: "Ожидание результата локальной диагностики.",
-    issues: [],
-    recommendations: [],
-  };
+  button.textContent = advanced ? "Простой режим" : "Расширенный режим";
+  button.setAttribute("aria-pressed", String(advanced));
+  button.title = advanced ? "Скрыть технические разделы" : "Показать технические разделы";
+  savePreference("ui-mode", state.uiMode);
+  if (!advanced && isAdvancedView(state.activeView)) activateView("overview");
 }
 
 function renderDiagnostics(diag) {
@@ -379,60 +331,54 @@ function renderDiagnostics(diag) {
     notice.textContent = notice.dataset.needsRefresh;
     delete notice.dataset.needsRefresh;
   }
-  renderLiveStatus(diag, { full: true });
+  renderLiveStatus(diag, true);
   renderHealthSignals((diag.health || {}).signals || []);
   renderRecommendations(diag.health || {});
   renderSelectors(diag);
-  loadSelectedBrowserProfile(diag.browser_profile).catch((error) => toast(error.message));
+  loadSelectedBrowserProfile(diag.browser_profile).catch(showError);
   renderProfiles(diag);
   renderDiagnosticsPanel(diag);
-  renderOverviewSummary(diag);
 }
 
 function displayedWorker(diag) {
   return diag?.worker_queue?.current || (diag?.worker?.running ? diag.worker : null);
 }
 
-function watchDisplayedWorker(diag) {
+async function watchDisplayedWorker(diag) {
   const worker = displayedWorker(diag);
-  const stop = $('[data-action="stop_worker"]');
-  const running = Boolean(worker);
-  if (stop) stop.hidden = !running;
-  if (!running || !worker?.pid) {
+  $('[data-action="stop_worker"]').hidden = !worker;
+  if (!worker?.pid) {
     state.workerWatch = null;
     return;
   }
-  const id = `${worker.pid}:${worker.started_at ?? ""}`;
-  if (state.workerWatch?.id === id) return;
-  const watch = {id};
-  state.workerWatch = watch;
   // Один запрос ждёт выхода процесса в Windows. Быстрый пропуск тоже завершает ожидание.
-  const query = new URLSearchParams({pid: worker.pid, started_at: worker.started_at ?? ""});
-  api(`/api/worker-exit?${query}`, {timeoutMs: 2 * 60 * 60 * 1000 + 10000})
-    .then(result => {
-      if (state.workerWatch !== watch) return;
-      if (!result?.changed) {
-        // A failed wait is finished too. Rearm on the next ordinary read.
-        state.workerWatch = null;
-        return;
-      }
+  const query = new URLSearchParams({pid: worker.pid, started_at: worker.started_at ?? ""}).toString();
+  if (state.workerWatch?.id === query) return;
+  const watch = {id: query};
+  state.workerWatch = watch;
+  try {
+    const result = await api(`/api/worker-exit?${query}`, {timeoutMs: 2 * 60 * 60 * 1000 + 10000});
+    if (state.workerWatch !== watch) return;
+    if (result?.changed) {
       watch.exited = true;
       ++state.homeRequest;
-      return refresh({fresh: true, silent: true, waitForResult: true});
-    })
-    .catch(() => {
-      // При потере связи следующий обычный запрос заново проверит состояние.
-      if (state.workerWatch === watch) state.workerWatch = null;
-    });
+      await refresh({fresh: true, silent: true, waitForResult: true});
+      return;
+    }
+  } catch {
+    // При потере связи следующий обычный запрос заново проверит состояние.
+  }
+  if (state.workerWatch === watch) state.workerWatch = null;
 }
 
 const launchActions = new Set(["restart_worker", "restart_all", "reset_runtime_flags"]);
 
-function renderMode(diag, dryRun) {
+function renderMode(diag, dryRun = Boolean(diag.state?.dry_run)) {
   const change = state.modeChange;
+  const busy = Boolean(change || state.restarting || state.unconfirmedLaunches.size);
   for (const action of launchActions) {
     const button = document.querySelector('[data-action="' + action + '"]');
-    button.disabled = Boolean(change || state.restarting || state.unconfirmedLaunches.size || button.hasAttribute("aria-busy"));
+    button.disabled = busy || button.hasAttribute("aria-busy");
   }
   if (change) dryRun = change.confirmed;
   const unknown = dryRun === null;
@@ -448,7 +394,7 @@ function renderMode(diag, dryRun) {
       continue;
     }
     button.dataset.check = String(dryRun);
-    button.disabled = Boolean(change || state.restarting || state.unconfirmedLaunches.size) || !diag.state || Boolean(diag.worker?.running || diag.worker_queue?.current);
+    button.disabled = busy || !diag.state || Boolean(displayedWorker(diag));
     button.title = change ? "Дождитесь обновления данных" : button.disabled ? "Смена режима доступна после завершения запуска"
       : dryRun ? "Включить отправку для всех профилей" : "Включить проверку без отправки для всех профилей";
   }
@@ -462,12 +408,14 @@ function renderModeChange() {
   renderWorkerQueue(diag.worker_queue || {}, Boolean(diag.state?.stop_requested));
 }
 
-function renderLiveStatus(diag, options = {}) {
+function renderLiveStatus(diag, rebuildingProfiles = false) {
   watchDisplayedWorker(diag);
   renderTelegramControls(diag);
   renderWorkerQueue(diag.worker_queue || {}, Boolean(diag.state?.stop_requested));
-  renderProfileRunControls(diag);
-  renderProfileLoginShortcut(diag);
+  if (!rebuildingProfiles) {
+    renderProfileRunControls(diag);
+    renderProfileLoginShortcut(diag);
+  }
   const worker = diag.worker || {};
   const telegram = diag.telegram_bot || {};
   const browser = diag.browser_profile || {};
@@ -476,11 +424,10 @@ function renderLiveStatus(diag, options = {}) {
   const run = diag.run || {};
   const queue = diag.queue || {};
 
-  if (options.full) {
-    renderHomeReadinessLabel();
-  }
+  renderHomeReadinessLabel();
 
-  const waitingForSchedule = scheduleKind(schedule) === "ok";
+  const summary = scheduleSummary(schedule);
+  const waitingForSchedule = summary.kind === "ok";
   setPill(
     "#worker-pill",
     worker.running ? (appState.dry_run ? "Идёт проверка" : "Отправка выполняется") : (waitingForSchedule ? "Ожидаем расписание" : "Отправка не запущена"),
@@ -492,17 +439,12 @@ function renderLiveStatus(diag, options = {}) {
     telegram.issue ? "warn" : telegram.running ? "ok" : "info",
   );
   setPill("#browser-pill", browser.default_profile_exists ? "Профиль Chromium готов" : "Профиль Chromium пуст", browser.default_profile_exists ? "ok" : "warn");
-  setPill("#schedule-pill", `Автозапуск · ${scheduleShortLabel(schedule)}`, scheduleKind(schedule));
-
-  renderMode(diag, Boolean(appState.dry_run));
-
-  setText("#schedule-value", scheduleShortLabel(schedule));
-  const scheduleValue = $("#schedule-value");
-  const scheduleStale = scheduleIsStale(schedule);
-  if (scheduleValue) scheduleValue.title = scheduleState(schedule) !== "enabled" ? "" : scheduleStale
-    ? `Просрочено: ${schedule.next_run_time || ""}`
-    : (schedule.next_run_time || "");
-  setText("#schedule-card-meta", scheduleMetaLabel(schedule));
+  setPill("#schedule-pill", `Автозапуск · ${summary.short}`, summary.kind);
+  setText("#schedule-value", summary.short);
+  $("#schedule-value").title = summary.title;
+  setText("#schedule-card-meta", summary.meta);
+  renderSchedule(schedule, summary);
+  renderMode(diag);
 
   $("#run-state").textContent = [
     `Статус   : ${text(run.status, "idle")}`,
@@ -516,18 +458,23 @@ function renderLiveStatus(diag, options = {}) {
     `Ближайший : ${queue.next_target ? `${queue.next_target} через ${formatDuration(queue.next_send_in_s)}` : "—"}`,
   ].join("\n");
 
-  renderSchedule(schedule);
-
   renderRunProgress(run);
-  if (options.full || Array.isArray(diag.recent_attempts)) {
-    renderRunHistory(diag.recent_attempts || []);
+  renderRunHistory(diag.recent_attempts || []);
+  renderPerformanceSummary(diag.performance || {});
+  renderWorkerLifecycle(diag.worker_lifecycle || {});
+  renderOverviewSummary(diag, summary);
+}
+
+function findProfile(key) {
+  return state.diagnostics?.profiles?.items?.find(item => item.key === key);
+}
+
+function indexBy(items, field) {
+  const index = new Map();
+  for (const item of items || []) {
+    if (item && !index.has(item[field])) index.set(item[field], item);
   }
-  if (options.full || diag.performance) {
-    renderPerformanceSummary(diag.performance || {});
-  }
-  if (options.full || diag.worker_lifecycle) {
-    renderWorkerLifecycle(diag.worker_lifecycle || {});
-  }
+  return index;
 }
 
 function distinctProfileNames(profiles) {
@@ -545,6 +492,24 @@ function profileOptionsSignature(profiles) {
 
 function profileOptions(profiles, names = distinctProfileNames(profiles)) {
   return profiles.map(p => new Option(names.get(p.key), p.key));
+}
+
+// Если профиль исчез, нельзя незаметно переключать журнал или диагностику на первый в списке.
+function selectProfile(select, profiles, key, placeholder = "Выберите профиль") {
+  const missing = !profiles.some(p => p.key === key);
+  const signature = profileOptionsSignature(profiles);
+  if (select.dataset.options !== signature || Boolean(select.firstElementChild?.disabled) !== missing) {
+    const options = profileOptions(profiles);
+    if (missing) {
+      const option = new Option(placeholder, "");
+      option.disabled = true;
+      options.unshift(option);
+    }
+    select.replaceChildren(...options);
+    select.dataset.options = signature;
+  }
+  select.value = missing ? "" : key;
+  return !missing;
 }
 
 const recoveryHint = "Проверьте профиль расписания и режим перед снятием паузы.";
@@ -585,11 +550,10 @@ function renderLaunchRecovery() {
   $("#launch-recovery").hidden = !keys.length;
   setPlainText("#launch-recovery-label", keys.length
     ? "Нет ответа о запуске · " + keys.join(", ") + ". Проверьте результат без повторного запуска." : "");
-  renderMode(state.diagnostics || {}, Boolean(state.diagnostics?.state?.dry_run));
-  renderWorkerQueue(state.diagnostics?.worker_queue || {}, Boolean(state.diagnostics?.state?.stop_requested));
-  renderHomeQueue();
-  syncProfileActions();
+  renderModeChange();
 }
+
+const unconfirmedHint = "Запуск не подтверждён. Перед повтором проверьте журнал и очередь.";
 
 function validQueuePosition(position) {
   return Number.isInteger(position) && position > 0;
@@ -632,30 +596,32 @@ async function sendLaunch(path, payload) {
     renderLaunchRecovery();
     throw new UnconfirmedLaunch();
   }
-  if (!result) throw new Error("Запуск не подтверждён. Перед повтором проверьте журнал и очередь.");
+  if (!result) throw new Error(unconfirmedHint);
   return result;
 }
 
 async function verifyLaunches() {
   const button = $("#verify-launch");
   if (button.disabled) return;
-  button.disabled = true;
-  if ($("#home-next-step").dataset.destination === "verify-launch") $("#home-next-step").disabled = true;
+  const next = $("#home-next-step");
+  function setBusy(busy) {
+    button.disabled = busy;
+    if (next.dataset.destination === "verify-launch") next.disabled = busy;
+  }
+  setBusy(true);
   const messages = [];
+  const unavailable = "Нет связи. Проверьте запуск позже.";
   try {
     for (const [key, request] of [...state.unconfirmedLaunches]) {
       if (!("result" in request)) request.result = await readLaunchReceipt(request.token);
       state.pendingProfileActions.set("start:" + key, "updating");
-      messages.push(key + " · " + (request.result ? launchMessage(request.result, request.dryRun)
-        : "Запуск не подтверждён. Перед повтором проверьте журнал и очередь."));
+      messages.push(key + " · " + (request.result ? launchMessage(request.result, request.dryRun) : unconfirmedHint));
     }
   } catch {
-    messages.push("Нет связи. Проверьте запуск позже.");
+    messages.push(unavailable);
   } finally {
-    if (await syncSetup()) toast(messages.join(" "));
-    else toast("Нет связи. Проверьте запуск позже.");
-    button.disabled = false;
-    if ($("#home-next-step").dataset.destination === "verify-launch") $("#home-next-step").disabled = false;
+    toast(await syncSetup() ? messages.join(" ") : unavailable);
+    setBusy(false);
   }
 }
 
@@ -710,7 +676,6 @@ const runReasons = Object.freeze({
 
 function renderProfileLoginShortcut(diag) {
   const button = $("#profile-import-shortcut");
-  if (!button) return;
   const profileKey = state.selectedProfileKey || diag.state?.active_profile;
   button.hidden = !profileKey || diag.profile_login_confirmed?.[profileKey] === true ||
     [diag.worker_queue?.waiting, diag.worker_queue?.awaiting_login].some(list =>
@@ -741,7 +706,7 @@ function keepStreakEditors(previous, profiles) {
     if (rows.length) streakEditors.set(previous, rows);
   }
   for (const [key, rows] of streakEditors) {
-    const profile = profiles.find(item => item.key === key);
+    const profile = profiles.get(key);
     const ids = new Set((profile?.targets || []).map(target => recipientId(key, target)));
     const retained = rows.filter(row => ids.has(row.dataset.recipient));
     if (retained.length) streakEditors.set(key, retained);
@@ -752,14 +717,15 @@ function keepStreakEditors(previous, profiles) {
 function showTargetDraft(key, profiles) {
   const form = $("#add-target-form");
   const previous = form.dataset.profile;
+  const leaving = previous !== key && previous;
   const name = $("#new-target-name");
   const url = $("#new-target-url");
-  keepStreakEditors(previous !== key && previous, profiles);
-  if (previous !== key && previous && (name.value || url.value)) {
-    targetDrafts.set(previous, {name: name.value, url: url.value});
+  keepStreakEditors(leaving, profiles);
+  if (leaving && (name.value || url.value)) {
+    targetDrafts.set(leaving, {name: name.value, url: url.value});
   }
   for (const id of targetDrafts.keys()) {
-    if (!profiles.some(profile => profile.key === id)) targetDrafts.delete(id);
+    if (!profiles.has(id)) targetDrafts.delete(id);
   }
   if (previous === key) return;
   form.dataset.profile = key;
@@ -768,9 +734,10 @@ function showTargetDraft(key, profiles) {
   targetDrafts.delete(key);
   name.value = draft?.name || "";
   url.value = draft?.url || "";
-  $("#target-create-status").textContent = "";
-  delete $("#target-create-status").dataset.loginHint;
-  delete $("#target-create-status").dataset.needsRefresh;
+  const notice = $("#target-create-status");
+  notice.textContent = "";
+  delete notice.dataset.loginHint;
+  delete notice.dataset.needsRefresh;
 }
 
 function filterProfileList() {
@@ -812,52 +779,55 @@ function showStreakDraft(field, conflict = field.hasAttribute("data-conflict")) 
     : "Не сохранено";
 }
 
+// Не храним вторую копию разметки в HTML-атрибуте и сохраняем фокус при обновлении.
+function updateMarkup(node, html) {
+  if (node._markup === html) return;
+  node.innerHTML = html;
+  node._markup = html;
+}
+
 function renderProfiles(diag) {
-  const profiles = ((diag.profiles && diag.profiles.items) || []).filter(Boolean);
+  const profiles = (diag.profiles?.items || []).filter(Boolean);
+  const byKey = indexBy(profiles, "key");
   const profilesBox = $("#profiles-list");
   const targetsBox = $("#targets-list");
-  if (!profilesBox || !targetsBox) return;
-  $("#target-profile-caption").classList.add("profile-item-caption");
-
-  if (!profiles.length) {
-    state.selectedProfileKey = null;
-    showTargetDraft("", profiles);
-    $("#target-profile-caption").textContent = "Профиль не выбран";
-    $("#add-target-details").hidden = true;
+  const caption = $("#target-profile-caption");
+  const selectedProfile = byKey.get(state.selectedProfileKey)
+    || profiles.find(p => p.active) || profiles[0];
+  const key = selectedProfile?.key ?? null;
+  state.selectedProfileKey = key;
+  showTargetDraft(key ?? "", byKey);
+  $("#add-target-details").hidden = !selectedProfile;
+  if (!selectedProfile) {
+    caption.textContent = "Профиль не выбран";
     $("#profile-import-shortcut").hidden = true;
-    profilesBox.innerHTML = `<div class="list-item">Профили не найдены</div>`;
+    updateMarkup(profilesBox, `<div class="list-item">Профили не найдены</div>`);
     filterProfileList();
     targetsBox.hidden = false;
     targetsBox.innerHTML = `<div class="list-item">Нет адресатов</div>`;
     return;
   }
 
-  const activeProfile = profiles.find((profile) => profile.active) || profiles[0];
-  if (!state.selectedProfileKey || !profiles.some((profile) => profile.key === state.selectedProfileKey)) {
-    state.selectedProfileKey = activeProfile.key;
-  }
-  const selectedProfile = profiles.find((profile) => profile.key === state.selectedProfileKey) || activeProfile;
-  showTargetDraft(selectedProfile.key, profiles);
   renderProfileLoginShortcut(diag);
   const names = distinctProfileNames(profiles);
-  $("#target-profile-caption").textContent = names.get(selectedProfile.key);
+  caption.textContent = names.get(key);
 
   const cards = profiles.map((profile) => {
-    const selected = profile.key === selectedProfile.key;
-    const targetCount = Number(profile.target_count || (profile.targets || []).length || 0);
-    const activateControl = profile.active || !profile.enabled
-      ? ""
-      : `<button class="btn ghost" data-profile-action="set_active" data-profile-key="${escapeHtml(profile.key)}">Назначить по расписанию</button>`;
+    const selected = profile.key === key;
+    const profileKey = escapeHtml(profile.key);
+    const control = (action, label) =>
+      `<button class="btn ghost" data-profile-action="${action}" data-profile-key="${profileKey}">${label}</button>`;
+    const activateControl = profile.active || !profile.enabled ? "" : control("set_active", "Назначить по расписанию");
     const toggleControl = (!profile.active || !profile.enabled) && profile.supports_enabled
-      ? `<button class="btn ghost" data-profile-action="${profile.enabled ? "disable" : "enable"}" data-profile-key="${escapeHtml(profile.key)}">${profile.enabled ? "Выключить" : "Включить"}</button>`
+      ? (profile.enabled ? control("disable", "Выключить") : control("enable", "Включить"))
       : "";
     return `
-      <div class="profile-item ${selected ? "selected" : ""}" data-profile-key="${escapeHtml(profile.key)}">
-        <button class="profile-top" data-profile-select="${escapeHtml(profile.key)}" aria-pressed="${selected}" aria-controls="profile-targets">
+      <div class="profile-item ${selected ? "selected" : ""}" data-profile-key="${profileKey}">
+        <button class="profile-top" data-profile-select="${profileKey}" aria-pressed="${selected}" aria-controls="profile-targets">
           <span class="profile-initial" aria-hidden="true">${escapeHtml(Array.from(profile.label || profile.key)[0])}</span>
           <span class="profile-id">
             <span class="profile-name">${escapeHtml(names.get(profile.key))}</span>
-            <span class="profile-meta">Адресатов: ${targetCount}</span>
+            <span class="profile-meta"></span>
             <span class="profile-login"></span>
           </span>
           <span class="badge profile-run-status"></span>
@@ -869,69 +839,67 @@ function renderProfiles(diag) {
       </div>
     `;
   }).join("");
-  if (profilesBox.dataset.cards !== cards || !profilesBox.querySelector(".profile-item")) {
-    profilesBox.innerHTML = cards;
-    profilesBox.dataset.cards = cards;
-  }
+  updateMarkup(profilesBox, cards);
   filterProfileList();
-  renderProfileRunControls(diag);
+  renderProfileRunControls(diag, byKey);
 
   const targets = Array.isArray(selectedProfile.targets) ? selectedProfile.targets : [];
-  const restored = streakEditors.get(selectedProfile.key) || [];
-  streakEditors.delete(selectedProfile.key);
-  targetsBox.hidden = state.staleRecipients.has(selectedProfile.key);
-  $("#add-target-details").hidden = false;
+  const restored = streakEditors.get(key) || [];
+  streakEditors.delete(key);
+  targetsBox.hidden = state.staleRecipients.has(key);
   if (!targets.length) {
     targetsBox.innerHTML = `<div class="list-item">В профиле нет адресатов</div>`;
     return;
   }
 
-  const targetCards = targets.map((target, index) => {
-    const targetState = target.state || {};
-    const unconfirmed = Boolean(targetState.delivery_unconfirmed);
-    const ready = Boolean(targetState.ready);
-    const cooldown = Number(targetState.cooldown_left_h || 0);
-    const cooldownLeft = targetState.cooldown_left_text || `${cooldown.toFixed(1)} ч`;
-    const nextSend = targetState.next_send_at_text || "";
-    const canReview = unconfirmed && targetState.can_review_delivery && targetState.guard_revision;
+  const profileAttr = `data-profile-key="${escapeHtml(key)}"`;
+  const template = document.createElement("template");
+  template.innerHTML = targets.map((target, index) => {
+    const url = escapeHtml(target.url || "");
+    const name = target.name ? escapeHtml(target.name) : url;
+    const targetAttrs = `${profileAttr} data-target-name="${name}"`;
+    const info = target.state || {};
+    const {ready, delivery_unconfirmed: unconfirmed, guard_revision: revision} = info;
+    const cooldownLeft = info.cooldown_left_text || `${Number(info.cooldown_left_h || 0).toFixed(1)} ч`;
+    const nextSend = info.next_send_at_text;
+    const canReview = unconfirmed && info.can_review_delivery && revision;
     const cooldownText = unconfirmed
       ? (canReview ? "Сообщение видно в чате TikTok?" : "Перед новой попыткой проверьте чат TikTok.")
-      : (targetState.reviewed_pause ? "Сообщение найдено в чате. " : "") + 'Отправка через ' + cooldownLeft + (nextSend ? " · " + nextSend : "");
-    const reviewAttrs = 'data-unconfirmed="true" data-guard-revision="' + escapeHtml(targetState.guard_revision || "") +
-      '" data-profile-key="' + escapeHtml(selectedProfile.key) + '" data-target-name="' + escapeHtml(target.name || target.url || "") + '"';
-    const badge = unconfirmed ? `<span class="badge warn">проверьте чат</span>` : (ready ? `<span class="badge ok">без паузы</span>` : `<span class="badge warn">пауза</span>`);
-    const streak = targetState.streak_count === null ? "" : Number(targetState.streak_count || 0);
-    const cooldownProgress = Math.max(0, Math.min(100, Number(targetState.cooldown_progress_percent || 0)));
+      : (info.reviewed_pause ? "Сообщение найдено в чате. " : "") + 'Отправка через ' + cooldownLeft + (nextSend ? " · " + nextSend : "");
+    const reviewAttrs = `data-unconfirmed="true" data-guard-revision="${escapeHtml(revision || "")}" ${targetAttrs}`;
+    const badge = unconfirmed ? "проверьте чат" : ready ? "без паузы" : "пауза";
+    const streak = info.streak_count === null ? "" : Number(info.streak_count || 0);
+    const cooldownProgress = Math.max(0, Math.min(100, Number(info.cooldown_progress_percent || 0)));
     return `
-      <div class="target-item" data-profile-key="${escapeHtml(selectedProfile.key)}" data-profile-url="${escapeHtml(target.url || "")}">
+      <div class="target-item" ${profileAttr} data-profile-url="${url}">
         <div class="target-top">
           <div>
-            <div class="target-name">${escapeHtml(target.name || target.url || "target")}</div>
-            <div class="target-meta">${escapeHtml(target.url || "")}</div>
+            <div class="target-name">${name || "target"}</div>
+            <div class="target-meta">${url}</div>
           </div>
-          <div>${badge}</div>
+          <div><span class="badge ${ready && !unconfirmed ? "ok" : "warn"}">${badge}</span></div>
         </div>
         ${ready || unconfirmed ? "" : `<div class="target-meta">${escapeHtml(cooldownText)}</div>`}
         ${ready || unconfirmed ? "" : `<div class="target-cooldown"><span style="width:${cooldownProgress}%"></span></div>`}
         ${unconfirmed ? `<div class="target-review" role="group" aria-label="Проверка отправки">
           <strong>${escapeHtml(cooldownText)}</strong>
           ${canReview ? `<button class="btn secondary" data-target-action="confirm_visible" ${reviewAttrs}>Да, есть в чате</button>` : ""}
-          <button class="btn secondary" data-target-action="reset_cooldown" ${reviewAttrs} ${targetState.guard_revision ? "" : "disabled"}>${canReview ? "Нет, разрешить повтор" : "Разрешить новую попытку"}</button>
+          <button class="btn secondary" data-target-action="reset_cooldown" ${reviewAttrs} ${revision ? "" : "disabled"}>${canReview ? "Нет, разрешить повтор" : "Разрешить новую попытку"}</button>
         </div>` : ""}
         ${streak === "" ? '<div class="target-meta">Не удалось прочитать серию. Проверьте доступ к файлу или укажите число дней вручную.</div>' : ""}
         <div class="target-actions">
           <label>Серия <input class="mini-input" type="number" min="0" max="1000000" step="1" value="${streak}" data-streak-input required /></label>
           <small class="streak-draft" role="status" hidden>Не сохранено</small>
-          <button class="btn secondary" data-target-action="set_streak" data-profile-key="${escapeHtml(selectedProfile.key)}" data-target-name="${escapeHtml(target.name || target.url || "")}">Сохранить серию</button>
-          <button class="btn secondary" data-target-action="reset_cooldown" data-profile-key="${escapeHtml(selectedProfile.key)}" data-target-name="${escapeHtml(target.name || target.url || "")}" ${ready || unconfirmed || targetState.reviewed_pause ? 'hidden' : ''}>Сброс паузы</button>
+          <button class="btn secondary" data-target-action="set_streak" ${targetAttrs}>Сохранить серию</button>
+          <button class="btn secondary" data-target-action="reset_cooldown" ${targetAttrs} ${ready || unconfirmed || info.reviewed_pause ? 'hidden' : ''}>Сброс паузы</button>
         </div>
         <div class="target-links">
-          <button class="btn ghost" data-copy-text="${escapeHtml(target.url || target.name || "")}" data-copy-label="Ссылка на адресата">Скопировать ссылку</button>
-          <button class="btn ghost" data-remove-target="${index}" data-profile-key="${escapeHtml(selectedProfile.key)}">Удалить адресата</button>
+          <button class="btn ghost" data-copy-text="${url || name}" data-copy-label="Ссылка на адресата">Скопировать ссылку</button>
+          <button class="btn ghost" data-remove-target="${index}" ${profileAttr}>Удалить адресата</button>
         </div>
       </div>
     `;
-  });
+  }).join("");
   // The countdown may change while a streak is being typed. Update the status
   // and reset action in place, keeping the editor only for the same recipient.
   const editor = document.activeElement.closest("#targets-list [data-streak-input]");
@@ -944,12 +912,10 @@ function renderProfiles(diag) {
     if (!existing.has(id)) existing.set(id, []);
     existing.get(id).push(row);
   }
-  targetCards.forEach((card, index) => {
-    const template = document.createElement("template");
-    template.innerHTML = card.trim();
-    const item = template.content.firstElementChild;
+  // Snapshot the live collection before moving rows out of the template.
+  Array.from(template.content.children).forEach((item, index) => {
     const target = targets[index];
-    item.dataset.recipient = recipientId(selectedProfile.key, target);
+    item.dataset.recipient = recipientId(key, target);
     const old = existing.get(item.dataset.recipient)?.shift();
     const atIndex = targetsBox.children[index] || null;
     if (!old) {
@@ -990,23 +956,25 @@ function renderProfiles(diag) {
       if (!reset.isEqualNode(nextReset)) reset.replaceWith(nextReset);
     }
   });
-  while (targetsBox.children.length > targetCards.length) targetsBox.lastElementChild.remove();
+  while (targetsBox.children.length > targets.length) targetsBox.lastElementChild.remove();
   if (wasVisible && editor.isConnected) editor.scrollIntoView({block: "nearest"});
 }
 
-function renderProfileRunControls(diag) {
+function renderProfileRunControls(diag, profiles = indexBy(diag.profiles?.items, "key")) {
   const queue = diag.worker_queue || {};
   const stopping = Boolean(diag.state?.stop_requested);
   const paused = Boolean(diag.state?.paused || queue.paused);
   const dryRun = Boolean(diag.state?.dry_run);
-  const profiles = diag.profiles?.items || [];
+  const waitingByProfile = indexBy(queue.waiting, "profile");
+  const heldByProfile = indexBy(queue.awaiting_login, "profile");
   const scheduled = scheduleState(diag.worker_schedule) === "enabled";
   for (const item of $$("#profiles-list .profile-item")) {
     const key = item.dataset.profileKey;
-    const profile = profiles.find((p) => p.key === key);
+    const profile = profiles.get(key);
     if (!profile) continue;
-    const waiting = (queue.waiting || []).find((p) => p.profile === key);
-    const held = (queue.awaiting_login || []).find((p) => p.profile === key);
+    const waiting = waitingByProfile.get(key);
+    const held = heldByProfile.get(key);
+    const job = waiting || held;
     const blocked = held && !canResumeAfterLogin(held);
     const login = item.querySelector(".profile-login");
     const confirmed = diag.profile_login_confirmed?.[key];
@@ -1016,19 +984,18 @@ function renderProfileRunControls(diag) {
     login.title = "По последней локальной проверке. Текущее состояние входа можно проверить в разделе «Браузер».";
     const running = queue.current?.profile === key;
     const count = Number(profile.target_count || profile.targets?.length || 0);
-    const empty = !count;
     const scheduleText = !profile.active ? "" : scheduled ? " · По расписанию" : " · Основной";
     const stale = state.staleRecipients.has(key);
     item.querySelector(".profile-meta").textContent = (stale ? "Список изменился" : "Адресатов: " + count) + scheduleText;
     let label = "Не запущен";
     if (queue.error) label = "Нет данных";
     else if (running) label = stopping ? "Остановка…" : dryRun ? "Проверка" : "Выполняется";
-    else if ((waiting || held)?.access_changed) label = changedAccessLabel;
+    else if (job?.access_changed) label = changedAccessLabel;
     else if (waiting) label = `В очереди · №${waiting.position}`;
     else if (stale) label = "Обновите данные";
     else if (!profile.enabled) label = "Отключён";
     else if (profile.duplicate_targets) label = "Адресаты повторяются";
-    else if (empty) label = "Нет адресата";
+    else if (!count) label = "Нет адресата";
     else if (stopping) label = "Остановка…";
     else if ((held && !held.can_resume) || confirmed === false) label = "Нужен вход";
     else if (paused) label = "На паузе";
@@ -1040,40 +1007,36 @@ function renderProfileRunControls(diag) {
       : profile.duplicate_targets || blocked ? "warn" : "";
     badge.className = `badge profile-run-status ${tone}`;
     const action = running ? "stop" : waiting || blocked ? "cancel_queue" : "start";
-    const buttonText = action === "start" && state.modeChange ? "Запуск недоступен" : running ? "Остановить"
-      : (waiting || held)?.access_changed ? "Отменить заявку" : action === "cancel_queue" ? "Отменить ожидание" : held ? "Продолжить"
+    const starting = action === "start";
+    const buttonText = starting && state.modeChange ? "Запуск недоступен" : running ? "Остановить"
+      : job?.access_changed ? "Отменить заявку" : action === "cancel_queue" ? "Отменить ожидание" : held ? "Продолжить"
       : queue.current || queue.waiting?.length ? "В очередь" : dryRun ? "Запустить проверку" : "Запустить";
     const reason = queue.error || (stopping ? "Дождитесь окончания остановки"
       : state.modeChange ? "Обновите режим запуска"
       : stale ? "Обновите список адресатов"
-      : profile.duplicate_targets ? "Уберите повтор адресата" : empty ? "Добавьте адресата"
+      : profile.duplicate_targets ? "Уберите повтор адресата" : !count ? "Добавьте адресата"
       : paused ? "Снимите общую паузу" : !profile.enabled ? "Включите профиль в его настройках" : "");
-    const disabled = action === "start" && Boolean(reason);
+    const disabled = starting && Boolean(reason);
     const process = running ? `data-pid="${escapeHtml(queue.current.pid)}" data-started-at="${escapeHtml(queue.current.started_at ?? "")}"` : "";
-    const html = `<button class="btn ${action === "start" ? "primary" : "secondary"}" data-profile-action="${action}" data-profile-key="${escapeHtml(key)}" ${process} data-launch-revision="${escapeHtml(profile.launch_revision || "")}" data-cancel-token="${escapeHtml((waiting || held)?.cancel_token || "")}" title="${escapeHtml(disabled ? reason : buttonText)}" ${disabled ? "disabled" : ""}>${buttonText}</button>`;
+    const html = `<button class="btn ${starting ? "primary" : "secondary"}" data-profile-action="${action}" data-profile-key="${escapeHtml(key)}" ${process} data-launch-revision="${escapeHtml(profile.launch_revision || "")}" data-cancel-token="${escapeHtml(job?.cancel_token || "")}" title="${escapeHtml(disabled ? reason : buttonText)}" ${disabled ? "disabled" : ""}>${buttonText}</button>`;
     const actions = item.querySelector(".profile-run-actions");
     // The selected profile already has a login button next to its target form.
-    const needsLogin = action === "start" && confirmed === false && !disabled && !held;
+    const needsLogin = starting && confirmed === false && !disabled && !held;
     const controls = needsLogin
       ? (state.selectedProfileKey === key ? "" :
         '<button type="button" class="btn secondary" data-login-profile="' + escapeHtml(key) + '">Войти в TikTok</button>')
       : html;
-    if (actions.dataset.content !== controls) { actions.innerHTML = controls; actions.dataset.content = controls; }
+    updateMarkup(actions, controls);
   }
   syncProfileActions();
 }
 
-function scheduleNextLabel(schedule) {
-  if (scheduleState(schedule) !== "enabled") return "—";
-  return scheduleIsStale(schedule) ? "просрочен" : (schedule.next_run_time || "—");
-}
-
-function renderSchedule(schedule) {
-  const unknown = scheduleState(schedule) === "unknown";
+function renderSchedule(schedule, summary = scheduleSummary(schedule)) {
+  const unknown = summary.status === "unknown";
   const enabled = $("#schedule-enabled");
   const repeat = $("#schedule-12h");
   if (!state.scheduleDirty && !unknown) {
-    enabled.checked = scheduleState(schedule) === "enabled";
+    enabled.checked = summary.status === "enabled";
     repeat.checked = enabled.checked && Boolean(schedule.every_12_hours);
   }
   const locked = unknown || schedule.other_installation || state.scheduleSaveInFlight;
@@ -1081,20 +1044,17 @@ function renderSchedule(schedule) {
   repeat.disabled = locked || !enabled.checked;
   $("#schedule-save").disabled = locked;
   const draft = state.scheduleDirty && !unknown && !schedule.other_installation;
-  const mode = draft ? (enabled.checked ? "Есть несохранённые изменения" : "После сохранения автозапуск отключится")
-    : scheduleMetaLabel(schedule);
-  const modeNode = $("#schedule-mode");
-  if (modeNode) {
-    modeNode.textContent = mode;
-    modeNode.className = `badge ${draft ? "warn" : scheduleKind(schedule)}`;
-  }
+  const mode = $("#schedule-mode");
+  mode.textContent = draft ? (enabled.checked ? "Есть несохранённые изменения" : "После сохранения автозапуск отключится")
+    : summary.meta;
+  mode.className = `badge ${draft ? "warn" : summary.kind}`;
   if (draft) {
     $("#schedule-meta").textContent = enabled.checked
       ? "После сохранения запуск при входе в Windows" + (repeat.checked ? " и каждые 12 часов." : " без повтора.")
       : "Оба запуска будут отключены. Разовая отправка останется доступна.";
     return;
   }
-  const next = scheduleNextLabel(schedule);
+  const {next} = summary;
   $("#schedule-meta").textContent = [
     schedule.other_installation && "Для переноса отключите автозапуск в прежней папке, затем обновите этот экран.",
     next !== "—" && `Следующий запуск: ${next}`,
@@ -1103,12 +1063,7 @@ function renderSchedule(schedule) {
 }
 
 function formatDate(timestamp) {
-  if (!timestamp) return "--";
-  try {
-    return new Date(Number(timestamp) * 1000).toLocaleString();
-  } catch {
-    return "--";
-  }
+  return timestamp ? new Date(Number(timestamp) * 1000).toLocaleString() : "--";
 }
 
 function escapeHtml(value) {
@@ -1201,6 +1156,13 @@ function bindSettingsRecovery() {
   retry.addEventListener("click", () => check(false));
 }
 
+function showRefreshProblem(message) {
+  const status = $("#refresh-state");
+  status.textContent = message;
+  status.classList.remove("active");
+  status.classList.add("error");
+}
+
 function showConnectionFailure(error) {
   document.documentElement.dataset.connection = "offline";
   if (error instanceof ConnectionError) state.connectionNotice = error.message;
@@ -1226,11 +1188,8 @@ function showConnectionFailure(error) {
     $("#view-overview").classList.add("startup-error");
     clearHomeProfile("Список профилей недоступен");
   }
-  const status = $("#refresh-state");
   const ageSeconds = state.lastRefreshAt ? Math.max(0, Math.round((Date.now() - state.lastRefreshAt) / 1000)) : 0;
-  status.textContent = ageSeconds ? `нет связи · данные ${formatDuration(ageSeconds)} назад` : "нет связи с приложением";
-  status.classList.remove("active");
-  status.classList.add("error");
+  showRefreshProblem(ageSeconds ? `нет связи · данные ${formatDuration(ageSeconds)} назад` : "нет связи с приложением");
 }
 
 function clearConnectionNotice() {
@@ -1249,14 +1208,11 @@ function clearConnectionNotice() {
 async function refresh(options = {}) {
   // Пока идёт запрос, пропускаем фоновые обновления. Запрос пользователя выполним следом.
   if (state.refreshInFlight) {
-    if (!options.silent || options.full || options.fresh) {
-      state.refreshQueued = true;
-      state.refreshQueuedFull = state.refreshQueuedFull || Boolean(options.full);
-      state.refreshQueuedFresh = state.refreshQueuedFresh || Boolean(options.fresh);
-      if (options.waitForResult) {
-        return new Promise(resolve => state.refreshWaiters.push(resolve));
-      }
-    }
+    if (options.silent && !options.full && !options.fresh) return;
+    state.refreshQueued = true;
+    state.refreshQueuedFull ||= Boolean(options.full);
+    state.refreshQueuedFresh ||= Boolean(options.fresh);
+    if (options.waitForResult) return new Promise(resolve => state.refreshWaiters.push(resolve));
     return;
   }
   state.refreshInFlight = true;
@@ -1271,7 +1227,7 @@ async function refresh(options = {}) {
   // Join the read already queued by the exit listener. Return its promise
   // without awaiting it here, so finally can start that read.
   const afterExit = () => refresh({fresh: true, full: !useLive, waitForResult: true});
-  if (status && !options.silent) {
+  if (!options.silent) {
     status.textContent = "обновление";
     status.classList.add("active");
   }
@@ -1304,62 +1260,51 @@ async function refresh(options = {}) {
     $("#settings-recovery").hidden = true;
     document.documentElement.classList.remove("settings-blocked");
     if (useLive) {
-      const authKeys = ["profile_key", "exists", "local_state_exists", "preferences_exists", "cookies_exists",
-        "needs_recovery", "session_import_required", "session_validation", "manual_login_pending", "manual_login_revision"];
-      const oldBrowser = state.diagnostics?.browser_profile || {};
+      const previous = state.diagnostics;
+      const oldBrowser = previous?.browser_profile || {};
       const newBrowser = diag.browser_profile || {};
-      if (state.fullDiagnosticsLoaded && authKeys.some((key) => JSON.stringify(oldBrowser[key]) !== JSON.stringify(newBrowser[key]))) {
-        state.refreshQueued = true;
-        state.refreshQueuedFull = true;
-      }
       const merged = {
-        ...(state.diagnostics || {}),
+        ...previous,
         ...diag,
-        profiles: { ...(state.diagnostics?.profiles || {}), ...(diag.profiles || {}) },
-        browser_profile: { ...(state.diagnostics?.browser_profile || {}), ...(diag.browser_profile || {}) },
+        profiles: {...previous?.profiles, ...diag.profiles},
+        browser_profile: {...oldBrowser, ...newBrowser},
       };
       if (!state.fullDiagnosticsLoaded) {
         // The home login shortcut can be used before the full diagnostics arrive.
         renderSelectors(merged);
-        merged.health = pendingHealth();
-        state.refreshQueued = true;
-        state.refreshQueuedFull = true;
+        merged.health = {status: "info", summary: "Ожидание результата локальной диагностики."};
+      }
+      const authKeys = ["profile_key", "exists", "local_state_exists", "preferences_exists", "cookies_exists",
+        "needs_recovery", "session_import_required", "session_validation", "manual_login_pending", "manual_login_revision"];
+      if (!state.fullDiagnosticsLoaded || authKeys.some(key => JSON.stringify(oldBrowser[key]) !== JSON.stringify(newBrowser[key]))) {
+        state.refreshQueued = state.refreshQueuedFull = true;
       }
       state.diagnostics = merged;
-      renderLiveStatus(merged, { full: true });
-      renderOverviewSummary(merged);
+      renderLiveStatus(merged);
     } else {
       renderDiagnostics(diag);
     }
-    renderProfileSelectors(state.diagnostics || diag);
+    renderProfileSelectors(state.diagnostics);
     watching = state.workerWatch?.exited ? null : state.workerWatch;
     if (state.activeView === "overview" && await loadHomeProfile() === false) return false;
-    if (state.activeView === "logs" && (!options.silent || !readingEventHistory())) {
-      await loadLogs();
-    }
+    if (state.activeView === "logs" && (!options.silent || !readingEventHistory())) await loadLogs();
     if (watching?.exited) return afterExit();
     state.lastRefreshAt = Date.now();
     document.documentElement.dataset.connection = "online";
     clearConnectionNotice();
-    if (status) {
-      status.textContent = `${useLive ? "актуально" : "обновлено"} ${new Date().toLocaleTimeString()}`;
-      status.classList.remove("active", "error");
-      if (!useLive) flashChange(status);
-    }
+    status.textContent = `${useLive ? "актуально" : "обновлено"} ${new Date().toLocaleTimeString()}`;
+    status.classList.remove("active", "error");
+    if (!useLive) flashChange(status);
     return true;
   } catch (error) {
     if (watching?.exited) return afterExit();
     if (state.diagnostics?.worker_schedule?.state === "pending") {
       state.diagnostics.worker_schedule = { state: "unknown" };
-      renderLiveStatus(state.diagnostics, { full: true });
+      renderLiveStatus(state.diagnostics);
     }
     if (error.settingsFile) {
       showSettingsRecovery(error);
-      if (status) {
-        status.textContent = "Проверьте настройки";
-        status.classList.remove("active");
-        status.classList.add("error");
-      }
+      showRefreshProblem("Проверьте настройки");
       if (!options.waitForResult) return;
       throw error;
     }
@@ -1369,15 +1314,12 @@ async function refresh(options = {}) {
   } finally {
     state.refreshInFlight = false;
     if (state.refreshQueued) {
-      state.refreshQueued = false;
-      const full = state.refreshQueuedFull;
-      const fresh = state.refreshQueuedFresh;
-      state.refreshQueuedFresh = false;
-      state.refreshQueuedFull = false;
+      const {refreshQueuedFull: full, refreshQueuedFresh: fresh} = state;
+      state.refreshQueued = state.refreshQueuedFull = state.refreshQueuedFresh = false;
       const waiters = state.refreshWaiters.splice(0);
       const next = refresh({full, fresh, silent: !full || waiters.length > 0});
       if (waiters.length) waiters.forEach(resolve => resolve(next));
-      else next.catch(error => toast(error.message));
+      else next.catch(showError);
     }
   }
 }
@@ -1385,8 +1327,7 @@ async function refresh(options = {}) {
 // A lost reply is not a rejected command. Read fresh state without replaying the POST.
 async function postSetup(path, fields) {
   try {
-    const data = await postJson(path, fields);
-    return {confirmed: true, data};
+    return {confirmed: true, data: await postJson(path, fields)};
   } catch (error) {
     if (!(error instanceof ConnectionError)) throw error;
     return {confirmed: false};
@@ -1416,26 +1357,21 @@ function setupNotice(element, result) {
   retry.type = "button";
   retry.className = "home-link";
   retry.textContent = "Обновить";
-  retry.onclick = async () => {
-    retry.disabled = true;
-    try {
-      if (!await syncSetup()) toast("Пока не удалось обновить данные. Попробуйте ещё раз.");
-    } finally { retry.disabled = false; }
-  };
+  retry.onclick = () => runButtonTask(retry, async () => {
+    if (!await syncSetup()) toast("Пока не удалось обновить данные. Попробуйте ещё раз.");
+  });
   element.replaceChildren(result + " ", retry);
 }
 
-async function loadFullDiagnostics(options = {}) {
-  if (state.fullDiagnosticsLoaded && !options.force) return;
-  await refresh({ full: true, silent: Boolean(options.silent) });
+function loadFullDiagnostics() {
+  if (!state.fullDiagnosticsLoaded) refresh({full: true}).catch(showError);
 }
 
-function copySectionKey(event) {
-  return event.ctrlKey && event.shiftKey && (event.code === "KeyC" || event.key.toLowerCase() === "c");
-}
-
-function stopAllKey(event) {
-  return event.ctrlKey && !event.shiftKey && (event.code === "Period" || event.key === ".");
+// Учитываем физическую клавишу и введённый символ при смене раскладки.
+function controlKey({ctrlKey, code, key}) {
+  if (!ctrlKey) return "";
+  if (code === "Period") return ".";
+  return /^Key[CLRS]$/.test(code) ? code.slice(-1) : key.toUpperCase();
 }
 
 function confirmAction({ title, message, confirmLabel = "Продолжить", danger = true }) {
@@ -1470,8 +1406,8 @@ function confirmAction({ title, message, confirmLabel = "Продолжить", 
         else warning.scrollTop += event.key === "PageUp" ? -step : step;
         return;
       }
-      if (event.key === "F5" || copySectionKey(event) || stopAllKey(event) ||
-          (event.ctrlKey && (/^[1-46-8lrs]$/i.test(event.key) || ["KeyR", "KeyL", "KeyS"].includes(event.code)))) {
+      const key = controlKey(event);
+      if (event.key === "F5" || /^[1-46-8LRS]$/.test(key) || key === (event.shiftKey ? "C" : ".")) {
         event.preventDefault();
       }
     };
@@ -1519,10 +1455,7 @@ async function runAction(action) {
   const queue = diag?.worker_queue || {};
   const current = displayedWorker(diag);
   const worker = current ? {pid: current.pid, started_at: current.started_at ?? null} : undefined;
-  if (action === "stop_worker") {
-    if (!worker) return false;
-    return performAction({action, worker});
-  }
+  if (action === "stop_worker") return worker ? performAction({action, worker}) : false;
   if (action === "set_pause") {
     const paused = !queue.paused;
     if (!paused && (state.modeChange || state.unconfirmedLaunches.size)) {
@@ -1533,16 +1466,12 @@ async function runAction(action) {
   }
   if (!launchActions.has(action)) return performAction({action});
   if (state.restarting) return false;
-  if (state.unconfirmedLaunches.size) {
-    toast("Сначала проверьте предыдущий запуск.");
-    return false;
-  }
-  if (state.modeChange) {
-    toast("Перед запуском обновите режим.");
+  if (state.unconfirmedLaunches.size || state.modeChange) {
+    toast(state.unconfirmedLaunches.size ? "Сначала проверьте предыдущий запуск." : "Перед запуском обновите режим.");
     return false;
   }
   if (action === "reset_runtime_flags") return performAction({action, resume_token: queue.resume_token || ""});
-  const profile = diag?.profiles?.items?.find(item => item.key === diag.state?.active_profile);
+  const profile = findProfile(diag?.state?.active_profile);
   const check = diag?.state?.dry_run;
   if (!profile?.launch_revision || typeof check !== "boolean") {
     toast("Перед перезапуском обновите режим и профиль расписания.");
@@ -1559,22 +1488,28 @@ async function runAction(action) {
     confirmLabel: "Перезапустить",
   });
   if (!confirmed || state.modeChange || state.restarting) return false;
-  state.restarting = true;
-  renderMode(state.diagnostics, Boolean(state.diagnostics.state?.dry_run));
+  const updateRestart = restarting => {
+    state.restarting = restarting;
+    renderMode(state.diagnostics || {});
+  };
+  updateRestart(true);
   try {
     return await performAction(payload);
   } finally {
-    state.restarting = false;
-    renderMode(state.diagnostics || {}, Boolean(state.diagnostics?.state?.dry_run));
+    updateRestart(false);
   }
+}
+
+function pauseNotice(paused) {
+  return paused ? "Общая пауза включена." : "Общая пауза снята.";
 }
 
 function controlAfterReconnect(payload, diag) {
   const queue = diag?.worker_queue;
   if (!queue || queue.error) return "";
-  if (payload.action === "set_pause" && diag.state?.stop_requested) return "Остановка ещё не завершена.";
-  if (payload.action === "set_pause" && queue.paused === payload.paused) {
-    return queue.paused ? "Общая пауза включена." : "Общая пауза снята.";
+  if (payload.action === "set_pause") {
+    if (diag.state?.stop_requested) return "Остановка ещё не завершена.";
+    if (queue.paused === payload.paused) return pauseNotice(queue.paused);
   }
   if (payload.action === "stop_worker") {
     const current = displayedWorker(diag);
@@ -1591,14 +1526,13 @@ async function performAction(payload) {
   const {action} = payload;
   const confirmation = ACTION_CONFIRMATIONS[action];
   if (confirmation && !(await confirmAction(confirmation))) return false;
-  const stopping = ["stop_all", "restart_all", "restart_worker"].includes(action);
+  const restarting = action === "restart_worker" || action === "restart_all";
+  const stopping = restarting || action === "stop_all";
   const warning = $("#home-stop-error");
   if (stopping) warning.hidden = true;
   let result;
   try {
-    result = action === "restart_worker" || action === "restart_all"
-      ? await sendLaunch("/api/action", payload)
-      : await postJson("/api/action", payload);
+    result = await (restarting ? sendLaunch : postJson)("/api/action", payload);
   } catch (error) {
     if (error instanceof UnconfirmedLaunch) return false;
     if (stopping) {
@@ -1607,14 +1541,12 @@ async function performAction(payload) {
         : error.message;
       warning.hidden = false;
     }
-    if (stopping || ["stop_worker", "set_pause", "reset_runtime_flags"].includes(action)) {
-      const refreshed = await syncSetup();
-      if (refreshed && error instanceof ConnectionError) {
-        const observed = controlAfterReconnect(payload, state.diagnostics);
-        if (observed) {
-          toast(observed);
-          return false;
-        }
+    const verify = stopping || ["stop_worker", "set_pause", "reset_runtime_flags"].includes(action);
+    if (verify && await syncSetup() && error instanceof ConnectionError) {
+      const observed = controlAfterReconnect(payload, state.diagnostics);
+      if (observed) {
+        toast(observed);
+        return false;
       }
     }
     throw error;
@@ -1622,7 +1554,7 @@ async function performAction(payload) {
   const worker = result?.worker || result;
   if (action === "stop_all") toast("Работа остановлена. Расписание сохранено.");
   else if (action === "stop_worker") toast("Задание остановлено.");
-  else if (action === "set_pause") toast(result.paused ? "Общая пауза включена." : "Общая пауза снята.");
+  else if (action === "set_pause") toast(pauseNotice(result.paused));
   else toast(worker?.queued ? `Добавлено в очередь. Место: ${worker.queue_position}. Запуск начнётся автоматически.` : "Действие выполнено");
   await refresh();
   return true;
@@ -1630,13 +1562,12 @@ async function performAction(payload) {
 
 function renderMaintenanceResult(title, result = {}) {
   const box = $("#maintenance-result");
-  if (!box) return;
   const actions = Array.isArray(result.actions) ? result.actions : [];
   const lines = [
     title,
     `Статус: ${result.ok === false ? "требует внимания" : "готово"}`,
     `Профиль: ${result.profile_key || "--"}`,
-    `Освобождено: ${formatBytes(result.freed_bytes || 0)}`,
+    `Освобождено: ${formatBytes(result.freed_bytes)}`,
     "",
     ...actions.map((item) => {
       const suffix = item.ok === false ? `ошибка: ${item.error || "неизвестно"}` : `освобождено: ${formatBytes(item.freed_bytes || 0)}`;
@@ -1645,28 +1576,16 @@ function renderMaintenanceResult(title, result = {}) {
   ];
   if (!actions.length && result.validation) {
     lines.push(`Главный скрипт: ${result.main_script_exists ? "найден" : "не найден"}`);
-    lines.push(`Предварительная проверка: ${result.preflight && result.preflight.ok ? "пройдена" : "нужна проверка"}`);
+    lines.push(`Предварительная проверка: ${result.preflight?.ok ? "пройдена" : "нужна проверка"}`);
     lines.push(`Worker: ${result.worker_running ? `запущен, PID ${result.worker_pid}` : "остановлен"}`);
-    lines.push(`Код завершения: ${result.exit_code ?? "--"}`);
   }
   if (result.name) lines.push(`Файл: ${result.name}`);
-  if (result.profile_key) lines.push(`Профиль: ${result.profile_key}`);
-  if (result.restored_count !== undefined) lines.push(`Восстановлено: ${result.restored_count}`);
-  if (result.skipped_count !== undefined) lines.push(`Пропущено: ${result.skipped_count}`);
   if (result.size_bytes !== undefined) lines.push(`Размер: ${formatBytes(result.size_bytes)}`);
   if (result.included_count !== undefined) lines.push(`Файлов: ${result.included_count}`);
-  if (result.pre_restore_backup && result.pre_restore_backup.name) lines.push(`Копия до восстановления: ${result.pre_restore_backup.name}`);
   if (result.error_count) lines.push(`Предупреждений: ${result.error_count}`);
   if (result.path) lines.push(`Путь: ${result.path}`);
   if (result.error) lines.push(`Ошибка: ${result.error}`);
-  if (Array.isArray(result.lines) && result.lines.length) {
-    lines.push("", ...result.lines.slice(0, 10));
-  }
-  if (Array.isArray(result.error_lines) && result.error_lines.length) {
-    lines.push("", ...result.error_lines.slice(0, 10));
-  }
   if (result.exit_code !== undefined) lines.push(`Код завершения: ${result.exit_code ?? "--"}`);
-  if (result.duration_ms !== undefined) lines.push(`Длительность: ${result.duration_ms} мс`);
   if (result.browser_probe) lines.push(`Проверка браузера: ${result.browser_probe.enabled ? "включена" : "выключена"}`);
   box.textContent = lines.join("\n").trim();
   flashChange(box.closest(".panel") || box);
@@ -1693,16 +1612,6 @@ async function runButtonTask(button, task) {
   }
 }
 
-function runWorkerSelfTestFromButton(button) {
-  if (!button) return;
-  return runButtonTask(button, async () => {
-    const result = await postJson("/api/worker-self-test", { no_browser: true });
-    renderMaintenanceResult("Проверка worker", result);
-    toast(result.ok ? "Self-test пройден" : "Self-test требует внимания");
-    await refresh();
-  });
-}
-
 function restoreServiceFocus(control, status) {
   // Пока шёл запрос, пользователь мог перейти к другим настройкам.
   if (!control || document.activeElement !== document.body || !control.getClientRects().length) return;
@@ -1720,9 +1629,7 @@ function activateView(view, logSource = null, shortcut = false) {
     clearTimeout(state.logSearchTimer);
   }
   if (previous === "browser" && view !== "browser") resetLegacyRecovery();
-  if (state.uiMode === "simple" && isAdvancedView(view)) {
-    view = "overview";
-  }
+  if (state.uiMode === "simple" && isAdvancedView(view)) view = "overview";
   state.activeView = view;
   document.documentElement.dataset.currentView = view;
   const navButton = $(`.nav-item[data-view="${view}"]`);
@@ -1736,45 +1643,34 @@ function activateView(view, logSource = null, shortcut = false) {
   }
   $$(".view").forEach((node) => node.classList.toggle("active", node.id === `view-${view}`));
   if (view !== previous || shortcut) window.scrollTo({top: 0, behavior: "instant"});
-  $("#page-title").textContent = navButton ? navButton.textContent.trim() : "TikTok Heart";
+  $("#page-title").textContent = navButton?.textContent.trim() ?? "TikTok Heart";
   if (shortcut || keyboardNav || (fromContent && view !== previous)) {
     $(".view.active").focus({preventScroll: true});
   }
-  if (["browser", "profiles", "services"].includes(view)) {
-    loadFullDiagnostics().catch((error) => toast(error.message));
-  }
+  if (["browser", "profiles", "services"].includes(view)) loadFullDiagnostics();
   const contextProfile = previous === "profiles" ? state.selectedProfileKey
     : previous === "browser" ? $("#bot-profile").value
     : previous === "messages" ? state.messageScope
     : previous === "overview" ? state.launchProfileKey : null;
   if (view === "diagnostics") refreshAppChecks(contextProfile);
-  if (view === "messages") {
-    loadMessages().catch((error) => toast(error.message));
-  }
-  if (view === "overview") loadHomeProfile().catch(error => toast(error.message));
+  if (view === "messages") loadMessages().catch(showError);
+  if (view === "overview") loadHomeProfile().catch(showError);
   if (view === "browser") loadLegacyRecovery();
-  if (view === "services" && !state.telegramDirty) {
-    loadTelegramSettings();
+  if (view === "services") {
+    if (!state.telegramDirty) loadTelegramSettings();
+    updates.showVersion(state.diagnostics?.app?.version);
   }
-  if (view === "services") updates.showVersion(state.diagnostics?.app?.version);
   if (view === "logs") {
     if (previous !== "logs") {
       state.logProfile = previous === "diagnostics" ? state.diagnosticProfileKey : contextProfile || state.launchProfileKey;
       activity.selectTab(logSource === "runs", !logSource);
       activity.resetFilters();
       state.logSource = logSource && logSource !== "runs" ? logSource : (state.logProfile ? preferredWorkerLog() : "launcher_log");
-      $("#log-search").value = "";
-      $("#log-filter").value = "all";
+      resetEventFilters();
       state.logQuery = "";
     }
-    loadLogs().catch(error => toast(error.message));
+    loadLogs().catch(showError);
   }
-}
-
-function bindNavigation() {
-  $$(".nav-item").forEach((button) => {
-    button.addEventListener("click", () => activateView(button.dataset.view));
-  });
 }
 
 async function refreshEditor(load) {
@@ -1812,15 +1708,22 @@ function onButtonClick(selector, handle) {
 }
 
 function bindActions() {
+  const targetFormEmpty = () => !$("#new-target-name").value && !$("#new-target-url").value;
+  const formHasFocus = form => document.activeElement === document.body || form.contains(document.activeElement);
+
+  function markRecipientsStale(key) {
+    state.staleRecipients.add(key);
+    renderProfiles(state.diagnostics);
+  }
+
   $("#targets-list").addEventListener("input", event => {
     const field = event.target.closest("[data-streak-input]");
-    if (!field) return;
-    showStreakDraft(field);
+    if (field) showStreakDraft(field);
   });
   bindHomeActions();
   const refreshMessages = bindMessageEditor();
   onButtonClick("[data-remove-target]", async button => {
-    const profile = state.diagnostics?.profiles?.items?.find(p => p.key === button.dataset.profileKey);
+    const profile = findProfile(button.dataset.profileKey);
     const index = Number(button.dataset.removeTarget);
     const target = profile?.targets?.[index];
     if (!target) return;
@@ -1831,12 +1734,9 @@ function bindActions() {
         action: "remove", profile_key: profile.key, index, target_name: target.name, profile_url: target.url || null,
       });
       const refreshed = await syncSetup();
-      if (!refreshed) {
-        state.staleRecipients.add(profile.key);
-        renderProfiles(state.diagnostics);
-      }
+      if (!refreshed) markRecipientsStale(profile.key);
       if (!confirmed) {
-        const updated = state.diagnostics?.profiles?.items?.find(item => item.key === profile.key);
+        const updated = findProfile(profile.key);
         const absent = refreshed && Array.isArray(updated?.targets) &&
           !updated.targets.some(item => item.name === target.name || (target.url && item.url === target.url));
         toast(absent ? "Адресата больше нет в списке. Проверьте очередь."
@@ -1850,31 +1750,34 @@ function bindActions() {
   bindBrowserActions();
   bindQueueActions();
   bindTelegramSettings();
-  $("#profile-search").addEventListener("input", filterProfileList);
+  const search = $("#profile-search");
+  search.addEventListener("input", filterProfileList);
   $("#profile-search-clear").addEventListener("click", () => {
-    $("#profile-search").value = "";
+    search.value = "";
     filterProfileList();
-    $("#profile-search").focus();
+    search.focus();
   });
-  $("#create-profile-form").addEventListener("submit", async (event) => {
+  $("#create-profile-form").addEventListener("submit", async event => {
     event.preventDefault();
     const form = event.currentTarget;
     const button = form.querySelector("button");
     const status = $("#profile-create-status");
-    const name = $("#new-profile-key").value;
+    const field = $("#new-profile-key");
+    const name = field.value;
+    const requested = name.trim();
     const selected = state.selectedProfileKey;
     status.textContent = "";
     delete status.dataset.needsRefresh;
     button.disabled = true;
     try {
-      const {confirmed, data} = await postSetup("/api/profile-action", {action: "create", profile_key: name.trim()});
-      const key = confirmed ? data.key : name.trim();
+      const {confirmed, data} = await postSetup("/api/profile-action", {action: "create", profile_key: requested});
+      const key = confirmed ? data.key : requested;
       const refreshed = await syncSetup();
-      const listed = refreshed && state.diagnostics.profiles?.items?.some(item => item.key === key);
+      const listed = refreshed && Boolean(findProfile(key));
       if (!confirmed && !listed) {
         throw new Error("Нет подтверждения. Нажмите «Обновить» и проверьте список профилей перед повтором.");
       }
-      const unchanged = $("#new-profile-key").value === name;
+      const unchanged = field.value === name;
       if (unchanged) {
         form.reset();
         if (listed && state.activeView === "profiles" && state.selectedProfileKey === selected) {
@@ -1885,8 +1788,8 @@ function bindActions() {
       const result = confirmed ? `Профиль ${key} создан.` : `Профиль ${key} уже в списке.`;
       if (!refreshed) setupNotice(status, result);
       else if (listed && unchanged && state.activeView === "profiles" && state.selectedProfileKey === key &&
-          (document.activeElement === document.body || form.contains(document.activeElement)) &&
-          !$("#targets-list .target-item") && !$("#new-target-name").value && !$("#new-target-url").value) {
+          formHasFocus(form) &&
+          !$("#targets-list .target-item") && targetFormEmpty()) {
         const target = $("#add-target-form");
         const hint = $("#target-create-status");
         $("#targets-list").before(hint);
@@ -1894,16 +1797,17 @@ function bindActions() {
         focusSetupForm(target);
       } else toast(result + " Добавьте адресата и войдите в TikTok.");
     } catch (error) {
-      if ($("#new-profile-key").value === name) status.textContent = error.message;
-      else toast(`Профиль ${name.trim()}. ${error.message}`);
+      if (field.value === name) status.textContent = error.message;
+      else toast(`Профиль ${requested}. ${error.message}`);
     }
     finally { button.disabled = false; }
   });
 
-  $("#add-target-form").addEventListener("submit", async (event) => {
+  $("#add-target-form").addEventListener("submit", async event => {
     event.preventDefault();
     const form = event.currentTarget;
     const profileKey = form.dataset.profile;
+    const editingSameProfile = () => form.dataset.profile === profileKey;
     if (pendingTargetAdds.has(profileKey)) return;
     const button = form.querySelector("button");
     const status = $("#target-create-status");
@@ -1921,12 +1825,9 @@ function bindActions() {
         action: "add", profile_key: profileKey, target_name: name.trim(), profile_url: url.trim()
       });
       const refreshed = await syncSetup();
-      if (!refreshed) {
-        state.staleRecipients.add(profileKey);
-        renderProfiles(state.diagnostics);
-      }
+      if (!refreshed) markRecipientsStale(profileKey);
       if (!confirmed) {
-        const profile = state.diagnostics?.profiles?.items?.find(item => item.key === profileKey);
+        const profile = findProfile(profileKey);
         const handle = url.trim().replace(/^https:\/\/(www\.)?tiktok\.com\//, "").split(/[/?#]/)[0];
         if (!refreshed || !profile?.targets?.some(item =>
           item.name === name.trim() && item.url === "https://www.tiktok.com/" + handle)) {
@@ -1934,17 +1835,17 @@ function bindActions() {
         }
       }
       const outcome = confirmed ? "Адресат добавлен." : "Адресат уже в списке.";
-      if (form.dataset.profile === profileKey && name === $("#new-target-name").value && url === $("#new-target-url").value) form.reset();
+      if (editingSameProfile() && name === $("#new-target-name").value && url === $("#new-target-url").value) form.reset();
       const saved = targetDrafts.get(profileKey);
       if (saved?.name === name && saved.url === url) targetDrafts.delete(profileKey);
-      if (!refreshed && form.dataset.profile === profileKey) {
+      if (!refreshed && editingSameProfile()) {
         status.dataset.loginHint = profileKey;
         setupNotice(status, outcome);
-      } else if (state.activeView === "profiles" && form.dataset.profile === profileKey &&
-          !$("#profile-import-shortcut").hidden && !$("#new-target-name").value && !$("#new-target-url").value) {
+      } else if (state.activeView === "profiles" && editingSameProfile() &&
+          !$("#profile-import-shortcut").hidden && targetFormEmpty()) {
         status.dataset.loginHint = profileKey;
         status.textContent = outcome + " Следующий шаг — войти в TikTok для этого профиля.";
-        if (document.activeElement === document.body || form.contains(document.activeElement)) {
+        if (formHasFocus(form)) {
           const login = $("#profile-import-shortcut");
           const heading = login.closest(".editor-heading");
           heading.after(status);
@@ -1955,18 +1856,16 @@ function bindActions() {
         toast(`Профиль ${profileKey}. ${outcome}`);
       }
     } catch (error) {
-      if (form.dataset.profile === profileKey) status.textContent = error.message;
+      if (editingSameProfile()) status.textContent = error.message;
       else toast(`Профиль ${profileKey}. ${error.message}`);
     } finally {
       pendingTargetAdds.delete(profileKey);
-      if (form.dataset.profile === profileKey) button.disabled = false;
+      if (editingSameProfile()) button.disabled = false;
     }
   });
 
-  $("#view-profiles").addEventListener("click", event => {
-    const button = event.target.closest("[data-login-profile]");
-    if (!button || button.hidden) return;
-    openBrowserProfile(button.dataset.loginProfile || null);
+  onButtonClick("#view-profiles [data-login-profile]", button => {
+    if (!button.hidden) openBrowserProfile(button.dataset.loginProfile || null);
   });
 
   onButtonClick("[data-action]", async button => {
@@ -1976,7 +1875,7 @@ function bindActions() {
     try {
       await runAction(button.dataset.action);
     } catch (error) {
-      toast(error.message);
+      showError(error);
     } finally {
       button.removeAttribute("aria-busy");
       button.disabled = Boolean(state.modeChange || state.restarting || state.unconfirmedLaunches.size) && launchActions.has(button.dataset.action);
@@ -1989,78 +1888,59 @@ function bindActions() {
   });
 
   onButtonClick("[data-profile-select], [data-queue-profile]", button => {
-    if (button.dataset.queueProfile) $("#profile-search").value = "";
-    state.selectedProfileKey = button.dataset.profileSelect || button.dataset.queueProfile;
+    const {queueProfile, profileSelect} = button.dataset;
+    if (queueProfile) search.value = "";
+    state.selectedProfileKey = profileSelect || queueProfile;
     renderProfiles(state.diagnostics || {});
     const recipients = $("#profile-targets");
     const singleColumn = recipients.offsetTop > $("#profiles-list").offsetTop;
     if (singleColumn) recipients.focus();
-    else $("#profiles-list .selected [data-profile-select]")?.focus({preventScroll: !button.dataset.queueProfile});
+    else $("#profiles-list .selected [data-profile-select]")?.focus({preventScroll: !queueProfile});
   });
 
-  onButtonClick("[data-go-view]", button => {
-    activateView(button.dataset.goView);
-  });
+  onButtonClick(".nav-item, [data-go-view]", button => activateView(button.dataset.view || button.dataset.goView));
+  onButtonClick("[data-open-log-source]", button => activateView("logs", button.dataset.openLogSource));
 
-  onButtonClick("[data-open-log-source]", button => {
-    activateView("logs", button.dataset.openLogSource);
-  });
+  function onButtonTask(selector, task) {
+    onButtonClick(selector, button => runButtonTask(button, () => task(button)));
+  }
 
-  onButtonClick("[data-open-kind], [data-open-path], [data-open-current-log]", button => {
-    return runButtonTask(button, async () => {
-      let payload = {};
-      if (button.hasAttribute("data-open-current-log")) {
-        payload = { path: state.currentLogPath };
-      } else if (button.dataset.openKind) {
-        payload = { kind: button.dataset.openKind };
-        if (payload.kind === "browser_profile") {
-          payload.bot_profile_key = button.closest("#view-browser") ? $("#bot-profile").value : state.diagnostics?.state?.active_profile;
-        }
-      } else {
-        let targetPath = button.dataset.openPath || "";
-        if (button.dataset.openParent === "1") {
-          const normalized = targetPath.replaceAll("\\", "/");
-          targetPath = normalized.slice(0, normalized.lastIndexOf("/")) || targetPath;
-        }
-        payload = { path: targetPath };
-      }
-      const result = await openAppPath(payload);
-      toast(`Открыто: ${result.path}`);
-    });
-  });
-
-  onButtonClick("[data-copy-path], [data-copy-text]", async button => {
-    const value = button.dataset.copyText ?? button.dataset.copyPath ?? "";
-    const label = button.dataset.copyLabel || (button.dataset.copyText !== undefined ? "Ссылка" : "Путь");
-    const success = button.dataset.copyText !== undefined ? `${label} скопирована` : `${label} скопирован`;
-    try {
-      await navigator.clipboard.writeText(value);
-      toast(success);
-    } catch {
-      toast(value || `${label} недоступна`);
+  onButtonTask("[data-open-kind], [data-open-path], [data-open-current-log]", async button => {
+    const {openKind, openPath, openParent, openCurrentLog} = button.dataset;
+    const path = openCurrentLog !== undefined ? state.currentLogPath : openPath;
+    const payload = openKind ? {kind: openKind} : {path: openParent === "1" ? parentPath(path) : path};
+    if (openKind === "browser_profile") {
+      payload.bot_profile_key = button.closest("#view-browser") ? $("#bot-profile").value : state.diagnostics?.state?.active_profile;
     }
+    const result = await openAppPath(payload);
+    toast(`Открыто: ${result.path}`);
   });
 
-  onButtonClick("[data-export-diagnostics]", button => {
-    return runButtonTask(button, async () => {
-      const result = await postJson("/api/export-diagnostics", { format: button.dataset.exportDiagnostics });
-      toast(`Диагностика экспортирована: ${result.name}`);
-      await openAppPath({ path: result.path });
-    });
+  onButtonClick("[data-copy-path], [data-copy-text]", button => {
+    const {copyText, copyPath, copyLabel} = button.dataset;
+    const value = copyText ?? copyPath ?? "";
+    const isLink = copyText !== undefined;
+    const label = copyLabel || (isLink ? "Ссылка" : "Путь");
+    return copyWithNotice(value, label + (isLink ? " скопирована" : " скопирован"), value || `${label} недоступна`);
+  });
+
+  onButtonTask("[data-export-diagnostics]", async button => {
+    const result = await postJson("/api/export-diagnostics", {format: button.dataset.exportDiagnostics});
+    toast(`Диагностика экспортирована: ${result.name}`);
+    await openAppPath({path: result.path});
   });
 
   onButtonClick("[data-profile-action]", async button => {
-    const op = button.dataset.profileAction;
-    const key = button.dataset.profileKey;
+    const {profileAction: op, profileKey: key, pid, startedAt, launchRevision, cancelToken} = button.dataset;
     if (profileActionPending(op, key)) return;
     const dryRun = Boolean(state.diagnostics?.state?.dry_run);
     try {
       const result = await postProfileAction({
         action: op, profile_key: key,
-        pid: button.dataset.pid ? Number(button.dataset.pid) : undefined,
-        started_at: button.dataset.startedAt ? Number(button.dataset.startedAt) : undefined,
-        launch_revision: button.dataset.launchRevision,
-        cancel_token: button.dataset.cancelToken,
+        pid: pid ? Number(pid) : undefined,
+        started_at: startedAt ? Number(startedAt) : undefined,
+        launch_revision: launchRevision,
+        cancel_token: cancelToken,
       });
       toast(op === "start" ? launchMessage(result, dryRun)
         : op === "stop" ? "Отправка профиля остановлена" : op === "cancel_queue" ? "Ожидание отменено"
@@ -2068,9 +1948,9 @@ function bindActions() {
       await refresh({ full: true });
     } catch (error) {
       if (error instanceof UnconfirmedLaunch) return;
-      toast(error.message);
+      showError(error);
       if (["start", "stop", "cancel_queue"].includes(op)) {
-        await refresh({full: true}).catch(refreshError => toast(refreshError.message));
+        await refresh({full: true}).catch(showError);
       }
     }
   });
@@ -2078,21 +1958,21 @@ function bindActions() {
   onButtonClick("[data-target-action]", async button => {
     if (button.disabled) return;
     const row = button.closest(".target-item");
-    const profileKey = button.dataset.profileKey;
-    const displayedRecipient = () => {
-      const profile = state.diagnostics?.profiles?.items?.find(item => item.key === profileKey);
-      return profile?.targets?.find(item => recipientId(profileKey, item) === row.dataset.recipient);
-    };
+    const data = button.dataset;
+    const profileKey = data.profileKey;
+    const displayedRecipient = () => findProfile(profileKey)?.targets?.find(
+      item => recipientId(profileKey, item) === row.dataset.recipient
+    );
     let value = 0;
     button.disabled = true;
     try {
       let streakInput, expectedStreak;
       const profileUrl = row.dataset.profileUrl;
-      const visible = button.dataset.targetAction === "confirm_visible";
-      if (button.dataset.unconfirmed === "true") {
+      const visible = data.targetAction === "confirm_visible";
+      if (data.unconfirmed === "true") {
         const confirmed = await confirmAction(visible ? {
           title: "Сообщение есть в чате?",
-          message: "Для адресата «" + button.dataset.targetName + "» начнётся пауза с текущего момента. Серия останется прежней.",
+          message: "Для адресата «" + data.targetName + "» начнётся пауза с текущего момента. Серия останется прежней.",
           confirmLabel: "Да, включить паузу",
           danger: false,
         } : {
@@ -2102,8 +1982,8 @@ function bindActions() {
         });
         if (!confirmed) return;
       }
-      if (button.dataset.targetAction === "set_streak") {
-        streakInput = button.closest(".target-item")?.querySelector("[data-streak-input]");
+      if (data.targetAction === "set_streak") {
+        streakInput = row.querySelector("[data-streak-input]");
         if (!streakInput?.reportValidity()) return;
         value = streakInput.valueAsNumber;
         const saved = streakInput.defaultValue;
@@ -2112,7 +1992,7 @@ function bindActions() {
           const confirmed = await confirmAction({
             title: "Серия изменилась",
             message: (saved ? "Сейчас сохранено " + saved + "." : "Сохранённое число недоступно.") +
-              " Записать " + value + " для «" + button.dataset.targetName + "»?",
+              " Записать " + value + " для «" + data.targetName + "»?",
             confirmLabel: "Сохранить " + value,
             danger: false,
           });
@@ -2124,12 +2004,12 @@ function bindActions() {
         }
       }
       const result = await postJson("/api/target-action", {
-        action: button.dataset.targetAction,
+        action: data.targetAction,
         expected_streak: expectedStreak,
-        reviewed_guard: button.dataset.unconfirmed === "true" ? button.dataset.guardRevision : "",
-        profile_key: button.dataset.profileKey,
+        reviewed_guard: data.unconfirmed === "true" ? data.guardRevision : "",
+        profile_key: data.profileKey,
         profile_url: profileUrl,
-        target_name: button.dataset.targetName,
+        target_name: data.targetName,
         value,
       });
       if (streakInput) {
@@ -2151,10 +2031,10 @@ function bindActions() {
         return;
       }
       toast(visible ? "Проверка сохранена. Началась пауза" :
-        button.dataset.unconfirmed === "true" ? "Новая попытка разрешена" : "Пауза сброшена");
+        data.unconfirmed === "true" ? "Новая попытка разрешена" : "Пауза сброшена");
       await refresh({ full: true });
     } catch (error) {
-      if (button.dataset.targetAction === "set_streak") {
+      if (data.targetAction === "set_streak") {
         // A read already in flight cannot tell us whether this save succeeded.
         const fresh = await syncSetup();
         if (error instanceof ConnectionError) {
@@ -2168,31 +2048,29 @@ function bindActions() {
           return;
         }
       }
-      toast(error.message);
+      showError(error);
     } finally {
-      button.disabled = button.dataset.targetAction === "set_streak" && pendingStreakReads.has(row);
+      button.disabled = data.targetAction === "set_streak" && pendingStreakReads.has(row);
     }
   });
 
   $("#verify-launch").addEventListener("click", verifyLaunches);
   $("#refresh-button").addEventListener("click", () => {
     if (state.unconfirmedLaunches.size) return verifyLaunches();
-    if (state.activeView === "messages") {
-      refreshMessages().catch(error => toast(error.message));
-    }
+    if (state.activeView === "messages") refreshMessages().catch(showError);
     if (state.activeView === "browser") loadLegacyRecovery();
     if (state.activeView === "services" && !state.telegramDirty) refreshEditor(loadTelegramSettings);
     if (state.activeView === "diagnostics" && !state.diagnosticBusy) refreshAppChecks();
     const full = state.fullDiagnosticsLoaded || isAdvancedView(state.activeView);
-    refresh({ full }).catch((error) => toast(error.message));
+    refresh({ full }).catch(showError);
   });
-  $("#refresh-toggle").addEventListener("click", () => {
+  $("#refresh-toggle").addEventListener("click", ({currentTarget: toggle}) => {
     state.autoRefresh = !state.autoRefresh;
     if (!state.autoRefresh) journal.stopWatch();
     else if (state.activeView === "logs" && !readingEventHistory()) loadLogs();
     updateEventMode();
-    $("#refresh-toggle").classList.toggle("on", state.autoRefresh);
-    $("#refresh-toggle").textContent = state.autoRefresh ? "Включено" : "Выключено";
+    toggle.classList.toggle("on", state.autoRefresh);
+    toggle.textContent = state.autoRefresh ? "Включено" : "Выключено";
   });
   let themeTimer;
   let themeRows = [];
@@ -2241,14 +2119,14 @@ function bindActions() {
   for (const button of $$("[data-change-mode]")) {
     button.addEventListener("click", async () => {
       if (button.disabled) return;
-      if (state.modeChange?.offline) {
+      if (state.modeChange) {
         const change = state.modeChange;
+        if (!change.offline) return;
         change.offline = false;
         renderModeChange();
         await refreshMode(change);
         return;
       }
-      if (state.modeChange) return;
       const fromMessages = button.id === "message-to-check";
       const key = state.messageScope;
       if (fromMessages && (!key || button.hidden || $("#message-next").hidden)) return;
@@ -2289,68 +2167,61 @@ function bindActions() {
   $("#mode-toggle").addEventListener("click", () => {
     applyUiMode(state.uiMode === "simple" ? "advanced" : "simple");
   });
-  $("#diagnostic-technical-summary").addEventListener("toggle", (event) => {
-    if (event.currentTarget.open) {
-      loadFullDiagnostics().catch((error) => toast(error.message));
-    }
+  $("#diagnostic-technical-summary").addEventListener("toggle", ({currentTarget}) => {
+    if (currentTarget.open) loadFullDiagnostics();
   });
 
   bindEventViewer();
 
-  for (const input of $$("#schedule-enabled, #schedule-12h")) {
-    input.addEventListener("change", () => {
-      const schedule = state.diagnostics?.worker_schedule || {};
-      const enabled = $("#schedule-enabled").checked;
-      const repeat = $("#schedule-12h");
-      if (!enabled) repeat.checked = false;
-      state.scheduleDirty = scheduleState(schedule) === "unknown" ||
-        enabled !== (scheduleState(schedule) === "enabled") || (enabled && repeat.checked !== Boolean(schedule.every_12_hours));
-      $("#schedule-result").textContent = "";
-      renderSchedule(schedule);
-    });
+  const scheduleEnabled = $("#schedule-enabled");
+  const repeat = $("#schedule-12h");
+  const status = $("#schedule-result");
+
+  function updateScheduleDraft() {
+    const schedule = state.diagnostics?.worker_schedule || {};
+    const summary = scheduleSummary(schedule);
+    const enabled = scheduleEnabled.checked;
+    if (!enabled) repeat.checked = false;
+    state.scheduleDirty = summary.status === "unknown" || enabled !== (summary.status === "enabled") ||
+      (enabled && repeat.checked !== Boolean(schedule.every_12_hours));
+    status.textContent = "";
+    renderSchedule(schedule, summary);
   }
-  $("#schedule-save").addEventListener("click", async () => {
-    const button = $("#schedule-save");
+
+  scheduleEnabled.addEventListener("change", updateScheduleDraft);
+  repeat.addEventListener("change", updateScheduleDraft);
+  $("#schedule-save").addEventListener("click", async ({currentTarget: button}) => {
     if (state.scheduleSaveInFlight) return;
-    const status = $("#schedule-result");
     const control = document.activeElement === button ? button : null;
+    const oldText = button.textContent;
     status.dataset.error = "false";
     status.textContent = "";
     state.scheduleSaveInFlight = true;
     button.disabled = true;
-    const oldText = button.textContent;
     button.textContent = "Сохраняю";
-    let saved = false;
+    let refreshFailure;
     try {
-      $("#schedule-enabled").disabled = $("#schedule-12h").disabled = true;
+      scheduleEnabled.disabled = repeat.disabled = true;
       const {confirmed, data} = await postSetup("/api/schedule", {
-        enabled: $("#schedule-enabled").checked,
-        every_12_hours: $("#schedule-12h").checked,
+        enabled: scheduleEnabled.checked,
+        every_12_hours: repeat.checked,
       });
-      if (data?.busy) {
-        status.dataset.error = "true";
-        status.textContent = "Расписание уже сохраняется. Ваши изменения не применены. Повторите позже.";
-        return;
-      }
-      if (!confirmed || data?.save_confirmed !== true) {
+      if (data?.busy) throw new Error("Расписание уже сохраняется. Ваши изменения не применены. Повторите позже.");
+      if (confirmed && data?.save_confirmed === true) {
+        state.scheduleDirty = false;
+        status.textContent = "Автозапуск сохранён.";
+        refreshFailure = "Автозапуск сохранён. Не удалось обновить данные. Нажмите «Обновить».";
+      } else {
         status.dataset.error = "true";
         status.textContent = confirmed
           ? "Windows не подтвердила настройки. Проверьте расписание на главной."
           : "Ответ не получен. Проверьте расписание на главной. Повторный запрос не отправлялся.";
-        await refresh({fresh: true, silent: true, waitForResult: true}).catch(() => {
-          status.textContent = "Сохранение не подтверждено. Нажмите «Обновить» и проверьте расписание.";
-        });
-        return;
+        refreshFailure = "Сохранение не подтверждено. Нажмите «Обновить» и проверьте расписание.";
       }
-      saved = true;
-      state.scheduleDirty = false;
-      status.textContent = "Автозапуск сохранён.";
       await refresh({fresh: true, silent: true, waitForResult: true});
     } catch (error) {
       status.dataset.error = "true";
-      status.textContent = saved
-        ? "Автозапуск сохранён. Не удалось обновить данные. Нажмите «Обновить»."
-        : error.message;
+      status.textContent = refreshFailure || error.message;
     } finally {
       state.scheduleSaveInFlight = false;
       renderSchedule(state.diagnostics?.worker_schedule || {});
@@ -2359,34 +2230,31 @@ function bindActions() {
     }
   });
 
-  for (const button of $$("#worker-self-test-button, #overview-worker-self-test-button")) {
-    button.addEventListener("click", () => runWorkerSelfTestFromButton(button));
-  }
-
-  $("#project-backup-button").addEventListener("click", ({currentTarget: button}) => {
-    return runButtonTask(button, async () => {
-      const result = await postJson("/api/project-backup", {});
-      renderMaintenanceResult("Резервная копия исходников", result);
-      toast(`Копия исходников создана · ${formatBytes(result.size_bytes || 0)}`);
-      if (result.path) await openAppPath({path: parentPath(result.path)});
-    });
+  onButtonTask("#worker-self-test-button, #overview-worker-self-test-button", async () => {
+    const result = await postJson("/api/worker-self-test", {no_browser: true});
+    renderMaintenanceResult("Проверка worker", result);
+    toast(result.ok ? "Self-test пройден" : "Self-test требует внимания");
+    await refresh();
+  });
+  onButtonTask("#project-backup-button", async () => {
+    const result = await postJson("/api/project-backup", {});
+    renderMaintenanceResult("Резервная копия исходников", result);
+    toast(`Копия исходников создана · ${formatBytes(result.size_bytes)}`);
+    if (result.path) await openAppPath({path: parentPath(result.path)});
   });
 }
 
 function startAutoRefresh() {
+  const update = () => refresh({silent: true}).catch(showError);
+  const interval = state.autoRefreshIntervalMs;
   setInterval(() => {
-    if (!state.autoRefresh || document.hidden) return;
-    if (Date.now() - state.lastRefreshAt < state.autoRefreshIntervalMs - 1000) return;
-    refresh({ silent: true }).catch((error) => toast(error.message));
-  }, state.autoRefreshIntervalMs);
+    if (state.autoRefresh && !document.hidden && Date.now() - state.lastRefreshAt >= interval - 1000) update();
+  }, interval);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) journal.stopWatch();
+    else if (state.autoRefresh) update();
+  });
 }
-
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) journal.stopWatch();
-  if (!document.hidden && state.autoRefresh) {
-    refresh({ silent: true }).catch((error) => toast(error.message));
-  }
-});
 
 function bindShortcuts() {
   const sidebar = $(".sidebar");
@@ -2399,7 +2267,7 @@ function bindShortcuts() {
   matchMedia("(max-height: 480px)").addEventListener("change", updateScrollInset);
   updateScrollInset();
 
-  document.addEventListener("keydown", async (event) => {
+  document.addEventListener("keydown", event => {
     if (event.altKey || event.isComposing || event.defaultPrevented) return;
     if (event.key === "Tab") {
       // Chromium can leave part of the focus ring under the wrapped navigation.
@@ -2414,63 +2282,45 @@ function bindShortcuts() {
       });
       return;
     }
-    if (event.ctrlKey && !event.shiftKey && state.activeView === "messages" &&
-        (event.code === "KeyS" || event.key.toLowerCase() === "s")) {
+    const key = controlKey(event);
+    const once = action => {
       event.preventDefault();
-      if (!event.repeat && !state.updateEditingLocked && !$("dialog[open]")) $("#message-save").click();
-      return;
+      if (!event.repeat) action();
+    };
+    if (key === "S" && !event.shiftKey && state.activeView === "messages") {
+      return once(() => {
+        if (!state.updateEditingLocked && !$("dialog[open]")) $("#message-save").click();
+      });
     }
-    const refreshKey = event.ctrlKey && (event.code === "KeyR" || event.key.toLowerCase() === "r");
-    if (event.key === "F5" || (refreshKey && !event.shiftKey)) {
-      event.preventDefault();
-      if (!event.repeat) $("#refresh-button").click();
-      return;
+    if (event.key === "F5" || (key === "R" && !event.shiftKey)) return once(() => $("#refresh-button").click());
+    if (!key || document.documentElement.classList.contains("settings-blocked")) return;
+    if (event.shiftKey && key === "C") {
+      return once(() => copyWithNotice($(".view.active")?.innerText || "", "Раздел скопирован", "Не удалось скопировать раздел"));
     }
-    if (document.documentElement.classList.contains("settings-blocked")) return;
-    const searchLogs = event.ctrlKey && !event.shiftKey && (event.code === "KeyL" || event.key.toLowerCase() === "l");
-    if (searchLogs || (event.ctrlKey && !event.shiftKey && event.key === "8")) {
-      event.preventDefault();
-      if (event.repeat) return;
-      if (state.uiMode === "simple") applyUiMode("advanced");
-      if (searchLogs) activity.selectTab(false);
-      activateView("logs", searchLogs ? preferredWorkerLog() : null, !searchLogs);
-      if (searchLogs) $("#log-search").focus();
-      return;
+    if (event.shiftKey ? key === "R" : key === ".") {
+      return once(() => runAction(event.shiftKey ? "restart_all" : "stop_all").catch(showError));
     }
-    if (event.ctrlKey && !event.shiftKey && /^[0-9]$/.test(event.key)) {
-      const item = $('.nav-item[aria-keyshortcuts="Control+' + event.key + '"]');
-      if (!item) return;
-      event.preventDefault();
-      activateView(item.dataset.view, null, true);
-      return;
+    if (event.shiftKey) return;
+    if (key === "L" || key === "8") {
+      return once(() => {
+        if (state.uiMode === "simple") applyUiMode("advanced");
+        if (key === "L") activity.selectTab(false);
+        activateView("logs", key === "L" ? preferredWorkerLog() : null, key === "8");
+        if (key === "L") $("#log-search").focus();
+      });
     }
-    if (copySectionKey(event)) {
-      event.preventDefault();
-      if (event.repeat) return;
-      const active = $(".view.active");
-      try {
-        await navigator.clipboard.writeText(active ? active.innerText : "");
-        toast("Раздел скопирован");
-      } catch {
-        toast("Не удалось скопировать раздел");
+    if (/^[0-9]$/.test(key)) {
+      const item = $(`.nav-item[aria-keyshortcuts="Control+${key}"]`);
+      if (item) {
+        event.preventDefault();
+        activateView(item.dataset.view, null, true);
       }
-      return;
-    }
-    if (refreshKey && event.shiftKey) {
-      event.preventDefault();
-      if (!event.repeat) runAction("restart_all").catch((error) => toast(error.message));
-      return;
-    }
-    if (stopAllKey(event)) {
-      event.preventDefault();
-      if (!event.repeat) runAction("stop_all").catch((error) => toast(error.message));
     }
   });
 }
 
 applyTheme(state.theme);
 applyUiMode(state.uiMode);
-bindNavigation();
 bindSettingsRecovery();
 bindActions();
 journal.bind();
@@ -2485,6 +2335,6 @@ $("#update-notice-open").addEventListener("click", () => {
 updates.bind();
 bindAppChecks();
 bindShortcuts();
-refresh({ startup: true }).catch((error) => toast(error.message));
+refresh({ startup: true }).catch(showError);
 startAutoRefresh();
 startQueueClock();
