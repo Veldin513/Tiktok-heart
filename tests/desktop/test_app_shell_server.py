@@ -36,11 +36,11 @@ def test_explicit_profile_actions_are_idempotent_after_reordering(tmp_path, lega
     adapter.profiles_path.write_text(json.dumps(records if legacy else {r['key']: r for r in records}))
     for action, expected in [('disable', False), ('enable', True)]:
         for _ in range(2):
-            handler._handle_profile_action({'action': action, 'profile_key': 'beta', 'index': 1})
+            handler._dispatch_command("/api/profile-action", {'action': action, 'profile_key': 'beta', 'index': 1})
             assert replies[-1].key == 'beta' and replies[-1].enabled is expected
             assert {p.key: p.enabled for p in adapter.get_profiles()} == {'alpha': True, 'beta': expected}
     with pytest.raises(ValueError):
-        handler._handle_profile_action({'action': 'disable', 'index': 0})
+        handler._dispatch_command("/api/profile-action", {'action': 'disable', 'index': 0})
 
 
 @pytest.mark.parametrize('action', ['set_streak', 'reset_cooldown'])
@@ -55,23 +55,23 @@ def test_recipient_actions_require_the_displayed_profile_and_recipient(tmp_path,
     payload = {'profile_key': 'beta', 'target_name': 'friend', 'profile_url': '@new', 'action': action, 'value': 6, 'expected_streak': 0}
     for changed in [{'profile_key': ''}, {'profile_key': 'deleted'}, {'profile_url': '@old'}, {'target_name': 'old'}]:
         with pytest.raises(ValueError):
-            handler._handle_target_action({**payload, **changed})
+            handler._dispatch_command("/api/target-action", {**payload, **changed})
     if action == 'set_streak':
         for value in [None, -1, 0.5, True]:
             with pytest.raises(ValueError):
-                handler._handle_target_action({**payload, 'value': value})
+                handler._dispatch_command("/api/target-action", {**payload, 'value': value})
     assert not replies
-    handler._handle_target_action(payload)
+    handler._dispatch_command("/api/target-action", payload)
     assert len(replies) == 1
     if action == 'set_streak':
         assert adapter.get_target_state('friend', 'beta')['streak_count'] == 6
         for stale in (0, None, '6', 6.0, False):
             with pytest.raises(ValueError, match='изменилась'):
-                handler._handle_target_action({**payload, 'value': 10, 'expected_streak': stale})
+                handler._dispatch_command("/api/target-action", {**payload, 'value': 10, 'expected_streak': stale})
         with pytest.raises(ValueError, match='Обновите'):
-            handler._handle_target_action({k: v for k, v in payload.items() if k != 'expected_streak'})
+            handler._dispatch_command("/api/target-action", {k: v for k, v in payload.items() if k != 'expected_streak'})
         assert adapter.get_target_state('friend', 'beta')['streak_count'] == 6
-        handler._handle_target_action({**payload, 'value': 10, 'expected_streak': 6})
+        handler._dispatch_command("/api/target-action", {**payload, 'value': 10, 'expected_streak': 6})
         assert adapter.get_target_state('friend', 'beta')['streak_count'] == 10
 
 
@@ -89,13 +89,13 @@ def test_shared_text_rejects_stale_editor_before_backup(tmp_path, normalize):
     other_window.save_message_pool_text_raw('one\n# updated')
     payload = {'text': 'two\ntwo', 'normalize': normalize, 'backup': True}
     with pytest.raises(ValueError):
-        handler._handle_message_pool(payload)
+        handler._dispatch_command("/api/message-pool", payload)
     with pytest.raises(ValueError, match='измен'):
-        handler._handle_message_pool({**payload, 'revision': stale['revision']})
+        handler._dispatch_command("/api/message-pool", {**payload, 'revision': stale['revision']})
     assert adapter.get_message_pool_text() == 'one\n# updated\n'
     assert not list((tmp_path / 'backups/message_pool').glob('*.txt'))
     revision = adapter.get_message_pool_snapshot()['revision']
-    handler._handle_message_pool({**payload, 'revision': revision})
+    handler._dispatch_command("/api/message-pool", {**payload, 'revision': revision})
     assert results[-1]['revision'] == adapter.get_message_pool_snapshot()['revision'] != revision
     assert adapter.get_message_pool_text() == ('two\n' if normalize else 'two\ntwo\n')
     backup, = (tmp_path / 'backups/message_pool').glob('*.txt')
@@ -444,16 +444,16 @@ def test_desktop_mode_change_is_explicit_and_safe_to_retry(tmp_path, monkeypatch
     replies = []
     handler._send_json = replies.append
     for _ in range(2):
-        handler._handle_action({'action': 'set_dry_run', 'enabled': True})
+        handler._dispatch_command("/api/action", {'action': 'set_dry_run', 'enabled': True})
         assert replies[-1] == {'ok': True, 'data': {'dry_run': True}}
         assert adapter.get_control_state()['dry_run'] is True
     for value in (None, 0, 'false', [], {}):
         with pytest.raises(ValueError):
-            handler._handle_action({'action': 'set_dry_run', 'enabled': value})
+            handler._dispatch_command("/api/action", {'action': 'set_dry_run', 'enabled': value})
     with pytest.raises(ValueError, match='устарело'):
-        handler._handle_action({'action': 'toggle_dry_run'})
+        handler._dispatch_command("/api/action", {'action': 'toggle_dry_run'})
     assert adapter.get_control_state()['dry_run'] is True
-    handler._handle_action({'action': 'set_dry_run', 'enabled': False})
+    handler._dispatch_command("/api/action", {'action': 'set_dry_run', 'enabled': False})
     assert adapter.get_control_state()['dry_run'] is False
 
 

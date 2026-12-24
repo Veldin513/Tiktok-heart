@@ -197,11 +197,11 @@ def test_failure_requires_restart_only_if_replacement_started(desktop, monkeypat
         d.service.restart_required = lambda root: interrupted
         raise d.service.UpdateError("Прервано.")
 
-    def action(handler, payload):
+    def action(adapter, payload):
         actions.append(payload["action"])
-        handler._send_json({"ok": True})
+        return {}
 
-    monkeypatch.setattr(d.handler, "_handle_action", action)
+    monkeypatch.setitem(server.PROCESS_COMMANDS, "/api/action", action)
     setattr(d.service, operation + "_update", fail)
     code, body = d.post("/api/updates/" + operation, {"token": "confirmed"})
     assert code == 400

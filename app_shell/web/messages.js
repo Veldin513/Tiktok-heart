@@ -74,6 +74,19 @@ function renderMessagesStats(stats = {}) {
   sampleBox.innerHTML = visible.map((item) => `<div class="list-item">${escapeHtml(item)}</div>`).join("");
 }
 
+function renderMessageProfiles(profiles, names) {
+  const messages = $("#message-scope");
+  messages.replaceChildren(new Option("Общий набор сообщений", ""),
+    ...profileOptions(profiles, names));
+  if (state.messageScope && !profiles.some(p => p.key === state.messageScope)) {
+    const removed = new Option("Профиль больше недоступен", state.messageScope);
+    removed.disabled = true;
+    messages.add(removed);
+    detachMessageProfile();
+  }
+  messages.value = state.messageScope;
+}
+
 async function selectMessageScope(scope) {
   const selector = $("#message-scope");
   if (selector.disabled) {

@@ -129,8 +129,8 @@ def test_profile_and_target_api_save_only_selected_profile(tmp_path, monkeypatch
     handler.adapter = adapter
     results = []
     handler._send_json = results.append
-    handler._handle_profile_action({'action': 'create', 'profile_key': 'second'})
-    handler._handle_target_action({
+    handler._dispatch_command("/api/profile-action", {'action': 'create', 'profile_key': 'second'})
+    handler._dispatch_command("/api/target-action", {
         'action': 'add', 'profile_key': 'second', 'target_name': 'Friend', 'profile_url': '@example_test',
     })
     saved = json.loads(adapter.profiles_path.read_text())

@@ -96,6 +96,7 @@ if __name__ == "__main__" and any(
     from yara_app.source_updates import recover_entrypoint
     recover_entrypoint(PROJECT_ROOT, __file__, on_error=_show_recovery_error if _interactive_startup() else None)
 
+from yara_app import desktop_commands as commands  # noqa: E402
 from yara_app.desktop_operations import desktop_event, desktop_operation  # noqa: E402
 from yara_app.fileio import file_lock  # noqa: E402
 from yara_app.journal_reader import read_journal  # noqa: E402
@@ -117,10 +118,31 @@ from yara_app.scheduler import OTHER_INSTALLATION, schedule_enabled  # noqa: E40
 from yara_app.single_instance import SingleInstanceGuard  # noqa: E402
 from yara_app.telegram_setup import TelegramSetup  # noqa: E402
 
+# Process commands must pass launch admission under the shared lock.
+PROCESS_COMMANDS = {
+    "/api/action": commands.process_action,
+    "/api/profile-action": commands.profile_action,
+}
+POST_COMMANDS = {
+    "/api/message-pool": commands.message_pool,
+    "/api/profile-messages": commands.profile_messages,
+    "/api/message-pool/backup": commands.message_pool_backup,
+    "/api/target-action": commands.target_action,
+    "/api/project-backup": commands.project_backup,
+    "/api/auth-backup": commands.auth_backup,
+    "/api/import-chrome": commands.import_chrome,
+    "/api/import-chrome-request": commands.import_chrome_request,
+    "/api/compact-browser": commands.compact_browser,
+    "/api/prune-browser-backups": commands.prune_browser_backups,
+    "/api/delete-backups": commands.delete_backups,
+    "/api/restore-auth-backup": commands.restore_auth_backup,
+    "/api/validate-auth-backup": commands.validate_auth_backup,
+    "/api/maintenance": commands.maintenance,
+    "/api/worker-self-test": commands.worker_self_test,
+}
+
 UPDATE_READ = {"/api/updates/status", "/api/updates/check"}
 UPDATE_WRITE = {"/api/updates/install", "/api/updates/rollback"}
-
-# Keep only names of desktop operations, never the request fields or exception text.
 
 
 def json_ready(value: Any) -> Any:
@@ -491,7 +513,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
                 if parsed.path == "/api/chrome-profiles":
                     return self._send_data(self.adapter.list_google_chrome_profiles())
                 if parsed.path == "/api/browser-profile":
-                    profile_key = self._browser_profile_key((query.get("profile_key") or [""])[0])
+                    profile_key = commands.browser_profile_key(self.adapter, (query.get("profile_key") or [""])[0])
                     return self._send_data(self.adapter.browser_profile_summary(profile_key))
                 if parsed.path == "/api/run-activity":
                     from yara_app.run_activity import profile_activity
@@ -667,15 +689,12 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     else:
                         raise ValueError('Неизвестная операция Telegram.')
                     return self._send_data(result)
-                if parsed.path in {"/api/action", "/api/profile-action", "/api/launch-result"}:
+                if parsed.path in PROCESS_COMMANDS or parsed.path == "/api/launch-result":
                     with self._process_action_lock:
                         try:
                             if not self._admit_launch(parsed.path, payload):
                                 return
-                            if parsed.path == "/api/action":
-                                self._handle_action(payload)
-                            else:
-                                self._handle_profile_action(payload)
+                            self._dispatch_command(parsed.path, payload)
                         finally:
                             self._launch_receipt = None
                             # A refresh during a long stop can cache a process that has since exited.
@@ -690,20 +709,8 @@ class AppShellHandler(BaseHTTPRequestHandler):
                     self.adapter.resume_displayed_queue(str(payload.get('resume_token') or ''))
                     self._clear_diagnostics_cache()
                     return self._send_data({'resumed': True})
-                if parsed.path == '/api/profile-messages':
-                    revision = str(payload.get('revision') or '')
-                    if not revision:
-                        raise ValueError('Сначала загрузите сообщения профиля.')
-                    shared = payload.get('use_shared') is True
-                    pool_revision = str(payload.get('shared_revision') or '')
-                    if shared and not pool_revision:
-                        raise ValueError('Сначала проверьте общий набор и подтвердите переход заново.')
-                    result = self.adapter.save_profile_messages(str(payload.get('profile_key') or ''),
-                        str(payload.get('text') or ''), use_shared=shared,
-                        expected_revision=revision, expected_shared_revision=pool_revision if shared else None)
-                    return self._send_data(result)
                 if parsed.path in {"/api/dedicated-login/open", "/api/dedicated-login/verify", "/api/dedicated-login/cancel"}:
-                    profile_key = self._browser_profile_key(payload.get("bot_profile_key"))
+                    profile_key = commands.browser_profile_key(self.adapter, payload.get("bot_profile_key"))
                     if parsed.path.endswith("/open"):
                         result = self.adapter.begin_dedicated_login(profile_key)
                     elif parsed.path.endswith("/verify"):
@@ -712,33 +719,14 @@ class AppShellHandler(BaseHTTPRequestHandler):
                         result = self.adapter.cancel_dedicated_login(profile_key, expected_revision=payload.get("revision") or "")
                     self._clear_diagnostics_cache()
                     return self._send_data(result)
-                if parsed.path == "/api/import-chrome-request":
-                    result = self.adapter.import_chrome_request(
-                        request_text=payload.get("request_text", ""),
-                        bot_profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
-                    )
-                    return self._send_data(result)
-                handler = {
-                    "/api/schedule": self._handle_schedule,
-                    "/api/message-pool": self._handle_message_pool,
-                    "/api/message-pool/backup": self._handle_message_pool_backup,
-                    "/api/target-action": self._handle_target_action,
-                    "/api/open-path": self._handle_open_path,
-                    "/api/export-diagnostics": self._handle_export_diagnostics,
-                    "/api/project-backup": self._handle_project_backup,
-                    "/api/auth-backup": self._handle_auth_backup,
-                    "/api/import-chrome": self._handle_import_chrome,
-                    "/api/compact-browser": self._handle_compact_browser,
-                    "/api/prune-browser-backups": self._handle_prune_browser_backups,
-                    "/api/delete-backups": self._handle_delete_backups,
-                    "/api/restore-auth-backup": self._handle_restore_auth_backup,
-                    "/api/validate-auth-backup": self._handle_validate_auth_backup,
-                    "/api/maintenance": self._handle_maintenance,
-                    "/api/worker-self-test": self._handle_worker_self_test,
-                }.get(parsed.path)
-                if handler:
-                    handler(payload)
-                    return
+                if parsed.path == "/api/schedule":
+                    return self._handle_schedule(payload)
+                if parsed.path == "/api/open-path":
+                    return self._handle_open_path(payload)
+                if parsed.path == "/api/export-diagnostics":
+                    return self._handle_export_diagnostics(payload)
+                if parsed.path in POST_COMMANDS:
+                    return self._dispatch_command(parsed.path, payload)
             except ValueError as exc:
                 self._send_error_json(exc, HTTPStatus.BAD_REQUEST)
                 return
@@ -871,51 +859,9 @@ class AppShellHandler(BaseHTTPRequestHandler):
         self._launch_receipt = receipt
         return True
 
-    def _handle_action(self, payload: dict[str, Any]) -> None:
-        action = str(payload.get("action") or "").strip()
-        if action == "start_all":
-            result = self.adapter.start_all()
-        elif action == "stop_all":
-            result = self.adapter.stop_all()
-        elif action == "restart_all":
-            result = self.adapter.restart_all(expected=payload)
-        elif action == "start_worker":
-            result = self.adapter.start_worker()
-        elif action == "stop_worker":
-            worker = payload.get('worker')
-            if not isinstance(worker, dict):
-                raise StaleWorkerError('Обновите данные текущего запуска перед остановкой.')
-            result = self.adapter.stop_displayed_worker(None, worker.get('pid'), worker.get('started_at'))
-        elif action == "restart_worker":
-            result = self.adapter.restart_worker(expected=payload)
-        elif action == "start_telegram":
-            result = self.adapter.start_telegram_bot()
-        elif action == "stop_telegram":
-            result = self.adapter.stop_telegram_bot()
-        elif action == "clear_telegram_lock":
-            result = self.adapter.clear_telegram_lock()
-        elif action == "reset_runtime_flags":
-            result = self.adapter.reset_runtime_flags(expected_token=str(payload.get('resume_token') or ''))
-        elif action == "set_pause":
-            paused = payload.get('paused')
-            if type(paused) is not bool:
-                raise ValueError('Выберите действие с паузой заново.')
-            result = self.adapter.set_paused(paused, expected_token=str(payload.get('resume_token') or ''))
-        elif action == "toggle_pause":
-            raise ValueError('Окно устарело. Откройте приложение заново.')
-        elif action == "set_dry_run":
-            requested = payload.get("enabled")
-            if type(requested) is not bool:
-                raise ValueError("Выберите режим запуска заново.")
-            state = self.adapter.set_dry_run(requested)
-            result = {"dry_run": state["dry_run"]}
-        elif action == "toggle_dry_run":
-            raise ValueError("Окно устарело. Откройте приложение заново и выберите режим запуска.")
-        else:
-            raise ValueError(f"Unknown action: {action}")
-        if action in {"set_pause", "reset_runtime_flags"}:
-            result = {"paused": bool(result["paused"]), "stop_requested": bool(result.get("stop_requested"))}
-        self._send_data(result)
+    def _dispatch_command(self, path: str, payload: dict[str, Any]) -> None:
+        command = PROCESS_COMMANDS.get(path) or POST_COMMANDS[path]
+        self._send_data(command(self.adapter, payload))
 
     def _handle_get_logs(self, raw_query: str) -> None:
         params = parse_qs(raw_query, keep_blank_values=True)
@@ -1004,96 +950,6 @@ class AppShellHandler(BaseHTTPRequestHandler):
         first_run_at = str(queue.get("next_send_at_text") or "").strip()
         return first_run_at or None
 
-    def _handle_message_pool(self, payload: dict[str, Any]) -> None:
-        revision = str(payload.get('revision') or '')
-        if not revision:
-            raise ValueError('Сначала загрузите общий набор сообщений.')
-        text = str(payload.get("text") or "")
-        if bool(payload.get("normalize", True)):
-            text = self.adapter.normalize_message_pool_text(text)
-        result = self.adapter.save_message_pool_text_raw(
-            text, expected_revision=revision, backup=bool(payload.get("backup", True)),
-        )
-        self._send_data(result)
-
-    def _handle_message_pool_backup(self, payload: dict[str, Any]) -> None:
-        text = payload.get("text")
-        backup = self.adapter.create_message_pool_backup(str(text) if text is not None else None)
-        self._send_data({"path": str(backup), "name": backup.name})
-
-    def _handle_profile_action(self, payload: dict[str, Any]) -> None:
-        action = str(payload.get("action") or "").strip()
-        index = int(payload.get("index") or 0)
-        profile_key = str(payload.get("profile_key") or "").strip()
-        if action == "create":
-            result = self.adapter.create_profile(profile_key)
-        elif action == "set_active":
-            result = self.adapter.set_active_profile_key(profile_key) if profile_key else self.adapter.set_active_profile(index)
-        elif action in {"enable", "disable"}:
-            if not profile_key:
-                raise ValueError("Выберите профиль.")
-            result = self.adapter.set_profile_enabled(profile_key, action == "enable")
-        elif action == "toggle":
-            result = self.adapter.toggle_profile_key(profile_key) if profile_key else self.adapter.toggle_profile(index)
-        elif action == 'start':
-            if not profile_key:
-                raise ValueError('Выберите профиль для отправки.')
-            result = self.adapter.start_displayed_profile(profile_key, payload.get('launch_revision'))
-        elif action == 'stop':
-            if not profile_key:
-                raise ValueError('Выберите профиль для остановки.')
-            result = self.adapter.stop_displayed_worker(profile_key, payload.get('pid'), payload.get('started_at'))
-        elif action == 'cancel_queue':
-            if not profile_key:
-                raise ValueError('Выберите профиль для отмены ожидания.')
-            result = {'removed': self.adapter.worker_queue().cancel(
-                profile_key, expected_token=payload.get('cancel_token') or ''
-            )}
-        else:
-            raise ValueError(f"Unknown profile action: {action}")
-        self._send_data(result)
-
-    def _handle_target_action(self, payload: dict[str, Any]) -> None:
-        action = str(payload.get("action") or "").strip()
-        profile_key = str(payload.get("profile_key") or "") or None
-        target_name = str(payload.get("target_name") or "").strip()
-        if not target_name:
-            raise ValueError("target_name is required")
-        if action == "add":
-            result = self.adapter.add_target(profile_key or '', target_name, str(payload.get('profile_url') or ''))
-        elif action == 'remove':
-            result = self.adapter.remove_target(profile_key or '', int(payload.get('index', -1)),
-                expected_name=target_name, expected_url=payload.get('profile_url'))
-        elif action in {"reset_cooldown", "set_streak", "confirm_visible"}:
-            with self.adapter.displayed_target(profile_key or '', target_name, str(payload.get('profile_url') or '')):
-                if action == "confirm_visible":
-                    until = self.adapter.confirm_visible_message(
-                        target_name, profile_key, str(payload.get('reviewed_guard') or '')
-                    )
-                    result = {"until": until}
-                elif action == "reset_cooldown":
-                    removed, path = self.adapter.reset_target_cooldown(
-                        target_name, profile_key, reviewed_guard=str(payload.get('reviewed_guard') or '')
-                    )
-                    result = {"removed": removed, "path": path}
-                else:
-                    value = payload.get("value")
-                    if 'expected_streak' not in payload:
-                        raise ValueError('Обновите список адресатов перед сохранением серии.')
-                    written, path = self.adapter.set_target_streak(
-                        target_name, value, profile_key, expected_count=payload['expected_streak']
-                    )
-                    result = {"written": written, "path": path, "value": value}
-        else:
-            raise ValueError(f"Unknown target action: {action}")
-        self._send_data(result)
-
-    def _browser_profile_key(self, value: Any) -> str:
-        # Удалённый или пустой профиль не должен незаметно стать профилем расписания.
-        if not isinstance(value, str) or not value.strip() or not any(p.key == value for p in self.adapter.get_profiles()):
-            raise ValueError("Выберите существующий профиль для работы с браузером.")
-        return value
-
     def _resolve_project_path(self, payload: dict[str, Any]) -> Path:
         kind = str(payload.get("kind") or "").strip()
         if kind == "project":
@@ -1109,7 +965,7 @@ class AppShellHandler(BaseHTTPRequestHandler):
             target.mkdir(parents=True, exist_ok=True)
             return target
         if kind == "browser_profile":
-            key = self._browser_profile_key(payload.get("bot_profile_key"))
+            key = commands.browser_profile_key(self.adapter, payload.get("bot_profile_key"))
             return Path(self.adapter.browser_profile_summary(key)["user_data_dir"])
 
         raw = str(payload.get("path") or "").strip()
@@ -1156,89 +1012,6 @@ class AppShellHandler(BaseHTTPRequestHandler):
             target = target_dir / f"diagnostics_export_{stamp}.txt"
             target.write_text(self._build_diagnostics_text(diag), encoding="utf-8")
         self._send_data({"path": str(target), "name": target.name})
-
-    def _handle_project_backup(self, _payload: dict[str, Any]) -> None:
-        result = self.adapter.create_public_project_backup()
-        self._send_data(result)
-
-    def _handle_auth_backup(self, payload: dict[str, Any]) -> None:
-        result = self.adapter.create_auth_backup(
-            profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
-        )
-        self._send_data(result)
-
-    def _handle_import_chrome(self, payload: dict[str, Any]) -> None:
-        result = self.adapter.import_google_chrome_profile(
-            chrome_profile_id=str(payload.get("chrome_profile_id") or "Default"),
-            bot_profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
-            copy_mode=str(payload.get("copy_mode") or "tiktok_session"),
-        )
-        self._send_data(result)
-
-    def _handle_compact_browser(self, payload: dict[str, Any]) -> None:
-        result = self.adapter.compact_browser_profile(
-            profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
-            filter_cookies=bool(payload.get("filter_cookies", True)),
-        )
-        self._send_data(result)
-
-    def _handle_prune_browser_backups(self, payload: dict[str, Any]) -> None:
-        profile_key = self._browser_profile_key(payload.get("bot_profile_key"))
-        keep_latest = int(payload.get("keep_latest") or 1)
-        browser_result = self.adapter.prune_browser_backups(profile_key=profile_key, keep_latest=keep_latest)
-        auth_result = self.adapter.prune_auth_backups(profile_key=profile_key, keep_latest=keep_latest)
-        result = {
-            **browser_result,
-            "removed_count": int(browser_result.get("removed_count") or 0) + int(auth_result.get("removed_count") or 0),
-            "freed_bytes": int(browser_result.get("freed_bytes") or 0) + int(auth_result.get("freed_bytes") or 0),
-            "browser_backups": browser_result,
-            "auth_backups": auth_result,
-        }
-        self._send_data(result)
-
-    def _handle_delete_backups(self, payload: dict[str, Any]) -> None:
-        raw_items = payload.get("items") or []
-        if not isinstance(raw_items, list):
-            raise ValueError("items must be a list")
-        items = [item for item in raw_items if isinstance(item, dict)]
-        result = self.adapter.delete_selected_backups(
-            profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
-            selections=items,
-        )
-        self._send_data(result)
-
-    def _handle_restore_auth_backup(self, payload: dict[str, Any]) -> None:
-        include_global = payload.get("include_global", False)
-        if type(include_global) is not bool:
-            raise ValueError("Уточните, нужно ли восстанавливать общие настройки.")
-        result = self.adapter.restore_auth_backup(
-            profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
-            backup_name=str(payload.get("name") or ""),
-            include_global=include_global,
-            expected_revision=payload.get('revision'),
-        )
-        self._send_data(result)
-
-    def _handle_validate_auth_backup(self, payload: dict[str, Any]) -> None:
-        result = self.adapter.validate_auth_backup(
-            profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
-            backup_name=str(payload.get("name") or ""),
-            include_global=bool(payload.get("include_global", False)),
-            deep=bool(payload.get("deep", False)),
-        )
-        self._send_data(result)
-
-    def _handle_maintenance(self, payload: dict[str, Any]) -> None:
-        result = self.adapter.run_maintenance(
-            profile_key=self._browser_profile_key(payload.get("bot_profile_key")),
-        )
-        self._send_data(result)
-
-    def _handle_worker_self_test(self, payload: dict[str, Any]) -> None:
-        result = self.adapter.worker_starter_self_test(
-            no_browser=bool(payload.get("no_browser", True)),
-        )
-        self._send_data(result)
 
 
 def main() -> int:

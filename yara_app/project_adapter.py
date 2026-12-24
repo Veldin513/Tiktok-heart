@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
 import math
 import os
-import platform
 import re
 import shutil
 import signal
@@ -24,13 +22,7 @@ from urllib.parse import urlparse
 
 from yara_app.backups import BackupService
 from yara_app.delivery import guard_deadline, read_send_guard, send_guard_seconds
-from yara_app.desktop_diagnostics import (
-    DesktopDiagnostics,
-    desktop_status,
-    profile_summary,
-    read_log_tail,
-    safe_json_check,
-)
+from yara_app.desktop_diagnostics import ProjectDiagnostics
 from yara_app.fileio import atomic_write_text, file_lock, missing_file, read_json, read_text
 from yara_app.journal_writer import append_event, login_action, rotate_if_full
 from yara_app.native_login import (
@@ -210,7 +202,7 @@ class PartialStopError(RuntimeError):
     """The adapter has already recorded a single result for all failed steps."""
 
 
-class ProjectAdapter:
+class ProjectAdapter(ProjectDiagnostics):
     """Project runtime adapter for the web shell, worker and Telegram control.
 
     The adapter intentionally owns all process-management responsibilities so the
@@ -548,42 +540,6 @@ class ProjectAdapter:
     def performance_summary(self, profile_key: str | None = None) -> dict[str, Any]:
         return self.performance_reports.summary(profile_key)
 
-    def validate_project(self) -> dict[str, Any]:
-        self.ensure_runtime_files()
-        critical_errors: list[str] = []
-        warnings: list[str] = []
-
-        if not self.main_script_path.exists():
-            critical_errors.append(f"Не найден основной скрипт: {self.main_script_path}")
-
-        if not self.telegram_script_path.exists():
-            warnings.append(f"Не найден скрипт Telegram-бота: {self.telegram_script_path}")
-
-        profiles_raw = self._read_json(self.profiles_path, None)
-        if not isinstance(profiles_raw, (dict, list)):
-            critical_errors.append(f"Некорректный profiles.json: {self.profiles_path}")
-
-        state_raw = self._read_json(self.control_state_path, None)
-        if not isinstance(state_raw, dict):
-            critical_errors.append(f"Некорректный control_state.json: {self.control_state_path}")
-
-        if self.telegram_config_path.exists():
-            config = self._read_json(self.telegram_config_path, None)
-            if not isinstance(config, dict):
-                critical_errors.append(f"Некорректный JSON конфига Telegram: {self.telegram_config_path}")
-            else:
-                token = str(config.get("token") or "").strip()
-                if not token or token == "PUT_YOUR_TELEGRAM_BOT_TOKEN_HERE":
-                    warnings.append("Не заполнен token в control/telegram_bot_v2.json")
-        else:
-            warnings.append("Не найден control/telegram_bot_v2.json")
-
-        return {
-            "ok": not critical_errors,
-            "critical_errors": critical_errors,
-            "warnings": warnings,
-        }
-
     def telegram_bot_ready(self) -> tuple[bool, str]:
         if not self.telegram_config_path.exists():
             return False, f"Не найден config Telegram: {self.telegram_config_path}"
@@ -683,12 +639,6 @@ class ProjectAdapter:
         if isinstance(payload, list):
             return self._profiles_from_sequence(payload, active_name)
         return []
-
-    def set_active_profile(self, index: int) -> ProfileEntry:
-        profiles = self.get_profiles()
-        if index < 0 or index >= len(profiles):
-            raise IndexError("profile index out of range")
-        return self.set_active_profile_key(profiles[index].key)
 
     def create_profile(self, profile_key: str) -> ProfileEntry:
         key = str(profile_key or '').strip()
@@ -3343,11 +3293,7 @@ class ProjectAdapter:
 
 
     def render_status_text(self) -> str:
-        """Return a compact human-readable runtime summary.
-
-        Telegram control bot still calls this legacy formatter directly, so the
-        adapter keeps it as a compatibility shim over the richer diagnostics API.
-        """
+        """Return the compact runtime summary for legacy callers."""
         worker = self.get_worker_status()
         telegram = self.get_telegram_bot_status()
         profiles = self.get_profiles()
@@ -3418,60 +3364,6 @@ class ProjectAdapter:
             f"• Telegram ready: {'yes' if diag.get('telegram_ready') else 'no'}",
         ]
         return "\n".join(lines)
-    def tail_file(self, path: Path, lines: int = 30) -> list[str]:
-        return read_log_tail(path, lines)
-
-    def dependency_report(self) -> dict[str, Any]:
-        cached_at, cached_report = self._dependency_report_cache
-        if cached_report and time.time() - cached_at < 120:
-            return dict(cached_report)
-
-        modules = [
-            ("playwright", True, "Нужен для браузера TikTok и авторизации."),
-            ("psutil", True, "Управляет процессами и очередью без вспышек cmd."),
-            ("cryptography", True, "Шифрует профили и восстанавливает прежний ключ."),
-            ("certifi", True, "Сертификаты для подключения к Telegram."),
-        ]
-        items: list[dict[str, Any]] = []
-        for module_name, required, hint in modules:
-            spec = importlib.util.find_spec(module_name)
-            items.append({
-                "module": module_name,
-                "required": required,
-                "installed": spec is not None,
-                "hint": hint,
-            })
-        report = {
-            "python": {
-                "version": platform.python_version(),
-                "executable": sys.executable,
-                "platform": platform.platform(),
-            },
-            "modules": items,
-            "commands": {
-                "runtime": "python -m pip install -r requirements.txt && python -m playwright install chromium",
-            },
-        }
-        self._dependency_report_cache = (time.time(), dict(report))
-        return report
-
-    def runtime_preflight(self, deps: dict[str, Any] | None = None) -> dict[str, Any]:
-        deps = deps or self.dependency_report()
-        modules = {item["module"]: item for item in deps["modules"]}
-        issues: list[dict[str, Any]] = []
-
-        def add_issue(level: str, title: str, details: str, command: str | None = None) -> None:
-            issues.append({"level": level, "title": title, "details": details, "command": command or ""})
-
-        if not self.main_script_path.exists():
-            add_issue("critical", "Не найден tiktok_checker.py", f"Основной worker-скрипт отсутствует: {self.main_script_path}")
-        if not modules.get("playwright", {}).get("installed"):
-            add_issue("critical", "Не установлен playwright", "Worker не сможет открыть TikTok-браузер.", deps["commands"]["runtime"])
-        if not self.message_pool_path.exists():
-            add_issue("warning", "Нет message_pool.txt", "Будет создан файл по умолчанию, но лучше заполнить его своими сообщениями.")
-        if not (self.base_dir / "profiles").exists():
-            add_issue("info", "Не найдена папка profiles", "Если профили браузера хранятся отдельно, проверь путь к ним.")
-        return {"ok": not any(item["level"] == "critical" for item in issues), "issues": issues}
 
     def clear_telegram_lock(self) -> None:
         self._clear_pid_file(self.telegram_lock_path)
@@ -3479,43 +3371,6 @@ class ProjectAdapter:
     def reset_runtime_flags(self, *, expected_token=None) -> dict[str, Any]:
         with file_lock(self.control_dir / 'worker_launch'):
             return self._resume_locked(self.get_control_state(), reset_stop=True, expected_token=expected_token)
-
-    def app_metadata(self) -> dict[str, Any]:
-        build_info = self._read_json(self.base_dir / "BUILD_INFO.json", {})
-        package_info = self._read_json(self.base_dir / "package.json", {})
-        version = "2.3.0"
-        if isinstance(package_info, dict):
-            version = str(package_info.get("version") or version)
-        # A compatible source update leaves the native shell package untouched.
-        if isinstance(build_info, dict) and isinstance(build_info.get("version"), str):
-            version = build_info["version"].strip() or version
-        return {
-            "name": "TikTok Heart",
-            "version": version,
-            "build": build_info.get("build") if isinstance(build_info, dict) else "",
-            "notes": build_info.get("notes", []) if isinstance(build_info, dict) else [],
-        }
-
-    def live_status(self, *, defer_schedule: bool = False) -> dict[str, Any]:
-        state = self.get_control_state()
-        active_profile = str(state.get("active_profile") or "") or None
-        profiles = self.get_profiles()
-        status = desktop_status(self, profiles, state)
-        if defer_schedule:
-            # Populate the launch picker right away. Later live updates must
-            # preserve the detailed profile list from the full diagnostics.
-            status["profiles"]["items"] = [profile_summary(profile) for profile in profiles]
-        return {
-            **status,
-            "mode": "live",
-            "worker_queue": self.worker_queue().snapshot(),
-            "updated_at": time.time(),
-            "browser_profile": self.browser_profile_live_status(active_profile),
-            # Startup immediately follows this snapshot with full diagnostics.
-            "worker_schedule": ({"state": "pending"} if defer_schedule
-                                else self.get_worker_schedule_status_cached(max_age_seconds=180.0)),
-            "queue": self.queue_snapshot(active_profile),
-        }
 
     def _remove_dir_inside_project(self, path: Path) -> int:
         if not path.exists() or not path.is_dir():
@@ -3638,9 +3493,3 @@ class ProjectAdapter:
             "stderr": result.stderr,
         })
         return payload
-
-    def _safe_json_check(self, path: Path) -> dict[str, Any]:
-        return safe_json_check(path)
-
-    def diagnostics(self) -> dict[str, Any]:
-        return DesktopDiagnostics(self).collect()

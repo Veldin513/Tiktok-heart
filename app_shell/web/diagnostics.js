@@ -393,3 +393,284 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
 
   return {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfiles};
 })();
+
+// Сводка и подробности диагностики в расширенном режиме.
+function renderHealthSignals(items) {
+  const box = $("#health-signals");
+  box.innerHTML = "";
+  const data = items.length ? items : [{
+    label: "Состояние",
+    state: "Нет данных",
+    severity: "info",
+    details: "Диагностика ещё не вернула сигналы.",
+  }];
+  for (const item of data.slice(0, 8)) {
+    const card = document.createElement("div");
+    card.className = `signal-item ${healthKind(item.severity)}`;
+    const top = document.createElement("div");
+    top.className = "signal-top";
+    const label = document.createElement("div");
+    label.className = "signal-label";
+    label.textContent = text(item.label);
+    const stateLabel = document.createElement("div");
+    stateLabel.className = "signal-state";
+    stateLabel.textContent = text(item.state);
+    const details = document.createElement("div");
+    details.className = "signal-details";
+    details.textContent = text(item.details);
+    top.append(label, stateLabel);
+    card.append(top, details);
+    box.appendChild(card);
+  }
+}
+
+function renderRecommendations(health) {
+  const box = $("#recommendations");
+  box.innerHTML = "";
+  const issues = (health.issues || []).filter((item) => item.severity === "critical" || item.severity === "warning");
+  const data = (health.recommendations || []).length
+    ? health.recommendations
+    : issues.map((item) => `${item.title}: ${item.details}`);
+  const visible = data.length ? data : ["Обязательных действий сейчас нет."];
+  for (const item of visible.slice(0, 8)) {
+    const div = document.createElement("div");
+    div.className = "list-item";
+    div.textContent = item;
+    box.appendChild(div);
+  }
+}
+
+function renderDiagnosticsPanel(diag) {
+  const depsBox = $("#dependency-list");
+  if (depsBox) {
+    const modules = ((diag.dependencies && diag.dependencies.modules) || []).filter(Boolean);
+    depsBox.innerHTML = modules.map((item) => `
+      <div class="dependency-item">
+        <div class="dependency-top">
+          <div class="dependency-name">${escapeHtml(item.module)}</div>
+          <span class="badge ${item.installed ? "ok" : item.required ? "bad" : "warn"}">${item.installed ? "есть" : "нет"}</span>
+        </div>
+        <div class="dependency-meta">${escapeHtml(item.hint || "")}</div>
+      </div>
+    `).join("") || `<div class="list-item">Нет данных по зависимостям</div>`;
+  }
+
+  const filesBox = $("#file-list");
+  if (filesBox) {
+    const files = (diag.file_details || []).filter(Boolean);
+    filesBox.innerHTML = files.map((item) => {
+      const valid = item.valid !== undefined ? Boolean(item.valid) : Boolean(item.exists);
+      return `
+        <div class="file-item">
+          <div class="file-top">
+            <div class="file-name">${escapeHtml(item.file_kind || item.kind || "file")}</div>
+            <span class="badge ${valid ? "ok" : "warn"}">${escapeHtml(item.status || (item.exists ? "OK" : "нет"))}</span>
+          </div>
+          <div class="file-meta">${escapeHtml(item.path || "")}</div>
+          <div class="file-meta">${formatBytes(item.size)} · ${formatDate(item.modified_at)} · ${escapeHtml(item.meaning || "")}</div>
+          <div class="file-actions">
+            <button class="btn secondary mini" data-open-path="${escapeHtml(item.path || "")}">Открыть</button>
+            <button class="btn secondary mini" data-open-path="${escapeHtml(item.path || "")}" data-open-parent="1">Папка</button>
+            <button class="btn secondary mini" data-copy-path="${escapeHtml(item.path || "")}">Копировать путь</button>
+          </div>
+        </div>
+      `;
+    }).join("") || `<div class="list-item">Нет данных по файлам</div>`;
+  }
+
+}
+
+function renderRunProgress(run = {}) {
+  const runProgress = $("#run-progress");
+  if (!runProgress) return;
+  const total = Number(run.total_targets || 0);
+  const done = Number(run.success_count || 0) + Number(run.skipped_count || 0) + Number(run.failed_count || 0);
+  const percent = total > 0 ? Math.max(0, Math.min(100, Math.round((done / total) * 100))) : 0;
+  runProgress.innerHTML = `
+    <div class="progress-head">
+      <span>${escapeHtml(run.outcome?.label || "Ожидание отправки")}</span>
+      <span>${percent}%</span>
+    </div>
+    <div class="progress-track"><span style="width:${percent}%"></span></div>
+    <div class="progress-meta">
+      <span>Подтверждено: ${Number(run.outcome?.confirmed_count || 0)}</span>
+      <span>Пропущено: ${Number(run.skipped_count || 0)}</span>
+      <span>Ошибок: ${Number(run.failed_count || 0)}</span>
+    </div>
+  `;
+}
+
+function renderRunHistory(items = []) {
+  const runHistory = $("#run-history");
+  if (!runHistory) return;
+  const historyState = state.diagnostics?.run_history_state || {};
+  const recent = Array.isArray(items) ? items.slice(0, 6) : [];
+  const warning = historyState.message ? `<p role="status">${escapeHtml(historyState.message)}</p>` : "";
+  if (!recent.length) {
+    runHistory.innerHTML = warning || '<p class="hint">Нет завершённых запусков.</p>';
+    return;
+  }
+  runHistory.innerHTML = warning + recent.map(item => {
+    const kind = item.outcome?.kind || "info";
+    const title = item.outcome?.label || "Результат не записан";
+    const accepted = Number(item.outcome?.confirmed_count || 0);
+    const meta = [
+      item.at ? formatDate(item.at) : "",
+      accepted && item.total >= accepted ? `TikTok принял ${accepted} из ${item.total}` : "",
+      item.reason || "",
+      item.duration != null ? `${item.duration} с` : "",
+    ].filter(Boolean).join(" · ");
+    return `
+      <div class="history-item ${kind}">
+        <span>${escapeHtml(title)}</span>
+        <small>${escapeHtml(meta)}</small>
+      </div>
+    `;
+  }).join("");
+}
+
+function elapsedMs(value, fallback = "--") {
+  return value === undefined ? fallback : `${Math.round(Number(value || 0))} ms`;
+}
+
+function renderWorkerLifecycle(summary = {}) {
+  const box = $("#worker-lifecycle");
+  if (!box) return;
+  const events = Array.isArray(summary.events) ? summary.events.slice(-10).reverse() : [];
+  const visible = events.length
+    ? events
+    : [{ event: "empty", stage: "Истории worker пока нет", time: "--", reason: "Запусти self-test или worker, чтобы увидеть этапы." }];
+  box.innerHTML = visible.map((item) => {
+    const event = item.event || "event";
+    const phase = item.phase || item.stage || event;
+    const elapsed = elapsedMs(item.elapsed_ms, "");
+    const reason = item.reason || item.status || item.profile_key || "";
+    const kind = event === "run_failed" || item.success === false
+      ? "bad"
+      : Number(item.elapsed_ms || 0) >= 5000
+        ? "warn"
+        : "ok";
+    const meta = [item.time || "--", elapsed, reason].filter(Boolean).join(" · ");
+    return `
+      <div class="lifecycle-item ${kind}">
+        <span>${escapeHtml(phase)}</span>
+        <small>${escapeHtml(meta)}</small>
+      </div>
+    `;
+  }).join("");
+}
+
+function renderOverviewSummary(diag) {
+  const health = diag.health || {};
+  const browser = diag.browser_profile || {};
+  const schedule = diag.worker_schedule || {};
+  const stateData = diag.state || {};
+  const messages = diag.message_pool_details || {};
+  const worker = diag.worker || {};
+  const telegram = diag.telegram_bot || {};
+  const app = diag.app || {};
+  renderHomeEnvironment(app, diag.dependencies);
+  const summary = $("#setup-summary");
+  const report = $("#setup-report");
+  const timeline = $("#overview-timeline");
+  if (!summary || !report) return;
+  const scheduleStale = scheduleIsStale(schedule);
+  const auth = browserAuthStatus(browser);
+
+  const cards = [
+    ["Готовность", Number.isFinite(health.score) ? `${health.score}/100` : "Расчёт", health.status || "info"],
+    ["Авторизация", auth.label, auth.kind],
+    ["Автозапуск", scheduleStale ? "Проверьте время" : scheduleStatusLabel(schedule), scheduleKind(schedule)],
+    ["Профиль", stateData.active_profile || "—", "info"],
+  ];
+  summary.innerHTML = cards.map(([label, value, kind]) => `
+    <div class="summary-card ${badgeKind(kind)}">
+      <div class="summary-value">${escapeHtml(value)}</div>
+      <div class="summary-label">${escapeHtml(label)}</div>
+    </div>
+  `).join("");
+
+  if (timeline) {
+    const recentSuccess = health.recent_success || "нет свежего успеха";
+    const recentError = health.recent_error || "нет свежих ошибок";
+    const items = [
+      ["Отправка", worker.running ? `запущена · PID ${worker.pid}` : "не выполняется"],
+      ["Telegram", telegram.issue?.title || (telegram.running ? "Бот включён" : diag.telegram_ready ? "Бот выключен" : "Не настроен")],
+      ["Версия", `${app.name || "TikTok Heart"} ${app.version || "2.0.0"}`],
+      ["Последний успех", recentSuccess],
+      ["Последняя ошибка", recentError],
+      ["Резервные копии профиля", backupSummary(browser.backup_count, browser.backup_bytes)],
+    ];
+    timeline.innerHTML = items.map(([label, value]) => `
+      <div class="timeline-item">
+        <div class="timeline-label">${escapeHtml(label)}</div>
+        <div class="timeline-value">${escapeHtml(value)}</div>
+      </div>
+    `).join("");
+  }
+
+  const recommendations = (health.recommendations || []).slice(0, 5);
+  report.textContent = [
+    `Готовность         : ${Number.isFinite(health.score) ? `${health.score}/100` : "расчёт"} · ${health.summary || "—"}`,
+    `Активный профиль  : ${stateData.active_profile || "—"}`,
+    `Cookies Chromium   : ${browser.cookies_exists ? "есть" : "нет"}`,
+    `Размер профиля     : ${formatBytes(browser.size_bytes)}`,
+    `Резервные копии    : ${backupSummary(browser.backup_count, browser.backup_bytes)}`,
+    `Сообщения          : ${messages.unique_count || messages.count || 0} уникальных`,
+    `Автозапуск         : ${scheduleStatusLabel(schedule)} · ${scheduleMetaLabel(schedule)}`,
+    `Следующий запуск   : ${scheduleNextLabel(schedule)}`,
+    "",
+    "Что сделать",
+    ...(recommendations.length ? recommendations.map((item) => `- ${item}`) : ["- Критичных действий сейчас нет."]),
+  ].join("\n");
+}
+
+function renderPerformanceSummary(performance = {}) {
+  const box = $("#performance-summary");
+  if (!box) return;
+  const workerPerf = performance.worker || {};
+  const latest = performance.latest || {};
+  const worst = performance.worst || {};
+  const events = Array.isArray(performance.events) ? performance.events : [];
+  const status = performance.status || "ok";
+  const statusKind = status === "critical" ? "bad" : status === "warning" ? "warn" : "ok";
+  const statusLabel = status === "critical" ? "критично" : status === "warning" ? "есть задержки" : "спокойно";
+  const rows = [
+    ["Статус", statusLabel, statusKind],
+    ["Последний slow", elapsedMs(latest.elapsed_ms), statusKind],
+    ["Худший", elapsedMs(worst.elapsed_ms), statusKind],
+    ["Событий", String(performance.slow_count || 0), Number(performance.warning_count || 0) ? "warn" : "ok"],
+    ["Worker slow", elapsedMs(workerPerf.worst?.elapsed_ms), workerPerf.status === "critical" ? "bad" : Number(workerPerf.warning_count || 0) ? "warn" : "ok"],
+  ];
+  function eventRow(item, title, emptyLabel) {
+    const meta = item.elapsed_ms ? `${elapsedMs(item.elapsed_ms)} · ${item.time || ""}` : emptyLabel;
+    return `<div class="performance-event">
+      <span>${escapeHtml(title)}</span>
+      <small>${escapeHtml(meta)}</small>
+    </div>`;
+  }
+  const visibleEvents = events.length
+    ? events
+    : [{ method: "", path: "Медленных запросов пока нет", elapsed_ms: 0, time: "" }];
+  const workerEvents = Array.isArray(workerPerf.events) && workerPerf.events.length
+    ? workerPerf.events
+    : [{ phase: "worker phase history empty", elapsed_ms: 0, time: "" }];
+
+  box.innerHTML = `
+    <div class="performance-cards">
+      ${rows.map(([label, value, kind]) => `
+        <div class="performance-card ${badgeKind(kind)}">
+          <strong>${escapeHtml(value)}</strong>
+          <span>${escapeHtml(label)}</span>
+        </div>
+      `).join("")}
+    </div>
+    <div class="performance-events">
+      ${visibleEvents.map(item => eventRow(item,
+        [item.method, item.path].filter(Boolean).join(" ") || item.path || "--", "лог пуст")).join("")}
+    </div>
+    <div class="performance-events">
+      ${workerEvents.map(item => eventRow(item, item.phase || item.stage || "worker", "worker phase log пуст")).join("")}
+    </div>
+  `;
+}

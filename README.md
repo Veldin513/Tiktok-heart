@@ -27,9 +27,10 @@
 
 | Путь | Что здесь |
 | --- | --- |
-| `app_shell/web/` и `app_shell/server.py` | Экраны приложения и локальный API |
+| `app_shell/web/` | `app.js` запускает интерфейс, `home.js` отвечает за главную. Остальные экраны названы по разделам. |
+| `app_shell/server.py` и `yara_app/desktop_commands.py` | Локальный API и команды окна |
 | `src-tauri/` | Окно Windows |
-| `yara_app/` | Профили, очередь, отправка, журнал и Telegram |
+| `yara_app/` | Профили, очередь, отправка, журнал и Telegram. Данные для экрана диагностики собирает `desktop_diagnostics.py`. |
 | `scripts/` | Сборка и восстановление. Запуск и расписание находятся в `scripts/windows/`. |
 | `tests/` | Восемь групп проверок и общие функции в `tests/support/` |
 

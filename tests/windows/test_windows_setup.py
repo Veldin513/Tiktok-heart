@@ -40,7 +40,7 @@ def test_packaged_frontend_contains_every_stylesheet_and_script(tmp_path):
     index = (ROOT / 'app_shell/web/index.html').read_text('utf-8')
     put(project, 'app_shell/web/index.html', index.encode())
     names = re.findall(r'<(?:script|link)\b[^>]*\b(?:src|href)="/([^"?]+)', index)
-    assert {'app.js', 'styles.css', 'browser.js', 'messages.js', 'queue.js', 'telegram.js'} <= set(names)
+    assert {'app.js', 'home.js', 'styles.css', 'browser.js', 'messages.js', 'queue.js', 'telegram.js'} <= set(names)
     assert len(set(names)) == len(names)
     assert names[-1] == 'app.js'
     for name in names:
@@ -528,7 +528,8 @@ def test_window_checks_packaged_modules_before_startup(tmp_path):
     put(tmp_path, 'app_shell/web/index.html', b'<script src="/app.js"></script><link href="/styles.css"></html>')
     for asset in ('app.js', 'styles.css'):
         put(tmp_path, 'app_shell/web/' + asset)
-    names = ('yara_app/ttbot/access.py', 'yara_app/log_events.py', 'scripts/start_worker_once.py', 'app_shell/server.py')
+    names = ('yara_app/ttbot/access.py', 'yara_app/desktop_commands.py', 'yara_app/log_events.py',
+             'scripts/start_worker_once.py', 'app_shell/server.py')
     files = {path: 'a' * 64 for path in (*names, '../profiles/ignored.py', 'scripts/../ignored.py')}
     manifest = put(tmp_path, 'UPDATE_MANIFEST.json', json.dumps({'files': files}).encode())
     for name in names:

@@ -363,15 +363,15 @@ def test_manual_review_pauses_only_the_displayed_attempt_without_faking_receipt(
                'action': 'confirm_visible', 'reviewed_guard': before['guard_revision']}
     for invalid in [{'profile_key': 'beta'}, {'profile_url': '@other'}, {'reviewed_guard': 'old'}, {'reviewed_guard': ''}]:
         with pytest.raises(ValueError):
-            handler._handle_target_action({**request, **invalid})
+            handler._dispatch_command("/api/target-action", {**request, **invalid})
     with monkeypatch.context() as patch:
         patch.setattr(adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=123))
         with pytest.raises(WorkerBusyError, match='окончания'):
-            handler._handle_target_action(request)
+            handler._dispatch_command("/api/target-action", request)
     assert not replies
-    handler._handle_target_action(request)
+    handler._dispatch_command("/api/target-action", request)
     with pytest.raises(ValueError):
-        handler._handle_target_action(request)
+        handler._dispatch_command("/api/target-action", request)
     with pytest.raises(ValueError):
         adapter.reset_target_cooldown('alice', 'alpha', reviewed_guard=before['guard_revision'])
     after = adapter.get_target_state('alice', 'alpha')

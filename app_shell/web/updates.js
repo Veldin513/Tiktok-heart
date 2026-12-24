@@ -1,5 +1,37 @@
 "use strict";
 
+// Keep the warning local. Never send or persist form contents during an update.
+function guardUpdateDrafts() {
+  const sections = [];
+  if (state.messageDirty || state.messageUnconfirmed) sections.push("сообщения");
+  if ($("#new-profile-key").value.trim()) sections.push("профили");
+  if (targetDrafts.size || $("#new-target-name").value || $("#new-target-url").value) sections.push("адресаты");
+  const changed = field => field.value !== field.defaultValue || pendingStreakReads.has(field.closest(".target-item"));
+  if ($$("#targets-list [data-streak-input]").some(changed) ||
+      [...streakEditors.values()].some(rows => rows.some(row => changed(row.querySelector("[data-streak-input]"))))) {
+    sections.push("серии");
+  }
+  if (state.telegramDirty) sections.push("Telegram");
+  if (state.scheduleDirty) sections.push("расписание");
+  return sections.join(", ");
+}
+
+function setUpdateEditingLock(locked, reason) {
+  if (!locked && !state.updateEditingLocked) return;
+  state.updateEditingLocked = locked;
+  // Leave navigation, stopping, the journal and copying message text available.
+  for (const form of $$("#create-profile-form, #profile-targets, #telegram-settings-form, .schedule-panel, " +
+      "#message-scope, #message-compare, #view-messages .editor-actions, #message-to-check")) {
+    form.inert = locked;
+  }
+  $("#message-editor").readOnly = locked || (state.messageDirty && !state.messageLoaded);
+  $("#update-notice").hidden = !locked;
+  $("#update-notice-label").textContent = reason === "restart"
+    ? "Чтобы снова редактировать данные, закройте и откройте приложение."
+    : reason === "unknown" ? "Проверьте результат обновления перед редактированием."
+    : "Пока меняются файлы приложения, редактирование приостановлено.";
+}
+
 const updates = (() => {
   let snapshot = {};
   let busy = false;

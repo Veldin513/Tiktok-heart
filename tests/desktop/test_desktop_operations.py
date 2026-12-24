@@ -118,6 +118,7 @@ def test_specialized_logs_keep_ownership_of_existing_events():
 ])
 def test_backup_check_posts_one_result_without_profile_or_path(tmp_path, monkeypatch, result, level, expected):
     adapter = ProjectAdapter(tmp_path)
+    adapter.create_profile('private')
     handler = local_handler(adapter, monkeypatch, '/api/validate-auth-backup',
                             {'bot_profile_key': 'private', 'name': 'private'})
 
@@ -145,7 +146,6 @@ def local_handler(adapter, monkeypatch, path, payload):
     handler.send_header = lambda *args: None
     handler.end_headers = lambda: None
     monkeypatch.setattr(server, 'append_perf_log', lambda *args: None)
-    monkeypatch.setattr(handler, '_browser_profile_key', lambda value: value)
     return handler
 
 
@@ -356,6 +356,36 @@ def test_control_actions_only_interrupt_the_run_in_the_dialog(tmp_path, monkeypa
     if not result['ok']:
         assert 'запуск' in result['error'].lower()
         assert '[WARNING]' in adapter.launcher_log_path.read_text('utf8')
+
+
+def test_schedule_selection_uses_profile_key_even_if_labels_match(tmp_path, monkeypatch):
+    adapter = ProjectAdapter(tmp_path)
+    adapter.control_dir.mkdir(exist_ok=True)
+    adapter.profiles_path.write_text('{"beta": {"name": "Same"}, "alpha": {"name": "Same"}}')
+    adapter.control_state_path.write_text('{"active_profile": "beta"}')
+    request = {"action": "set_active", "profile_key": "alpha", "index": 0}
+    handler = local_handler(adapter, monkeypatch, "/api/profile-action", request)
+    handler.do_POST()
+    assert json.loads(handler.wfile.getvalue())["ok"] is True
+    assert adapter.get_control_state()["active_profile"] == "alpha"
+
+
+@pytest.mark.parametrize("request_data", [
+    {"action": "set_active", "index": 1},
+    {"action": "toggle", "index": 0},
+    {"action": "toggle", "profile_key": "alpha"},
+])
+def test_old_profile_buttons_cannot_change_reordered_list(tmp_path, monkeypatch, request_data):
+    adapter = ProjectAdapter(tmp_path)
+    adapter.control_dir.mkdir(exist_ok=True)
+    adapter.profiles_path.write_text('{"beta": [], "alpha": []}')
+    adapter.control_state_path.write_text('{"active_profile": "beta"}')
+    handler = local_handler(adapter, monkeypatch, "/api/profile-action", request_data)
+    handler.do_POST()
+    result = json.loads(handler.wfile.getvalue())
+    assert result["ok"] is False and "профиль" in result["error"]
+    assert adapter.get_control_state()["active_profile"] == "beta"
+    assert all(profile.enabled for profile in adapter.get_profiles())
 
 
 def test_pause_request_is_explicit_and_never_toggles_a_newer_pause(tmp_path, monkeypatch):

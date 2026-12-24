@@ -255,7 +255,6 @@ def wait_for_near_cooldown(adapter: ProjectAdapter, queue: dict, *, sleep=time.s
 
 
 def run_self_test(adapter: ProjectAdapter, *, browser: bool = True) -> dict:
-    adapter.ensure_runtime_files()
     validation = adapter.validate_project()
     dependencies = adapter.dependency_report()
     preflight = adapter.runtime_preflight(dependencies)
@@ -270,12 +269,13 @@ def run_self_test(adapter: ProjectAdapter, *, browser: bool = True) -> dict:
             from yara_app import tiktok_checker
 
             browser_probe = {"enabled": True, **tiktok_checker.run_browser_self_test()}
+    main_script_exists = adapter.main_script_path.exists()
     return {
-        "ok": bool(validation.get("ok")) and bool(preflight.get("ok")) and adapter.main_script_path.exists(),
+        "ok": main_script_exists and all(check.get("ok") for check in (validation, preflight, browser_probe)),
         "safe_mode": "no_send",
         "project_root": str(adapter.base_dir),
         "main_script": str(adapter.main_script_path),
-        "main_script_exists": adapter.main_script_path.exists(),
+        "main_script_exists": main_script_exists,
         "control_state": str(adapter.control_state_path),
         "profiles": str(adapter.profiles_path),
         "message_pool": str(adapter.message_pool_path),
@@ -292,7 +292,7 @@ def run_self_test(adapter: ProjectAdapter, *, browser: bool = True) -> dict:
 
 def main() -> int:
     configure_stdio()
-    parser = argparse.ArgumentParser(description="Start the Yara worker once.")
+    parser = argparse.ArgumentParser(description="Start the TikTok Heart worker once.")
     parser.add_argument("--self-test", action="store_true", help="validate runtime without starting worker")
     parser.add_argument("--no-browser", action="store_true", help="skip Chromium auth probe during self-test")
     parser.add_argument('--diagnostic-only', action='store_true', help='read-only diagnostic self-test')
@@ -316,8 +316,10 @@ def main() -> int:
 
     try:
         adapter = ProjectAdapter(PROJECT_ROOT)
-        adapter.ensure_runtime_files()
-        state = adapter.get_control_state() if not args.self_test else {}
+        if args.self_test:
+            adapter.ensure_runtime_files()
+        else:
+            state = adapter.get_control_state()
     except RestorePending as exc:
         # The active profile may not yet be restored. Do not infer it from
         # partially replaced settings, or let PowerShell report a setup error.
@@ -338,11 +340,9 @@ def main() -> int:
 
     if args.self_test:
         result = run_self_test(adapter, browser=not args.no_browser)
-        if result.get("browser_probe", {}).get("enabled"):
-            result["ok"] = bool(result.get("ok")) and bool(result["browser_probe"].get("ok"))
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        print_lifecycle("self_test_finished", ok=result.get("ok"))
-        return 0 if result.get("ok") else 2
+        print_lifecycle("self_test_finished", ok=result["ok"])
+        return 0 if result["ok"] else 2
 
     record = schedule_recorder(adapter, state, args.boot_force)
     try:
@@ -445,10 +445,11 @@ def start_scheduled(adapter, original, *, boot_request=False, can_wait=True, rec
     if queue.get('duplicate_targets'):
         record('skip_duplicate_targets')
         return report_blocked('duplicate_targets')
-    if int(queue.get('target_count') or 0) == 0:
+    target_count = int(queue.get('target_count') or 0)
+    if target_count <= 0:
         record('skip_no_targets')
         return report_blocked('no_targets')
-    if queue.get('unconfirmed_count') == queue['target_count']:
+    if queue.get('unconfirmed_count') == target_count:
         record('skip_delivery_unconfirmed')
         return report_blocked('previous_unconfirmed')
     # A sign-in task may start before Windows can open the TPM-bound key.
@@ -469,18 +470,18 @@ def start_scheduled(adapter, original, *, boot_request=False, can_wait=True, rec
             report_blocked('session_unavailable')
             return 3
     if not boot_request and can_wait:
-        queue, waited = wait_for_near_cooldown(adapter, queue, record=record)
+        _, waited = wait_for_near_cooldown(adapter, queue, record=record)
         if waited:
             # Пока таймер ждал, могли остановить всё, выйти из TikTok или сменить профиль.
             return start_scheduled(adapter, original, can_wait=False, record=record, tick_started_at=tick_started_at)
-    if not boot_request and int(queue.get("target_count") or 0) > 0 and int(queue.get("ready_count") or 0) == 0:
+    if not boot_request and int(queue.get("ready_count") or 0) == 0:
         wait_seconds = int(queue.get("next_send_in_s") or 0)
-        if int(queue.get('cooldown_count') or 0) < int(queue.get('target_count') or 0):
+        if int(queue.get('cooldown_count') or 0) < target_count:
             record('skip_delivery_unconfirmed', unconfirmed_count=queue.get('unconfirmed_count'),
-                            cooldown_count=queue.get('cooldown_count'), next_ready_in_s=wait_seconds)
+                   cooldown_count=queue.get('cooldown_count'), next_ready_in_s=wait_seconds)
             queue_result = report_blocked('previous_unconfirmed')
         else:
-            record("skip_all_cooldown", target_count=queue.get("target_count"), next_ready_in_s=wait_seconds)
+            record("skip_all_cooldown", target_count=target_count, next_ready_in_s=wait_seconds)
             queue_result = resume_queue()
         try:
             adjustment = adapter.scheduler.reanchor_from_queue()

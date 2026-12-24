@@ -6,8 +6,20 @@ import json
 import os
 import re
 import sys
-from importlib.metadata import PackageNotFoundError, version
+from importlib.metadata import version
 from pathlib import Path
+
+
+def _files_ready(folder: Path, expected: set[str]) -> bool:
+    # One directory scan on Windows. Do not follow paths supplied by the
+    # manifest or HTML, or read each script every time the window opens.
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            if entry.name in expected and entry.is_file(follow_symlinks=False) and entry.stat().st_size:
+                expected.remove(entry.name)
+                if not expected:
+                    return True
+    return not expected
 
 
 def _modules_ready(base: Path) -> bool:
@@ -25,14 +37,7 @@ def _modules_ready(base: Path) -> bool:
         match = re.fullmatch(r'(scripts|yara_app(?:/ttbot)?|app_shell)/([a-z_][a-z0-9_]{0,80}\.py)', name)
         if match:
             modules.setdefault(match[1], set()).add(match[2])
-    for folder, expected in modules.items():
-        with os.scandir(base / folder) as entries:
-            for entry in entries:
-                if entry.name in expected and entry.is_file(follow_symlinks=False) and entry.stat().st_size:
-                    expected.remove(entry.name)
-        if expected:
-            return False
-    return True
+    return all(_files_ready(base / folder, names) for folder, names in modules.items())
 
 
 def frontend_ready(base: Path) -> bool:
@@ -46,13 +51,7 @@ def frontend_ready(base: Path) -> bool:
         assets = set(re.findall(r"""<(?:script|link)\b[^>]*?\b(?:src|href)=["']/([^"'?#]+)""", index))
         if '</html>' not in index or not {'app.js', 'styles.css'} <= assets:
             return False
-        # One directory scan on Windows. Do not follow paths from the HTML
-        # or read the body of each script every time the window opens.
-        with os.scandir(web) as entries:
-            for entry in entries:
-                if entry.name in assets and entry.is_file(follow_symlinks=False) and entry.stat().st_size:
-                    assets.remove(entry.name)
-        return not assets and _modules_ready(base)
+        return _files_ready(web, assets) and _modules_ready(base)
     except (OSError, UnicodeError):
         return False
 
@@ -118,6 +117,6 @@ if __name__ == '__main__':
     try:
         valid = ready(Path(__file__).resolve().parents[1], Path(sys.executable).parent,
                       setup='--setup' in sys.argv, verify_install='--verify-install' in sys.argv)
-    except (OSError, ValueError, ImportError, PackageNotFoundError, KeyError, RuntimeError):
+    except (OSError, ValueError, ImportError, KeyError, RuntimeError):
         valid = False
     sys.exit(0 if valid else 1)

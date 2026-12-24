@@ -185,4 +185,4 @@ def test_browser_actions_require_existing_explicit_profile(tmp_path):
     assert handler._resolve_project_path({'kind': 'browser_profile', 'bot_profile_key': 'beta'}) == tmp_path / 'beta'
     for key in ('', None, 'deleted', '  '):
         with pytest.raises(ValueError, match='профиль'):
-            handler._handle_delete_backups({'bot_profile_key': key, 'items': []})
+            handler._dispatch_command("/api/delete-backups", {'bot_profile_key': key, 'items': []})

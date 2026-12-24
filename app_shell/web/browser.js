@@ -218,6 +218,18 @@ function renderSelectors(diag) {
   }
 }
 
+function openBrowserProfile(key) {
+  if (state.loginInProgress) { toast("Сначала завершите или отмените вход."); return; }
+  const select = $("#bot-profile");
+  if (!Array.from(select.options).some(option => option.value === key)) {
+    toast("Профиль недоступен. Обновите список профилей.");
+    return;
+  }
+  select.value = key;
+  activateView("browser");
+  loadSelectedBrowserProfile().catch(error => toast(error.message));
+}
+
 function manualLoginRevision(key) {
   const browser = state.selectedBrowserProfile;
   if (browser?.profile_key !== key || !browser.manual_login_pending) return "";

@@ -158,9 +158,9 @@ def test_replaced_archive_cannot_be_restored_or_deleted_from_a_stale_dialog(app)
     handler._send_json = lambda *_: pytest.fail('A stale request should be rejected')
     payload = {'name': item['name'], 'revision': item['revision'], 'bot_profile_key': 'alpha'}
     with pytest.raises(ValueError, match='изменилась'):
-        handler._handle_restore_auth_backup(payload)
+        handler._dispatch_command("/api/restore-auth-backup", payload)
     with pytest.raises(ValueError, match='общие настройки'):
-        handler._handle_restore_auth_backup({**payload, 'include_global': 'false'})
+        handler._dispatch_command("/api/restore-auth-backup", {**payload, 'include_global': 'false'})
     result = app.delete_selected_backups('alpha', [item])
     assert result['removed_count'] == 0 and result['skipped'][0]['reason'] == 'changed'
     assert path.is_file() and login.read_text() == 'current'
