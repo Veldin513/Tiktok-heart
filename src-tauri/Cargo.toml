@@ -1,6 +1,6 @@
 [package]
 name = "yara-control"
-version = "2.4.0"
+version = "2.5.0"
 description = "TikTok Heart desktop shell"
 authors = ["Yara"]
 edition = "2021"

@@ -1,6 +1,6 @@
 {
   "files": {
-    "BUILD_INFO.json": "37c3f7291dad72a4e909dbb09022f9bdf8d034ae2417434cb7f8e14e8d9d2933",
+    "BUILD_INFO.json": "d55efdf2adc6c1be2036f482cfb5bf69a1784ab7905dcd4c14f48d05933f9093",
     "app_shell/server.py": "a65a6c4f41a5cac8c6362076e86354685ef75ae360dfefb4059e1ac4419ee0b4",
     "app_shell/web/activity.js": "e05a219e51df93cbe736146cfd9cd998f222595e3b6c823c4788d0f39b566db3",
     "app_shell/web/app.js": "3ebc88a810c48d0d7364c523df11fa5ef6d8868f8809b4946bb7f802e6e12c7e",
@@ -78,7 +78,7 @@
     "yara_app/ttbot/models.py": "d3a3e39033e97fc032cd04b81381d0152d81e41e017c2cf3fb26b8ce2d6fc6e1",
     "yara_app/worker_queue.py": "3f566626dfe51f72a9cc90886e9b000d1d1afe3973e941aa3d31fd234fd37a28"
   },
-  "platform": "8863de1b8e0ca7286ea768e69ed23605e22d9911521a42ab1832dee5579a1252",
+  "platform": "7f1d470f93fef26010bfce76b2697b262d1d09b696e821dec036eaad3f8760c5",
   "schema": 1,
-  "version": "2.4.0"
+  "version": "2.5.0"
 }
