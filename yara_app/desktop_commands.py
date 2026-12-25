@@ -73,6 +73,17 @@ def profile_action(adapter: ProjectAdapter, payload: Payload) -> Any:
     # Index-only actions can point to another profile after the list changes.
     if not key or action == "toggle":
         raise ValueError("Обновите список и выберите профиль заново.")
+    if action in {"rename", "archive", "restore"}:
+        revision = payload.get("revision")
+        if not isinstance(revision, str) or not revision:
+            raise ValueError("Обновите список и выберите профиль заново.")
+        if action == "rename":
+            entry = adapter.rename_profile(key, payload.get("name"), revision)
+        elif action == "archive":
+            entry = adapter.archive_profile(key, revision)
+        else:
+            entry = adapter.restore_profile(key, revision)
+        return {"key": entry.key, "label": entry.label}
     if action == "set_active":
         return adapter.set_active_profile_key(key)
     if action in {"enable", "disable"}:

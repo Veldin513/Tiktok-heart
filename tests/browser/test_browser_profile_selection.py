@@ -38,13 +38,44 @@ def test_last_browser_request_wins_and_failed_reload_cannot_display_active_profi
     page.select_option('#bot-profile', 'beta')
     page.evaluate("pending[2].resolve({profile_key: 'beta', backup_count: 3})")
     page.wait_for_function("state.selectedBrowserProfile?.profile_key === 'beta'")
+    displayed = page.locator('#browser-kv').text_content()
+    assert 'beta' in displayed and 'alpha' not in displayed
     page.evaluate('refresh({full:true})')
     assert page.locator('#prune-backups-button').is_disabled()
-    assert not page.locator('#browser-kv').text_content()
+    page.evaluate('activateView("logs"); activateView("browser")')
+    assert page.evaluate('pending.length') == 4
+    assert page.locator('#browser-kv').text_content() == displayed
     page.evaluate("pending[3].reject(new Error('Ошибка чтения'))")
     page.wait_for_function("document.querySelector('#toast').textContent === 'Ошибка чтения'")
     assert page.evaluate('state.selectedBrowserProfile') is None
     assert not page.locator('#browser-kv').text_content()
+
+
+def test_failed_browser_read_retries_only_on_return_and_once_from_diagnostics(browser_page):
+    page, _, diag = browser_page
+    page.set_default_timeout(3000)
+    page.evaluate("""() => {
+        const request = api;
+        window.reads = 0;
+        api = (path, options) => path === '/api/browser-profile?profile_key=beta'
+            ? ++reads < 3 ? Promise.reject(new Error('Ошибка чтения')) : Promise.resolve({profile_key:'beta'})
+            : request(path, options);
+    }""")
+    page.select_option('#bot-profile', 'beta')
+    page.click('[data-view="browser"]')
+    assert page.evaluate('reads') == 1
+    page.click('[data-view="logs"]')
+    page.click('[data-view="browser"]')
+    assert page.evaluate('reads') == 2
+    report = {'profile_key': 'beta', 'profiles': diag['profiles']['items'],
+              'checks': [{'key': 'browser', 'status': 'warning', 'action': 'browser'}]}
+    page.route('**/api/checks?**', lambda r: r.fulfill(json={'ok': True, 'data': report}))
+    page.click('[data-view="diagnostics"]')
+    page.click('[data-check-action="browser"]')
+    page.wait_for_function("state.selectedBrowserProfile?.profile_key === 'beta'")
+    page.click('[data-view="logs"]')
+    page.click('[data-view="browser"]')
+    assert page.evaluate('reads') == 3
 
 
 def test_deleted_browser_profile_cannot_change_target_of_pending_action(browser_page):

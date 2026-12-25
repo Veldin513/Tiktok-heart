@@ -653,7 +653,7 @@ class DesktopDiagnostics:
     def collect(self) -> dict[str, Any]:
         adapter = self.adapter
         validation = adapter.validate_project()
-        profiles = adapter.get_profiles()
+        profiles, archived = adapter.get_profiles_with_archived()
         state = adapter.get_control_state()
         key = str(state.get("active_profile") or "default")
         status = desktop_status(adapter, profiles, state, run_profile=key)
@@ -718,10 +718,19 @@ class DesktopDiagnostics:
             "worker_queue": adapter.worker_queue().snapshot(),
             "profiles": {
                 **status["profiles"],
+                "archived": [
+                    {
+                        "key": item.key,
+                        "label": item.label,
+                        "edit_revision": adapter.profile_edit_revision(item.key, item.raw["source"]),
+                    }
+                    for item in archived
+                ],
                 "items": [
                     {
                         "index": index,
                         **profile_summary(profile),
+                        "edit_revision": adapter.profile_edit_revision(profile.key, profile.raw["source"]),
                         "launch_revision": adapter._desktop_launch_revision(profile, state),
                         "duplicate_targets": profile.raw.get('duplicate_targets', False),
                         "supports_enabled": bool(profile.raw.get("supports_enabled")),

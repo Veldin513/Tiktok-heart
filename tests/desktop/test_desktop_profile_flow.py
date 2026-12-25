@@ -258,7 +258,9 @@ def test_home_profile_selection_and_personal_text_do_not_change_schedule(tmp_pat
             page.locator('#telegram-token:enabled').wait_for()
             assert page.locator('#view-services').is_visible()
             assert page.locator('#telegram-toggle').is_hidden()
-            assert not page.locator('#view-services details').count()
+            assert page.locator('#telegram-settings-form').is_visible()
+            assert page.locator('#schedule-enabled').is_visible()
+            assert page.locator('#view-services details[open]').count() == 0
             for width in [1280, 980, 720]:
                 page.set_viewport_size({'width': width, 'height': 820})
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')

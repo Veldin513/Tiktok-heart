@@ -95,7 +95,7 @@ class BrowserLease:
                 self.fd = None
 
 
-def acquire_browser_lease(browser_dir: Path, *, recovering=False) -> BrowserLease:
+def acquire_browser_lease(browser_dir: Path, *, recovering=False, lock_only=False) -> BrowserLease:
     browser_dir.mkdir(parents=True, exist_ok=True)
     # Keep this tiny file in place: unlinking an advisory lock can let another
     # process lock a different inode. Ownership is an OS lock, not a saved PID.
@@ -114,9 +114,12 @@ def acquire_browser_lease(browser_dir: Path, *, recovering=False) -> BrowserLeas
         os.close(fd)
         raise RuntimeError('Профиль браузера занят входом, проверкой или worker. Дождитесь завершения.') from None
     try:
+        if not recovering and _restore_pending(browser_dir):
+            raise RuntimeError('Восстановление входа прервано. Перезапустите приложение.')
+        # Изменение метаданных профиля не требует открывать файлы входа.
+        if lock_only:
+            return BrowserLease(fd)
         if not recovering:
-            if _restore_pending(browser_dir):
-                raise RuntimeError('Восстановление входа прервано. Перезапустите приложение.')
             from yara_app.profile_vault import unseal_browser
             unseal_browser(browser_dir)
     except BaseException:
@@ -126,8 +129,8 @@ def acquire_browser_lease(browser_dir: Path, *, recovering=False) -> BrowserLeas
 
 
 @contextmanager
-def browser_lease(browser_dir: Path, *, recovering=False):
-    lease = acquire_browser_lease(browser_dir, recovering=recovering)
+def browser_lease(browser_dir: Path, *, recovering=False, lock_only=False):
+    lease = acquire_browser_lease(browser_dir, recovering=recovering, lock_only=lock_only)
     try:
         yield
     finally:

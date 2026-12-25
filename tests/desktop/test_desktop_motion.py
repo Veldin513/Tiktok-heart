@@ -72,6 +72,60 @@ def test_motion_respects_system_preference_and_leaves_actions_available(monkeypa
         assert toast.is_hidden()
 
 
+def test_navigation_follows_menu_axis_and_skips_diagonal_travel(window):
+    page, calls, _ = window
+    page.emulate_media(reduced_motion='no-preference')
+    move = """view => {
+        for (const a of document.querySelectorAll('.view.active, .nav-highlight')) {
+            a.getAnimations().forEach(animation => animation.finish());
+        }
+        activateView(view);
+        const marker = document.querySelector('.nav-highlight');
+        const pane = document.querySelector('.view.active');
+        for (const element of [pane, marker]) {
+            for (const animation of element.getAnimations()) {
+                animation.pause();
+                animation.currentTime = 0;
+            }
+        }
+        const offset = element => {
+            const m = new DOMMatrix(getComputedStyle(element).transform);
+            return [Math.sign(m.m41), Math.sign(m.m42)];
+        };
+        return [offset(pane), offset(marker)];
+    }"""
+    page.set_viewport_size({'width': 1280, 'height': 820})
+    assert page.evaluate(move, 'browser') == [[0, 1], [0, -1]]
+    page.set_viewport_size({'width': 760, 'height': 680})
+    assert page.evaluate(move, 'overview') == [[-1, 0], [1, 0]]
+    assert page.evaluate(move, 'logs') == [[1, 0], [0, 0]]
+    assert not any(method == 'POST' for method, *_ in calls)
+
+
+def test_rapid_navigation_leaves_only_the_last_section_interactive(window):
+    page, calls, _ = window
+    settled = """() => [...document.querySelectorAll('.view, .nav-highlight, #page-title > span')]
+        .every(el => !el.getAnimations().length)"""
+    for motion in ('no-preference', 'reduce'):
+        page.emulate_media(reduced_motion=motion)
+        page.keyboard.press('Control+6')
+        page.evaluate('scrollTo(0, document.documentElement.scrollHeight)')
+        for key in ('8', '4', '1', '3'):
+            page.keyboard.press('Control+' + key)
+        if motion == 'reduce':
+            assert page.evaluate(settled)
+        else:
+            page.wait_for_function(settled, timeout=1500)
+        assert page.locator('.view:visible').evaluate_all('views => views.map(v => v.id)') == ['view-messages']
+        assert page.locator('.nav-item[aria-current="page"]').get_attribute('data-view') == 'messages'
+        assert page.evaluate('scrollY === 0 && document.activeElement.id === "view-messages"')
+        assert page.locator('.nav-highlight').bounding_box() == page.locator('.nav-item.active').bounding_box()
+        assert page.locator('#view-messages').evaluate('v => getComputedStyle(v).opacity') == '1'
+        page.click('#message-editor')
+        assert page.locator('#message-editor').evaluate('el => document.activeElement === el')
+    assert not any(method == 'POST' for method, *_ in calls)
+
+
 def test_theme_and_icon_interpolate_together_and_respect_reduced_motion(monkeypatch):
     monkeypatch.setenv('PLAYWRIGHT_BROWSERS_PATH', str(BROWSERS))
     with desktop_page() as (page, calls, _):
@@ -98,6 +152,8 @@ def test_theme_and_icon_interpolate_together_and_respect_reduced_motion(monkeypa
             assert len(set(colors[:3])) == 3
             assert all(0 < value < 1 for value in colors[3])
             assert page.locator('html').get_attribute('data-theme') == target
+            assert button.get_attribute('aria-label') == 'Тёмная тема'
+            assert button.get_attribute('title') == ('Включить светлую тему' if target == 'dark' else 'Включить тёмную тему')
             page.wait_for_function('!document.documentElement.classList.contains("theme-changing")', timeout=2000)
         button.evaluate('b => { b.click(); b.click(); b.click(); }')
         assert button.get_attribute('aria-pressed') == 'true'
@@ -115,7 +171,7 @@ def test_large_journal_animates_only_visible_rows_without_moving_scroll(monkeypa
     with desktop_page() as (page, calls, _):
         page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
         page.emulate_media(reduced_motion='no-preference')
-        page.evaluate('state.autoRefresh = false; applyUiMode("advanced")')
+        page.evaluate('state.autoRefresh = false')
         lines = [{'text': f'20.12.2026 10:50:12 [INFO] Проверяем чат №{i}', 'kind': 'info'} for i in range(900)]
         data = {'name': 'log', 'profile_key': 'alpha', 'filter': 'all', 'lines': lines, 'line_limit': 900}
         page.route('**/api/logs?**', lambda r: r.fulfill(json={'ok': True, 'data': data}))
@@ -166,6 +222,11 @@ def test_status_pill_does_not_restart_the_same_animation(monkeypatch):
     monkeypatch.setenv('PLAYWRIGHT_BROWSERS_PATH', str(BROWSERS))
     with desktop_page() as (page, _, _):
         page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
+        page.emulate_media(reduced_motion='no-preference')
+        page.evaluate('setPill("#schedule-pill", "Фоновое обновление", "info")')
+        assert not page.evaluate('pendingEffects.has(document.querySelector("#schedule-pill"))')
+        page.click('[data-view="services"]')
+        page.click('#service-dispatch > summary')
         assert page.evaluate("""async () => {
             const node = document.querySelector("#schedule-pill");
             setPill("#schedule-pill", "Ожидает", "warn");

@@ -57,6 +57,9 @@ def targets_fingerprint(profile) -> str:
 def launch_revision(profile, messages, dry_run):
     # Вместе с адресатами фиксируем текст и режим, видимые при создании кнопки.
     data = [profile.key, targets_fingerprint(profile), messages['revision'], bool(dry_run)]
+    source = profile.raw.get('source')
+    if isinstance(source, dict) and source.get('edit_id'):
+        data.append(source['edit_id'])  # Не оживлять старые кнопки после восстановления из архива.
     return hashlib.sha256(json.dumps(data).encode()).hexdigest()[:24]
 
 

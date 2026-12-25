@@ -1,14 +1,17 @@
 "use strict";
 
+function streakChanged(field) {
+  return field.value !== field.defaultValue || pendingStreakReads.has(field.closest(".target-item"));
+}
+
 // Keep the warning local. Never send or persist form contents during an update.
 function guardUpdateDrafts() {
   const sections = [];
   if (state.messageDirty || state.messageUnconfirmed) sections.push("сообщения");
-  if ($("#new-profile-key").value.trim()) sections.push("профили");
+  if ($("#new-profile-key").value.trim() || $("#profile-editor").open) sections.push("профили");
   if (targetDrafts.size || $("#new-target-name").value || $("#new-target-url").value) sections.push("адресаты");
-  const changed = field => field.value !== field.defaultValue || pendingStreakReads.has(field.closest(".target-item"));
-  if ($$("#targets-list [data-streak-input]").some(changed) ||
-      [...streakEditors.values()].some(rows => rows.some(row => changed(row.querySelector("[data-streak-input]"))))) {
+  if ($$("#targets-list [data-streak-input]").some(streakChanged) ||
+      [...streakEditors.values()].some(rows => rows.some(row => streakChanged(row.querySelector("[data-streak-input]"))))) {
     sections.push("серии");
   }
   if (state.telegramDirty) sections.push("Telegram");
@@ -20,7 +23,7 @@ function setUpdateEditingLock(locked, reason) {
   if (!locked && !state.updateEditingLocked) return;
   state.updateEditingLocked = locked;
   // Leave navigation, stopping, the journal and copying message text available.
-  for (const form of $$("#create-profile-form, #profile-targets, #telegram-settings-form, .schedule-panel, " +
+  for (const form of $$("#create-profile-form, #deleted-profiles, [data-edit-profile], #profile-targets, #telegram-settings-form, .schedule-panel, " +
       "#message-scope, #message-compare, #view-messages .editor-actions, #message-to-check")) {
     form.inert = locked;
   }
@@ -55,7 +58,11 @@ const updates = (() => {
 
   function showVersion(version) {
     const current = !unconfirmed && (snapshot.current_version || (!snapshot.restart_required && version));
-    $("#update-version").textContent = current ? "v" + current : "";
+    const label = current ? "v" + current : "";
+    if ($("#update-version").textContent !== label) {
+      $("#update-version").textContent = label;
+      $(".version-sheet h2").dataset.version = label;
+    }
     $("#update-version").hidden = !current;
   }
 
@@ -77,6 +84,7 @@ const updates = (() => {
     snapshot = data;
     showVersion();
     const restart = data.restart_required;
+    if (restart) $("#update-message").tabIndex = -1;
     const available = data.available_version ? "Доступна версия " + data.available_version + ". " : "";
     const fallback = restart ? "Перезапустите приложение, чтобы применить изменения."
       : data.rollback_token ? "Доступна резервная копия." : "Для текущей версии нет копии для отката.";
@@ -101,7 +109,7 @@ const updates = (() => {
   async function request(action, version, token) {
     if (busy || snapshot.restart_required || (unconfirmed && action !== "status")) return;
     const control = $("#update-" + action);
-    if (state.activeView !== "services" || control.hidden) return;
+    if (!$("#source-updates").open || control.hidden) return;
     const followResult = document.activeElement === control;
     busy = true;
     const message = $("#update-message");
@@ -122,14 +130,16 @@ const updates = (() => {
             : rollback ? "Восстановить" : "Установить",
           danger: rollback || Boolean(drafts)
         });
-        if (!ok || state.activeView !== "services" || !control.isConnected || control.hidden) return;
+        if (!ok || !$("#source-updates").open || !control.isConnected || control.hidden) return;
         setUpdateEditingLock(true);
         body = {token};
       }
       $$("#source-updates button").forEach(button => button.disabled = true);
+      control.setAttribute("aria-busy", "true");
       message.classList.remove("result-warn");
       message.textContent = unconfirmed ? "Проверяем результат…" : progress[action];
       if (followResult) {
+        message.tabIndex = -1;
         message.focus({preventScroll: true});
         message.scrollIntoView({block: "nearest"});
       }
@@ -162,11 +172,13 @@ const updates = (() => {
       $("#update-rollback").hidden = true;
       $("#update-status").hidden = false;
     } finally {
+      control.removeAttribute("aria-busy");
+      $("#update-check").className = $("#update-install").hidden ? "btn primary" : "btn secondary";
       $$("#source-updates button").forEach(button => button.disabled = false);
       setUpdateEditingLock(Boolean(snapshot.restart_required || unconfirmed),
         snapshot.restart_required ? "restart" : unconfirmed ? "unknown" : undefined);
       busy = false;
-      if (state.activeView === "services" && document.activeElement === message) {
+      if ($("#source-updates").open && document.activeElement === message) {
         // Keep Enter on a read-only action, even after a lost write response.
         const local = $("#update-status");
         const next = snapshot.restart_required ? message
@@ -175,10 +187,25 @@ const updates = (() => {
         $("#source-updates").scrollIntoView({block: "nearest"});
         next.scrollIntoView({block: "nearest"});
       }
+      if (!snapshot.restart_required) message.removeAttribute("tabindex");
     }
   }
 
   function bind() {
+    const menu = $("#source-updates");
+    const closeOutside = event => {
+      if (menu.open && !menu.contains(event.target) && !event.target.closest("dialog, #update-notice-open")) {
+        menu.open = false;
+      }
+    };
+    document.addEventListener("click", closeOutside);
+    document.addEventListener("focusin", closeOutside);
+    document.addEventListener("keydown", event => {
+      if (menu.open && event.key === "Escape" && !$("dialog[open]")) {
+        menu.open = false;
+        menu.querySelector("summary").focus();
+      }
+    });
     for (const action of ["check", "status"]) $("#update-" + action).onclick = () => request(action);
   }
   function showRestart() {

@@ -229,6 +229,28 @@ def test_get_run_history_reads_recent_tail_without_partial_json_record(tmp_path:
     assert [item["index"] for item in items] == [297, 298, 299]
 
 
+def test_history_accepts_blank_lines_and_bom_between_legacy_records(tmp_path):
+    from codecs import BOM_UTF8
+
+    path = tmp_path / 'profiles/alpha/artifacts/run_history.jsonl'
+    path.parent.mkdir(parents=True)
+    path.write_bytes(BOM_UTF8 + b'{"event":"legacy"}\r\n\n \t\r\n' +
+                     BOM_UTF8 + b'{"event":"start"}\r{"event":"end","profile_name":"alpha"}\n\n')
+    history = ProjectAdapter(tmp_path).get_run_history_snapshot('alpha')
+    assert history['status'] == 'ok' and history['damaged_records'] == 0
+    assert [row['event'] for row in history['items']] == ['legacy', 'start', 'end']
+
+
+def test_blank_lines_do_not_hide_invalid_utf8_or_truncated_history(tmp_path):
+    path = tmp_path / 'profiles/alpha/artifacts/run_history.jsonl'
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b'\n{"event":"ok"}\n{"event":"bad\xff"}\r\n \n{"event":')
+    history = ProjectAdapter(tmp_path).get_run_history_snapshot('alpha')
+    assert history['status'] == 'partial' and history['message']
+    assert history['damaged_records'] == 2
+    assert [row['event'] for row in history['items']] == ['ok']
+
+
 def test_running_legacy_summary_is_not_verified_as_current_delivery(tmp_path: Path) -> None:
     write_json(tmp_path / 'control/profiles.json', {'alpha': []})
     write_json(tmp_path / 'control/control_state.json', {'active_profile': 'alpha'})

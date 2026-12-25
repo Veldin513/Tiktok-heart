@@ -34,7 +34,13 @@ from yara_app.native_login import (
 from yara_app.performance import PerformanceService
 from yara_app.processes import RuntimeProcesses, run_bounded
 from yara_app.profile_management import ProfileManagement
-from yara_app.profile_settings import legacy_profile_mapping, recovery_defaults
+from yara_app.profile_settings import (
+    first_profile_key,
+    is_archived,
+    legacy_profile_mapping,
+    profile_record,
+    recovery_defaults,
+)
 from yara_app.project_types import (
     DamagedSettings,
     PartialStopError,
@@ -172,10 +178,7 @@ class ProjectAdapter(ProfileManagement, ChromeStorage, RuntimeProcesses, RunOver
             active_name = str(state.get("active_profile") or "").strip()
             if active_name:
                 return active_name
-        profiles = self._read_json(self.profiles_path, {})
-        if isinstance(profiles, dict) and profiles:
-            return str(next(iter(profiles.keys())))
-        return "default"
+        return first_profile_key(self._read_json(self.profiles_path, {}), "default")
 
     def _profile_logs_dir(self, profile_name: str | None = None) -> Path:
         profile_key = str(profile_name or self._read_active_profile_name_quick() or "default")
@@ -320,7 +323,7 @@ class ProjectAdapter(ProfileManagement, ChromeStorage, RuntimeProcesses, RunOver
                     if not isinstance(profiles, dict):
                         raise ValueError('Сначала восстановите список профилей из резервной копии.')
                     self._preserve_damaged_file(self.control_state_path, revision)
-                    state = self._default_state(next(iter(profiles), 'default'))
+                    state = self._default_state(first_profile_key(profiles, 'default'))
                 else:
                     profiles = legacy_profile_mapping(recovered) if isinstance(recovered, list) else recovered
                     self._check_recovered_owners(profiles)
@@ -332,8 +335,9 @@ class ProjectAdapter(ProfileManagement, ChromeStorage, RuntimeProcesses, RunOver
                         # A damaged control file will keep launches blocked until separately repaired.
                         self._write_json(self.profiles_path, recovered)
                         return
-                    if state.get('active_profile') not in profiles:
-                        state['active_profile'] = next(iter(profiles))
+                    active = state.get('active_profile')
+                    if active not in profiles or is_archived(profiles[active]):
+                        state['active_profile'] = first_profile_key(profiles, 'default')
                 state.update(paused=True, dry_run=True, settings_recovered_at=time.time())
                 self._write_json(self.control_state_path, state)
                 if recovered is not None:
@@ -350,17 +354,17 @@ class ProjectAdapter(ProfileManagement, ChromeStorage, RuntimeProcesses, RunOver
                     raise DamagedSettings(self.profiles_path)
                 profiles = {"default": []}
                 self._write_json(self.profiles_path, profiles)
-        first_profile = next(iter(profiles), 'default') if isinstance(profiles, dict) else 'default'
         with file_lock(self.control_state_path):
             state = self._read_json(self.control_state_path, None)
-            defaults = self._default_state(first_profile)
             if not isinstance(state, dict):
                 if not missing_file(self.control_state_path):
                     raise DamagedSettings(self.control_state_path)
                 state = {}
+            defaults = self._default_state(state.get('active_profile') or first_profile_key(profiles, 'default'))
             if not state.get('active_profile') or any(key not in state for key in defaults):
                 merged = {**defaults, **state}
                 if not state.get('active_profile'):
+                    merged['active_profile'] = defaults['active_profile']
                     merged.update(recovery_defaults(profiles))
                 if merged != state:
                     self._write_json(self.control_state_path, merged)
@@ -427,8 +431,7 @@ class ProjectAdapter(ProfileManagement, ChromeStorage, RuntimeProcesses, RunOver
         state = self._read_json(self.control_state_path, None)
         if not isinstance(state, dict):
             raise ValueError('Не удалось прочитать настройки запуска. Проверьте доступ к файлу.')
-        profiles = self._read_json(self.profiles_path, {})
-        first_profile = next(iter(profiles.keys()), "default") if isinstance(profiles, dict) and profiles else "default"
+        first_profile = state.get("active_profile") or first_profile_key(self._read_json(self.profiles_path, {}), "default")
         for key, value in self._default_state(first_profile).items():
             state.setdefault(key, value)
         return state
@@ -460,6 +463,8 @@ class ProjectAdapter(ProfileManagement, ChromeStorage, RuntimeProcesses, RunOver
         profile_root = self._bot_profile_root(bot_profile_key)
         browser_dir = profile_root / 'browser'
         with login_action(profile_root, 'открыть Chrome для входа', 'Начат вход через отдельный Chrome.'), browser_lease(browser_dir):
+            # Archive and login serialize on the browser lease. Recheck the selection under it.
+            profile_record(self._read_json(self.profiles_path, {}), profile_root.name)
             chrome = find_google_chrome()
             if self.get_worker_status().running:
                 raise WorkerBusyError()
@@ -550,6 +555,8 @@ class ProjectAdapter(ProfileManagement, ChromeStorage, RuntimeProcesses, RunOver
     def import_chrome_request(self, *, request_text: str, bot_profile_key: str | None = None) -> dict[str, Any]:
         root = self._bot_profile_root(bot_profile_key)
         with login_action(root, 'перенести вход', '✅ Перенос входа завершён.'), browser_lease(root / 'browser'):
+            if not missing_file(self.profiles_path):  # Standalone import can precede initial setup.
+                profile_record(self._read_json(self.profiles_path, {}), root.name)
             return self._import_chrome_request(request_text=request_text, bot_profile_key=root.name)
 
     def _import_chrome_request(self, *, request_text: str, bot_profile_key: str | None = None) -> dict[str, Any]:
@@ -908,8 +915,7 @@ class ProjectAdapter(ProfileManagement, ChromeStorage, RuntimeProcesses, RunOver
         active_name = str(state.get("active_profile") or "").strip()
         if active_name:
             return active_name
-        profiles = self._read_json(self.profiles_path, {})
-        return next(iter(profiles), "") if isinstance(profiles, dict) else ""
+        return first_profile_key(self._read_json(self.profiles_path, {}))
 
     # start_worker() берёт профиль расписания. Для разовой отправки из окна или Telegram
     # вызывается start_profile_worker(profile_key), без переключения расписания.

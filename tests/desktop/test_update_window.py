@@ -10,7 +10,8 @@ def available_update(token):
 
 def _show(page, width, theme):
     page.set_viewport_size({'width': width, 'height': 650})
-    page.evaluate('theme => {applyTheme(theme); applyUiMode("advanced"); activateView("services");}', theme)
+    page.evaluate('theme => {applyTheme(theme); activateView("services");}', theme)
+    page.locator('#source-updates > summary').press('Enter')
 
 
 def _in_view(page, selector):
@@ -20,6 +21,32 @@ def _in_view(page, selector):
         return r.height > 0 && r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight &&
             r.top >= (el.closest('dialog') ? 0 : Math.max(0, nav.bottom));
     }"""), selector
+
+
+@pytest.mark.parametrize(('width', 'height'), [(360, 530), (1280, 820)])
+def test_version_menu_keeps_current_view_and_waits_for_manual_check(desktop, width, height):
+    page = desktop
+    page.emulate_media(reduced_motion='no-preference')
+    page.set_viewport_size({'width': width, 'height': height})
+    opener = page.locator('#source-updates > summary')
+    panel = page.locator('.version-sheet')
+    opener.press('Enter')
+    page.keyboard.press('Tab')
+    expect(page.locator('#update-check')).to_be_focused()
+    expect(panel).to_be_in_viewport(ratio=1)
+    page.keyboard.press('Escape')
+    expect(panel).to_be_hidden()
+    expect(opener).to_be_focused()
+    expect(page.locator('#view-overview')).to_be_visible()
+
+    opener.press('Enter')
+    page.keyboard.press('Control+3')
+    expect(panel).to_be_hidden()
+    expect(page.locator('#view-messages')).to_be_visible()
+    opener.press('Enter')
+    page.locator('#update-status').press('Tab')
+    expect(panel).to_be_hidden()
+    expect(page.locator('#view-messages')).to_be_visible()
 
 
 @pytest.mark.parametrize(('action', 'width', 'height'), [('install', 360, 530), ('rollback', 640, 410)])
@@ -60,6 +87,8 @@ def test_keyboard_recovers_local_result_after_lost_reply(desktop, action, width,
     assert page.inner_text('#update-status') == 'Проверить результат'
     _in_view(page, '#update-status:focus-visible')
     _in_view(page, '#update-message')
+    page.locator('#source-updates > summary').press('Enter')
+    assert page.locator('#update-status').is_hidden()
     page.click('[data-view="overview"]')
     page.locator('#update-notice-open').press('Enter')
     _in_view(page, '#update-status:focus-visible')
@@ -78,18 +107,26 @@ def test_keyboard_recovers_local_result_after_lost_reply(desktop, action, width,
 
 def test_late_update_reply_keeps_other_view_and_inactive_actions_inert(desktop):
     page = desktop
+    page.emulate_media(reduced_motion='reduce')
     pending = []
     page.route('**/api/updates/*', lambda route: pending.append(route))
     _show(page, 360, 'dark')
     with page.expect_request('**/api/updates/check'):
         page.click('#update-check')
+    assert page.get_attribute('#update-check', 'aria-busy') == 'true'
     page.click('[data-view="profiles"]')
     page.focus('#new-target-name')
-    pending.pop().fulfill(json={'ok': True, 'data': available_update('first')})
+    data = {**available_update('first'), 'message': 'Описание обновления. ' * 45}
+    pending.pop().fulfill(json={'ok': True, 'data': data})
     page.wait_for_function('!document.querySelector("#update-install").hidden')
+    assert page.get_attribute('#update-check', 'aria-busy') is None
+    assert page.locator('#source-updates .primary:not([hidden])').evaluate_all('nodes => nodes.map(n => n.id)') == ['update-install']
     page.evaluate('document.querySelector("#update-install").click()')
     assert page.locator('#confirm-dialog').is_hidden()
     assert page.evaluate('document.activeElement.id') == 'new-target-name'
+    page.locator('#source-updates > summary').press('Enter')
+    page.keyboard.press('Tab')
+    expect(page.locator('#update-message')).to_be_focused()
     assert not pending
 
 
@@ -226,6 +263,7 @@ def test_cancel_update_preserves_drafts_and_never_exposes_text(desktop, action, 
     page.keyboard.press('Control+6')
     page.fill('#telegram-admin', 'Private label')
     page.click('#schedule-12h')
+    page.click('#source-updates > summary')
     page.click('#update-check')
     page.click('#update-' + action)
     note = page.inner_text('#confirm-message')
@@ -265,6 +303,7 @@ def test_guard_keeps_navigation_and_drafts_available_during_write(desktop, outco
     editor = page.locator('#message-editor')
     editor.fill('Local draft')
     page.keyboard.press('Control+6')
+    page.click('#source-updates > summary')
     page.click('#update-check')
     page.click('#update-install')
     with page.expect_request('**/api/updates/install') as request:

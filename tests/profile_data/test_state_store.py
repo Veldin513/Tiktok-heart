@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -67,18 +68,45 @@ def test_invalid_counter_stays_unknown_until_manually_corrected(tmp_path):
     assert store.get_streak_count('alice') == 18
 
 
-def test_store_seeds_and_loads_messages(tmp_path, monkeypatch):
-    monkeypatch.setattr('yara_app.ttbot.models.MESSAGE_POOL_FILE', tmp_path / 'message_pool.txt')
-    store = ControlStore()
-    messages = store.load_messages()
+@pytest.fixture
+def worker_adapter(tmp_path, monkeypatch):
+    adapter = ProjectAdapter(tmp_path)
+    monkeypatch.setattr(models, 'CONTROL_DIR', adapter.control_dir)
+    monkeypatch.setattr(models, 'MESSAGE_POOL_FILE', adapter.message_pool_path)
+    monkeypatch.setattr(models, 'CONTROL_STATE_FILE', adapter.control_state_path)
+    monkeypatch.setattr(models, 'PROFILES_FILE', adapter.profiles_path)
+    return adapter
+
+
+def test_store_seeds_and_loads_messages(worker_adapter):
+    messages = ControlStore().load_messages()
     assert isinstance(messages, list)
     assert len(messages) >= 20
 
 
-def test_direct_worker_never_adds_example_or_sends_after_settings_loss(tmp_path, monkeypatch):
-    for key, name in [('CONTROL_DIR', ''), ('MESSAGE_POOL_FILE', 'messages.txt'),
-                      ('CONTROL_STATE_FILE', 'control_state.json'), ('PROFILES_FILE', 'profiles.json')]:
-        monkeypatch.setattr(models, key, tmp_path / name)
+@pytest.mark.parametrize('legacy', [False, True])
+@pytest.mark.parametrize('targets', [[], [{'name': 'active'}]])
+def test_archive_is_not_a_fallback_after_settings_loss(worker_adapter, legacy, targets):
+    adapter = worker_adapter
+    records = {'default': {'archived': True, 'enabled': True, 'targets': [{'name': 'hidden'}]},
+               'next': {'targets': targets}}
+    if legacy:
+        records = [dict(record, key=key) for key, record in records.items()]
+    adapter.profiles_path.write_text(json.dumps(records))
+    assert adapter._read_active_profile_name_quick() == adapter._active_profile_name() == 'next'
+    assert adapter.get_control_state()['paused'] == bool(targets)
+    adapter.control_state_path.unlink()
+    store = ControlStore()
+    assert store.load_state().active_profile == 'next'
+    assert store.load_state().paused == bool(targets)
+    assert store.load_profiles() == {'next': targets}
+    with pytest.raises(ValueError):
+        store.ensure_profile('default')
+    with pytest.raises(ValueError):
+        store.load_messages('default')
+
+
+def test_direct_worker_never_adds_example_or_sends_after_settings_loss(worker_adapter):
     store = ControlStore()
     assert not any(store.load_profiles().values())
     assert not store.load_state().paused

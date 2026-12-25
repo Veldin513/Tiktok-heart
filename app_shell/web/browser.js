@@ -15,10 +15,18 @@ function renderBrowser(browser, {loading = false, error = false} = {}) {
   const dl = $("#browser-kv");
   const pruneButton = $("#prune-backups-button");
   const selected = $("#bot-profile").value;
-  state.selectedBrowserProfile = selected && !loading && !error ? browser : null;
-  const manualLogin = Boolean(state.selectedBrowserProfile?.manual_login_pending);
-  updateBrowserLoginControls();
+  const previous = state.selectedBrowserProfile;
   const next = $("#browser-next");
+  state.selectedBrowserProfile = selected && !loading && !error ? browser : null;
+  updateBrowserLoginControls();
+  // Keep the open details steady on refresh, but never carry over login actions or a different profile.
+  if (loading && previous?.profile_key === selected && !previous.manual_login_pending && next.hidden) {
+    pruneButton.disabled = true;
+    return;
+  }
+  const size = state.selectedBrowserProfile?.size_bytes;
+  $("#browser-profile-size").textContent = Number.isFinite(size) && size > 0 ? formatBytes(size) : "";
+  const manualLogin = Boolean(state.selectedBrowserProfile?.manual_login_pending);
   next.hidden = !selected || loading || error || manualLogin || state.loginInProgress ||
     browser.profile_key !== selected || browser.session_import_required || browser.needs_recovery ||
     browser.session_validation?.valid === false || !state.diagnostics?.profile_login_confirmed?.[selected];
@@ -55,7 +63,7 @@ function renderBrowser(browser, {loading = false, error = false} = {}) {
       ? "Последняя проверка не подтвердила вход. Войдите в TikTok ещё раз."
       : auth.details;
   const rows = [
-    ["Профиль", browser.profile_key],
+    ["Ключ профиля", browser.profile_key],
     ["Данные профиля", browser.exists ? "есть" : "нет"],
     ["Размер", formatBytes(browser.size_bytes)],
     ["Основной профиль", browser.default_profile_exists ? "готов" : "не найден"],
@@ -63,8 +71,8 @@ function renderBrowser(browser, {loading = false, error = false} = {}) {
     ["Браузер отправки", browser.browser_channel === "chrome" ? "Google Chrome (скрыто)" : "Chromium"],
     ["Ручной вход", browser.manual_login_pending ? "Требуется закрыть отдельный Chrome и проверить вход" : "не выполняется"],
     ["Пауза авторизации", browser.auth_backoff_left ? `${Math.ceil(browser.auth_backoff_left / 60)} мин` : "нет"],
-    ["Резервные копии", backupSummary(browser.backup_count, browser.backup_bytes)],
-    ["Копии авторизации", backupSummary(browser.auth_backup_count, browser.auth_backup_bytes)],
+    ["Снимки браузера", backupSummary(browser.backup_count, browser.backup_bytes)],
+    ["Копии входа", backupSummary(browser.auth_backup_count, browser.auth_backup_bytes)],
     ["Путь к профилю", browser.user_data_dir],
   ];
   for (const [key, value] of rows) {
@@ -91,12 +99,13 @@ function renderBrowserStorage(browser) {
   const box = $("#browser-storage");
   const userData = Number(browser.size_bytes || 0);
   const backup = Number(browser.backup_bytes || 0) + Number(browser.auth_backup_bytes || 0);
-  const total = Math.max(1, userData + backup);
+  box.replaceChildren();
+  const total = userData + backup;
+  if (!total) return;
   const rows = [
-    ["Активный", userData, "active"],
+    ["Профиль", userData, "active"],
     ["Резервные копии", backup, "backup"],
   ];
-  box.innerHTML = "";
   for (const [label, size, kind] of rows) {
     const row = document.createElement("div");
     row.className = "storage-row";
@@ -105,7 +114,7 @@ function renderBrowserStorage(browser) {
     const track = document.createElement("div");
     track.className = `storage-track ${kind}`;
     const fill = document.createElement("span");
-    fill.style.width = `${Math.round((Number(size || 0) / total) * 100)}%`;
+    fill.style.width = `${Math.round(size / total * 100)}%`;
     const value = document.createElement("div");
     value.textContent = size ? formatBytes(size) : "нет";
     track.appendChild(fill);
@@ -179,6 +188,12 @@ function selectedBackupItems() {
 
 function updateSelectedBackupButton() {
   const selected = selectedBackupItems();
+  const profile = state.selectedBrowserProfile;
+  const counts = [profile?.backup_count, profile?.auth_backup_count];
+  const total = counts.every(Number.isInteger) ? counts[0] + counts[1] : null;
+  setPlainText("#browser-copy-count", selected.length
+    ? "Выбрано " + selected.length + (total ? " из " + total : "")
+    : total === null ? "" : total ? "Всего " + total : "Нет копий");
   const busy = Boolean(state.restoreProfile);
   const remove = $("#delete-selected-backups-button");
   const restore = $("#restore-selected-backup-button");
@@ -202,9 +217,9 @@ function renderSelectors(diag) {
 
   chromeSelect.innerHTML = chromeProfiles.map((profile) => (
     `<option value="${escapeHtml(profile.id)}">${escapeHtml(profile.label || profile.id)}</option>`
-  )).join("");
+  )).join("") || '<option value="">По умолчанию (Default)</option>';
   botSelect.replaceChildren(...profileOptions(botProfiles));
-  if (oldChrome) chromeSelect.value = oldChrome;
+  if (oldChrome && chromeProfiles.length) chromeSelect.value = oldChrome;
   const activeProfile = (diag.state && diag.state.active_profile) || "";
   const selectedProfile = state.loginProfile || oldBot || (botSelect.dataset.missing ? "" : activeProfile);
   if (selectedProfile && botProfiles.some(p => p.key === selectedProfile)) {
@@ -227,7 +242,7 @@ function openBrowserProfile(key) {
   }
   select.value = key;
   activateView("browser");
-  loadSelectedBrowserProfile().catch(error => toast(error.message));
+  loadSelectedBrowserProfile().catch(showError);
 }
 
 function manualLoginRevision(key) {
@@ -250,9 +265,23 @@ function updateBrowserLoginControls() {
   if (pending) $("#dedicated-login-result").textContent = pending;
 }
 
+let failedBrowserProfile = "";
+
+function retryBrowserProfileOnReturn() {
+  if (!failedBrowserProfile) return;
+  // Profile shortcuts start their own request immediately after activateView.
+  queueMicrotask(() => {
+    if (state.activeView === "browser" && failedBrowserProfile && failedBrowserProfile === $("#bot-profile").value) {
+      loadSelectedBrowserProfile().catch(showError);
+    }
+  });
+}
+
 async function loadSelectedBrowserProfile(snapshot) {
   const select = $("#bot-profile");
   const key = select.value;
+  failedBrowserProfile = "";
+  select.title = select.selectedOptions[0]?.text || "";
   const request = ++state.browserRequest;
   if (key) delete select.dataset.missing;
   if (state.browserSelection !== key) {
@@ -263,7 +292,7 @@ async function loadSelectedBrowserProfile(snapshot) {
       setPlainText("#" + id, "");
       delete $("#" + id).dataset.needsRefresh;
     }
-    if (!state.loginInProgress) setPlainText("#simple-login-status", key ? "Для входа по QR-коду понадобится телефон с TikTok." : "");
+    if (!state.loginInProgress) setPlainText("#simple-login-status", key ? "Для QR-кода нужен телефон с TikTok." : "");
     for (const button of $$('#auth-backup-button, #import-button, #compact-browser-button, #session-import-button, #view-browser [data-open-kind="browser_profile"]')) {
       button.disabled = !key;
     }
@@ -278,6 +307,7 @@ async function loadSelectedBrowserProfile(snapshot) {
     renderBrowser(browser);
   } catch (error) {
     if (request !== state.browserRequest || key !== select.value) return;
+    failedBrowserProfile = key;
     renderBrowser({}, {error: true});
     throw error;
   }
@@ -313,7 +343,7 @@ function bindSimpleLogin() {
     select.disabled = active;
     if (state.loginProfile && select.value !== state.loginProfile && select.options.length) {
       select.value = state.loginProfile;
-      loadSelectedBrowserProfile().catch(error => toast(error.message));
+      loadSelectedBrowserProfile().catch(showError);
     }
     updateBrowserLoginControls();
   };
@@ -502,7 +532,7 @@ function bindLegacyRecovery() {
       throw error;
     } finally { button.disabled = false; }
   };
-  $("#protection-recovery").addEventListener("click", () => showRecovery().catch((error) => toast(error.message)));
+  $("#protection-recovery").addEventListener("click", () => showRecovery().catch(showError));
   $("#protection-hide-phrase").addEventListener("click", clearRecoveryResult);
   $("#protection-restore-form").addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -522,8 +552,8 @@ function bindLegacyRecovery() {
       await postJson('/api/protection/restore', {package: packageData, phrase});
       await loadLegacyRecovery();
       await refresh({ full: true });
-      toast("Прежний ключ восстановлен.");
-    } catch (error) { toast(error.message); }
+      toast("Прежний ключ восстановлен.", "ok");
+    } catch (error) { showError(error); }
     finally { button.disabled = false; }
   });
 }
@@ -540,7 +570,7 @@ function bindBrowserActions() {
   });
 
   $("#bot-profile").addEventListener("change", () => {
-    loadSelectedBrowserProfile().catch((error) => toast(error.message));
+    loadSelectedBrowserProfile().catch(showError);
   });
   $("#backup-list").addEventListener("change", (event) => {
     if (event.target.closest(".backup-check")) updateSelectedBackupButton();
@@ -548,23 +578,26 @@ function bindBrowserActions() {
 
   $("#auth-backup-button").addEventListener("click", async ({currentTarget: button}) => {
     const key = $("#bot-profile").value;
+    const status = $("#auth-backup-result");
     button.disabled = true;
     try {
       const result = await postJson("/api/auth-backup", { bot_profile_key: key });
-      if ($("#bot-profile").value !== key) { toast(`Копия авторизации создана для профиля «${key}».`); return; }
+      if ($("#bot-profile").value !== key) { toast(`Копия авторизации создана для профиля «${key}».`, "ok"); return; }
       renderMaintenanceResult("Резервная копия авторизации", result);
-      const status = $("#auth-backup-result");
       if (status) {
         status.textContent = `${result.name || "резервная копия"} · ${formatBytes(result.size_bytes || 0)} · файлов: ${result.included_count || 0}`;
         flashChange(status);
       }
-      toast(`Копия авторизации создана · ${formatBytes(result.size_bytes || 0)}`);
+      toast(`Копия авторизации создана · ${formatBytes(result.size_bytes || 0)}`, "ok");
       if (result.path) await openAppPath({path: parentPath(result.path)});
       await loadSelectedBrowserProfile();
     } catch (error) {
-      toast(error.message);
+      showError(error);
     } finally {
-      if ($("#bot-profile").value === key) button.disabled = !key;
+      if ($("#bot-profile").value === key) {
+        button.disabled = !key;
+        restoreServiceFocus(button, status);
+      }
     }
   });
 
@@ -580,7 +613,7 @@ function bindBrowserActions() {
         bot_profile_key: $("#bot-profile").value,
       });
       renderMaintenanceResult("Обслуживание", result);
-      toast(`Обслуживание завершено · ${formatBytes(result.freed_bytes || 0)}`);
+      toast(`Обслуживание завершено · ${formatBytes(result.freed_bytes || 0)}`, "ok");
       await refresh();
     });
   });
@@ -631,7 +664,7 @@ function bindBrowserActions() {
         status.textContent = error.message;
         state.dedicatedLoginPending.set(profileKey, status.textContent);
         // Попытка могла смениться или завершиться в другом окне.
-        await loadSelectedBrowserProfile().catch(err => toast(err.message));
+        await loadSelectedBrowserProfile().catch(showError);
       } finally {
         state.dedicatedLoginPending.delete(profileKey);
         updateBrowserLoginControls();
@@ -714,7 +747,7 @@ function bindBrowserActions() {
       });
       const cookies = (result.cookies || [])[0] || {};
       const cookieText = cookies.copied ? ` · cookies ${cookies.kept}/${cookies.before}` : "";
-      toast(`Профиль очищен · освобождено ${formatBytes(result.freed_bytes)}${cookieText}`);
+      toast(`Профиль очищен · освобождено ${formatBytes(result.freed_bytes)}${cookieText}`, "ok");
       await refresh();
     });
   });
@@ -735,10 +768,10 @@ function bindBrowserActions() {
         bot_profile_key: $("#bot-profile").value,
         keep_latest: 1,
       });
-      toast(`Старые копии удалены · ${result.removed_count} · освобождено ${formatBytes(result.freed_bytes)}`);
+      toast(`Старые копии удалены · ${result.removed_count} · освобождено ${formatBytes(result.freed_bytes)}`, "ok");
       await loadSelectedBrowserProfile();
     } catch (error) {
-      toast(error.message);
+      showError(error);
     }
   });
 
@@ -778,11 +811,11 @@ function bindBrowserActions() {
         flashChange(status);
       }
       toast("Профиль «" + key + "». " + outcome);
-      await loadSelectedBrowserProfile().catch(error => toast(error.message));
-      await refresh().catch(error => toast(error.message));
+      await loadSelectedBrowserProfile().catch(showError);
+      await refresh().catch(showError);
     } catch (error) {
       if ($("#bot-profile").value === key) status.textContent = error.message;
-      toast(error.message);
+      showError(error);
     } finally {
       state.restoreProfile = "";
       updateSelectedBackupButton();
@@ -812,7 +845,7 @@ function bindBrowserActions() {
         : "Удалено " + result.removed_count + " · освобождено " + formatBytes(result.freed_bytes));
       await loadSelectedBrowserProfile();
     } catch (error) {
-      toast(error.message);
+      showError(error);
       updateSelectedBackupButton();
     }
   });

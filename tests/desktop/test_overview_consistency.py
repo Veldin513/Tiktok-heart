@@ -22,6 +22,29 @@ def test_health_and_export_agree_on_inactive_tasks(tmp_path, extra, label, expor
     assert 'enabled: ' + export in report and 'next run: —' in report
 
 
+def test_next_run_shows_local_time_and_clears_the_date_when_unavailable(window):
+    page, calls, diag = window
+    schedule = diag['worker_schedule']
+    schedule.update(installed=True, enabled=True, every_12_hours=True, next_run_time='2099-11-06 08:04:59')
+    page.evaluate('refresh()')
+    assert page.inner_text('#schedule-clock') == '08:04'
+    assert '6 ноя' in page.inner_text('#schedule-day')
+    assert page.get_attribute('#schedule-value', 'title') == schedule['next_run_time']
+    assert page.text_content('#schedule-next strong') == page.text_content('#schedule-clock')
+    assert page.text_content('#schedule-next span') == page.text_content('#schedule-day')
+    assert page.get_attribute('#schedule-next', 'title') == schedule['next_run_time']
+    schedule.update(next_run_stale=True)
+    page.evaluate('refresh()')
+    assert page.inner_text('#schedule-value') == 'Проверьте время'
+    assert page.get_attribute('#schedule-next', 'hidden') is not None
+    assert not page.text_content('#schedule-next strong')
+    assert page.locator('#schedule-day').is_hidden()
+    schedule.update(next_run_time='', next_run_stale=False)
+    page.evaluate('refresh()')
+    assert page.inner_text('#schedule-value') == 'Включён'
+    assert not any(method == 'POST' for method, *_ in calls)
+
+
 def test_disabled_and_unknown_tasks_are_not_shown_as_enabled(window):
     page, calls, diag = window
     assert 'при входе в Windows' in page.locator('#setup-report').text_content()

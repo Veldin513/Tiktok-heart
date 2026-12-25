@@ -40,6 +40,15 @@ def test_compact_home_shows_effective_counts_without_the_text(ready, monkeypatch
         assert 'Shared A' not in json.dumps(preview)
 
 
+def test_recipient_card_uses_existing_streak_and_pause_snapshot(ready, monkeypatch):
+    snapshot = {'streak_count': 123, 'cooldown_progress_percent': 67.5,
+                'next_send_at': 2000000000, 'ready': False}
+    monkeypatch.setattr(ready, 'get_target_state', lambda *_args, **_kwargs: snapshot)
+    recipient, = ready.queue_snapshot('alpha', include_recipients=True)['recipients']
+    assert recipient['streak'] == 123 and recipient['cooldown_progress_percent'] == 67.5
+    assert 'recipients' not in ready.queue_snapshot('alpha')
+
+
 def test_empty_shared_pool_blocks_only_profiles_that_depend_on_it(ready, monkeypatch):
     old = ready.get_profile_overview('alpha', compact=True)
     ready.message_pool_path.write_text('   # no messages\n\n', encoding='utf-8-sig')

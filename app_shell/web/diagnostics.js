@@ -20,9 +20,15 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
   function renderDiagnosticRows(checks, historical) {
     const actions = {browser: "К настройкам входа", profiles: "Открыть профиль", messages: "Настроить текст",
       services: "Открыть управление", logs: "Открыть журнал", overview: "На главную", mode: "Показать режим"};
-    const titles = {blocked: "Мешает отправке", unknown: "Не удалось проверить", attention: "Требует внимания",
-      attempt: "Последняя попытка", normal: "Состояние компонентов"};
-    const rows = Object.entries(titles).map(([group, title]) => {
+    const groups = [
+      ["blocked", historical ? "Мешало отправке" : "Что исправить", "M3 12a9 9 0 1 0 18 0 9 9 0 0 0-18 0ZM6 6l12 12"],
+      ["unknown", "Не удалось проверить", "M3 12a9 9 0 1 0 18 0 9 9 0 0 0-18 0ZM9 9a3 3 0 1 1 5 2l-2 2v1m0 3h.01"],
+      ["attention", "Требует внимания", "M12 3 2 20h20ZM12 9v5m0 3h.01"],
+      ["attempt", "Последняя попытка", "M21 3 3 10.5l7.5 3L14 21zM10.5 13.5 21 3"],
+      ["normal", "Состояние компонентов", "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"],
+    ];
+    let delivery = "";
+    const rows = groups.map(([group, title, icon]) => {
       const items = checks.filter(item => checkGroup(item) === group);
       if (!items.length) return "";
       const list = items.map(item => {
@@ -34,6 +40,7 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
         if (["queue", "controls"].includes(item.key) && item.action === "profiles") action = "К очереди";
         if (["timing", "recipients"].includes(item.key)) action = "К адресатам";
         const canOpen = !historical && action && (group !== "normal" || item.action === "logs");
+        const hint = text => text && text !== item.state ? `<p class="hint">${escapeHtml(text)}</p>` : "";
         const details = [
           item.details,
           item.verified_at && "Проверка входа · " + formatDate(item.verified_at),
@@ -46,26 +53,41 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
         if (group === "attempt") {
           const outcomeTone = {accepted: "ok", rejected: "bad", failed: "bad", unknown: "warn", partial: "warn"};
           const color = Object.hasOwn(outcomeTone, item.outcome) ? outcomeTone[item.outcome] : "";
-          const when = item.attempt_at ? formatDate(item.attempt_at) : "";
+          const when = item.attempt_at ? formatShortTime(item.attempt_at, true) : "";
           return `<article class="diagnostic-item diagnostic-attempt" data-check-key="delivery">
-            <div><strong class="diagnostic-state ${color}">${escapeHtml(item.state)}</strong>
-              <span class="hint">${escapeHtml(when)}</span></div>
-            <p class="hint">${escapeHtml(item.details)}</p>
-            <p class="hint">${escapeHtml(item.notification)}</p>${link}</article>`;
+            <strong class="diagnostic-state ${color}">${escapeHtml(item.state)}</strong>
+            ${hint(item.details)}${hint(item.notification)}
+            <div><span class="hint">${escapeHtml(when)}</span>${link}</div></article>`;
         }
-        const body = `<p class="hint">${escapeHtml(details)}</p>${link}`;
         return group === "normal"
-          ? `<details class="diagnostic-item" data-check-key="${escapeHtml(item.key)}"><summary>${summary}</summary>${body}</details>`
-          : `<article class="diagnostic-item" data-check-key="${escapeHtml(item.key)}"><div>${summary}</div>${body}</article>`;
+          ? `<details class="diagnostic-item" data-check-key="${escapeHtml(item.key)}"><summary>${summary}</summary><p class="hint">${escapeHtml(details)}</p>${link}</details>`
+          : `<article class="diagnostic-item" data-check-key="${escapeHtml(item.key)}"><div>${summary}</div>${hint(details)}${link}</article>`;
       }).join("");
-      const count = group === "attempt" ? "" : `<span>${items.length}</span>`;
-      return `<section class="panel diagnostic-group" data-check-group="${group}"><h2>${title}${count}</h2>${list}</section>`;
+      const count = items.length > 1 && group !== "normal" ? `<span>${items.length}</span>` : "";
+      const section = `<section class="panel diagnostic-group" data-check-group="${group}">
+        <h2><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="${icon}"/></svg>${title}${count}</h2>${list}</section>`;
+      if (group !== "attempt") return section;
+      delivery = section;
+      return "";
     });
-    $("#diagnostic-results").innerHTML = rows.join("") || '<p class="hint">Нет результатов проверки.</p>';
+    updateMarkup($("#diagnostic-checks"), checks.length ? rows.join("") : '<p class="hint">Нет результатов проверки.</p>');
+    updateMarkup($("#diagnostic-delivery"), delivery);
   }
 
   function renderDiagnosticProfiles(profiles, key) {
     selectProfile($("#diagnostic-profile"), profiles, key, profiles.length ? "Выберите доступный профиль" : "Нет профилей");
+  }
+
+  function checkRow(key) {
+    return $("#diagnostic-results").querySelector(`[data-check-key="${CSS.escape(key)}"]`);
+  }
+
+  function reportTitle(report, compact = false) {
+    if (report.kind === "preview" && report.blockers > 0) return "Есть препятствия для отправки";
+    if (report.summary === "Текущих препятствий в проверенных данных не найдено.") {
+      return compact ? "Без замечаний" : "Проверка без замечаний";
+    }
+    return report.summary;
   }
 
   function renderAppChecks(report, historical = false) {
@@ -78,10 +100,10 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
     $("#diagnostic-current").textContent = "Вернуться к текущей проверке";
     $(".diagnostic-toolbar").dataset.kind = historical ? "history" : report.status || "info";
     $("#diagnostic-summary").textContent = (historical ? "Сохранённая проверка. " : "") +
-      (report.summary || "Краткий результат недоступен");
+      (reportTitle(report) || "Краткий результат недоступен");
     $("#diagnostic-meta").textContent = [
       report.profile_label || report.profile_key || "Профиль не выбран",
-      report.checked_at && formatDate(report.checked_at),
+      report.checked_at && formatShortTime(report.checked_at, true),
       Number.isFinite(report.duration_ms) && report.duration_ms + " мс",
       historical ? "Данные на момент проверки" : report.kind === "preview" ? "Предпросмотр без сохранения" : "",
       report.log_saved === false && "Журнал не удалось сохранить. Скопируйте отчёт.",
@@ -91,8 +113,20 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
       item.status === "info" && !item.blocking);
     const timing = $("#diagnostic-timing");
     timing.hidden = !pause;
-    const until = pause?.next_send_at ? formatDate(pause.next_send_at) : pause?.next_send_at_text;
+    const until = pause?.next_send_at ? formatShortTime(pause.next_send_at, true) : pause?.next_send_at_text;
     timing.textContent = pause ? "Пауза между отправками" + (until ? " до " + until : "") : "";
+    const totals = {
+      passed: checks.filter(item => item.status === "ok" && !item.blocking).length,
+      blockers: report.blockers ?? checks.filter(item => item.blocking).length,
+      issues: report.warnings ?? checks.filter(item => checkGroup(item) === "attention").length,
+      unknown: report.unknown ?? checks.filter(item => item.status === "unknown").length,
+    };
+    for (const [key, count] of Object.entries(totals)) {
+      const field = $("#check-" + key);
+      field.textContent = count;
+      field.classList.toggle("nonzero", count > 0);
+    }
+    $("#diagnostic-counts").hidden = !Object.values(totals).some(Boolean);
     renderDiagnosticRows(checks.filter(item => item !== pause), historical);
     const probe = report.self_test;
     const result = $("#diagnostic-test-result");
@@ -115,11 +149,26 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
 
   function refreshAppChecks(contextProfile) {
     if (!state.diagnosticBusy && contextProfile) state.diagnosticProfileKey = contextProfile;
-    loadAppChecks().catch(showError);
-    loadCheckHistory();
+    const report = state.diagnosticReport;
+    const keep = report?.kind === "preview" && report.profile_key === state.diagnosticProfileKey && $("#diagnostic-current").hidden;
+    loadAppChecks("preview", keep).catch(showError);
+    loadCheckHistory(keep && !historyError);
   }
 
-  async function loadAppChecks(mode = "preview") {
+  function clearReport(placeholder = "") {
+    state.diagnosticReport = null;
+    $("#diagnostic-current").hidden = true;
+    updateMarkup($("#diagnostic-checks"), placeholder);
+    updateMarkup($("#diagnostic-delivery"), "");
+    $("#diagnostic-counts").hidden = true;
+    $("#diagnostic-meta").textContent = "";
+    $("#diagnostic-timing").hidden = true;
+    $("#diagnostic-timing").textContent = "";
+    $("#diagnostic-test-result").textContent = "";
+    $("#diagnostic-copy").disabled = true;
+  }
+
+  async function loadAppChecks(mode = "preview", keep = false) {
     if (state.diagnosticBusy) return;
     const run = mode !== "preview";
     const origin = document.activeElement;
@@ -128,6 +177,8 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
     const summary = $("#diagnostic-summary");
     const request = ++checkRequest;
     const key = state.diagnosticProfileKey || state.launchProfileKey || "";
+    const details = state.diagnosticReport?.profile_key === key && $("#diagnostic-current").hidden
+      ? $$("#diagnostic-checks details") : [];
     state.diagnosticProfileKey = key || null;
     // An archive can be opened before the preview returns and cancels that response.
     // Keep the live selector in sync before displaying the new profile's history.
@@ -135,20 +186,15 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
       renderDiagnosticProfiles(state.diagnostics?.profiles?.items || [], key);
     }
     if (run) state.diagnosticBusy = true;
-    state.diagnosticReport = null;
-    historyLimit = historyPageSize;
-    $("#diagnostic-current").hidden = true;
-    $(".diagnostic-toolbar").dataset.kind = "loading";
-    renderCheckHistory();
-    $("#diagnostic-results").replaceChildren();
-    $("#diagnostic-meta").textContent = "";
-    $("#diagnostic-timing").hidden = true;
-    $("#diagnostic-timing").textContent = "";
-    $("#diagnostic-test-result").textContent = "";
-    $("#diagnostic-copy").disabled = true;
+    if (!keep) {
+      historyLimit = historyPageSize;
+      $(".diagnostic-toolbar").dataset.kind = "loading";
+      clearReport('<div class="check-placeholder" aria-hidden="true"></div>');
+      renderCheckHistory();
+      summary.textContent = mode === "self-test" ? "Выполняется самотест запуска. Подождите…" : "Проверяем приложение…";
+    }
     setCheckControlsDisabled(run);
-    summary.textContent = mode === "self-test" ? "Выполняется самотест запуска. Подождите…" : "Проверяем приложение…";
-    if (followResult) {
+    if (!keep && followResult) {
       // The initiating button is disabled or hidden while the request runs.
       summary.tabIndex = -1;
       summary.focus({preventScroll: true});
@@ -159,16 +205,34 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
         ? await postJson(`/api/checks/${mode}`, {profile_key: key}, {timeoutMs: 110000})
         : await api(`/api/checks?profile_key=${encodeURIComponent(key)}`);
       if (request !== checkRequest) return;
+      const focused = document.activeElement;
+      const row = focused.closest("#diagnostic-results [data-check-key]");
+      const bounds = row && focused.getBoundingClientRect();
       renderAppChecks(report);
+      if (details.length && !details[0].isConnected && report.profile_key === key) {
+        const expanded = new Set(details.filter(item => item.open).map(item => item.dataset.checkKey));
+        for (const item of $$("#diagnostic-checks details")) item.open = expanded.has(item.dataset.checkKey);
+      }
+      if (row && !row.isConnected) {
+        const current = report.profile_key === key ? checkRow(row.dataset.checkKey) : null;
+        const button = focused.matches("button") && current?.querySelector("button");
+        const target = button || current?.querySelector("summary") || current || $("#diagnostic-profile");
+        if (target.matches("article")) target.tabIndex = -1;
+        target.focus({preventScroll: true});
+        if (bounds.top >= 0 && bounds.bottom <= innerHeight) target.scrollIntoView({block: "nearest"});
+      }
       if (run) loadCheckHistory();
     } catch (error) {
       if (request === checkRequest) {
+        const reading = document.activeElement.closest("#diagnostic-checks, #diagnostic-delivery, #diagnostic-comparison");
+        clearReport();
         $(".diagnostic-toolbar").dataset.kind = "warning";
         summary.textContent = `Проверку не удалось завершить: ${error.message}`;
         $("#diagnostic-meta").textContent = run
-          ? "Обновите данные перед новой проверкой. Предпросмотр не запускает самотест." : "";
+          ? "Предпросмотр обновит данные без самотеста." : "";
         $("#diagnostic-current").textContent = run ? "Открыть предпросмотр" : "Повторить просмотр";
         $("#diagnostic-current").hidden = false;
+        if (reading) $("#diagnostic-current").focus();
       }
     } finally {
       if (run) state.diagnosticBusy = false;
@@ -187,10 +251,10 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
     }
   }
 
-  async function loadCheckHistory() {
+  async function loadCheckHistory(keep = false) {
     const request = ++historyRequest;
-    historyLoading = true;
-    renderCheckHistory();
+    historyLoading = !keep;
+    if (!keep) renderCheckHistory();
     try {
       const history = await api('/api/checks/history');
       if (request !== historyRequest) return;
@@ -221,18 +285,16 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
 
   function renderCheckComparison(current, items) {
     const box = $("#diagnostic-comparison");
-    box.replaceChildren();
-    box.hidden = true;
-    if (!current?.profile_key || historyLoading || historyError || !Number.isFinite(current.checked_at)) return;
+    box.hidden = !current?.profile_key || historyLoading || !!historyError || !Number.isFinite(current.checked_at);
+    if (box.hidden) return updateMarkup(box, "");
     const previous = items.map(item => item.report).filter(report =>
       report.profile_key === current.profile_key && (!current.report_id || report.report_id !== current.report_id) &&
       Number.isFinite(report.checked_at) && report.checked_at > 0 && report.checked_at < current.checked_at
     ).sort((a, b) => b.checked_at - a.checked_at)[0];
-    box.hidden = false;
     if (!previous) {
-      box.textContent = current.kind === "preview" && !items.length
-        ? "Нажмите «Проверить приложение», чтобы сохранить результат для сравнения."
-        : "Для сравнения нет более ранней проверки этого профиля.";
+      updateMarkup(box, current.kind === "preview" && !items.length
+        ? "Нажмите «Проверить», чтобы сохранить результат для сравнения."
+        : "Для сравнения нет более ранней проверки этого профиля.");
       return;
     }
     const before = comparisonChecks(previous);
@@ -258,21 +320,21 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
       changes.push(`<li><strong class="diagnostic-state ${resolved ? "ok" : issue(item) ? "warn" : ""}">${label}</strong>
         <span>${escapeHtml(title)} · ${escapeHtml(description(old))} → ${escapeHtml(description(item))}</span>${jump}</li>`);
     }
-    const when = formatDate(previous.checked_at);
+    const when = formatShortTime(previous.checked_at, true);
     const partial = compared < before.size || compared < after.size;
     if (!changes.length) {
-      box.textContent = !compared ? "Нет общих пунктов с проверкой от " + when + "."
-        : (partial ? "Общие пункты без изменений с " : "Без изменений с ") + when;
+      updateMarkup(box, !compared ? "Нет общих пунктов с проверкой от " + escapeHtml(when) + "."
+        : (partial ? "Общие пункты без изменений с " : "Без изменений с ") + escapeHtml(when));
       return;
     }
-    box.innerHTML = `<details><summary>Изменения с ${escapeHtml(when)} · ${changes.length}</summary>
-      <ul>${changes.join("")}</ul>${partial ? "Сравнены только общие пункты." : ""}</details>`;
+    updateMarkup(box, `<details><summary>Изменения с ${escapeHtml(when)} · ${changes.length}</summary>
+      <ul>${changes.join("")}</ul>${partial ? "Сравнены только общие пункты." : ""}</details>`);
   }
 
-  function renderCheckHistory() {
+  function renderCheckHistory(extend = false) {
     const key = state.diagnosticProfileKey || state.launchProfileKey;
     const items = reports.map((report, index) => ({report, index})).filter(item => item.report.profile_key === key);
-    renderCheckComparison(state.diagnosticReport, items);
+    if (!extend) renderCheckComparison(state.diagnosticReport, items);
     $("#diagnostic-more").hidden = historyLoading || items.length <= historyLimit;
     const retry = $("#diagnostic-retry-history");
     const focusResult = document.activeElement === retry && !historyError;
@@ -280,18 +342,24 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
     retry.setAttribute("aria-disabled", String(historyLoading));
     const list = $("#diagnostic-history");
     if (historyLoading) {
-      list.textContent = "Загружаем историю…";
+      updateMarkup(list, "Загружаем историю…");
       return;
     }
-    list.innerHTML = items.slice(0, historyLimit).map(({report, index}) => `
-      <button class="history-entry" data-check-history="${index}"
+    const first = extend ? list.childElementCount : 0;
+    const html = items.slice(first, historyLimit).map(({report, index}) => `
+      <button class="history-entry" data-kind="${escapeHtml(report.status || "info")}" data-check-history="${index}"
         ${!$("#diagnostic-current").hidden && (report === state.diagnosticReport ||
           (report.report_id && report.report_id === state.diagnosticReport?.report_id)) ? 'aria-current="true"' : ""}
         ${state.diagnosticBusy ? "disabled" : ""}>
         <strong>${report.kind === "self_test" ? "Самотест" : "Проверка"}</strong>
-        <span class="hint">${escapeHtml(formatDate(report.checked_at))}</span>
-        <span>${escapeHtml(report.summary || "Открыть результат")}</span>
-      </button>`).join("") || historyError || "Проверок пока нет.";
+        <span class="hint">${escapeHtml(formatShortTime(report.checked_at, true))}</span>
+        <span>${escapeHtml(reportTitle(report, true) || "Открыть результат")}</span>
+      </button>`).join("");
+    if (extend) {
+      list._markup = null;
+      list.insertAdjacentHTML("beforeend", html);
+      list.children[first]?.focus();
+    } else updateMarkup(list, html || historyError || "Проверок пока нет.");
     if (focusResult) (list.querySelector("button:enabled") || list).focus({preventScroll: true});
   }
 
@@ -310,7 +378,7 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
     $("#diagnostic-comparison").addEventListener("click", event => {
       const help = event.target.closest("[data-check-help]");
       if (!help) return;
-      const item = $("#diagnostic-results").querySelector(`[data-check-key="${CSS.escape(help.dataset.checkHelp)}"]`);
+      const item = checkRow(help.dataset.checkHelp);
       if (!item) return;
       item.tabIndex = -1;
       item.focus({preventScroll: true});
@@ -321,7 +389,7 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
     });
     $("#diagnostic-more").addEventListener("click", () => {
       historyLimit += historyPageSize;
-      renderCheckHistory();
+      renderCheckHistory(true);
     });
     $("#diagnostic-self-test").addEventListener("click", () => loadAppChecks("self-test"));
     $("#diagnostic-copy").addEventListener("click", async () => {
@@ -336,6 +404,7 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
         if (report && report.profile_key === state.diagnosticProfileKey) {
           ++checkRequest;
           renderAppChecks(report, true);
+          $("#diagnostic-current").focus({preventScroll: true});
           $(".diagnostic-toolbar").scrollIntoView({block: "nearest"});
         }
         return;
@@ -346,12 +415,13 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
       const key = state.diagnosticReport.profile_key;
       const check = button.closest("[data-check-key]").dataset.checkKey;
       if (check === "runtime") {
-        applyUiMode("advanced");
-        $("#diagnostic-dependencies").focus();
+        const deps = $("#diagnostic-dependencies");
+        deps.closest("details").open = true;
+        deps.focus({preventScroll: true});
+        deps.scrollIntoView({block: "center"});
         return;
       }
       if (view === "mode") {
-        applyUiMode("advanced");
         $("#dry-run-button").focus();
         return;
       }
@@ -368,16 +438,14 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
         if (state.loginInProgress) { toast("Сначала завершите или отмените вход."); return; }
         $("#bot-profile").value = key;
       }
-      if (view === "profiles") {
-        state.selectedProfileKey = key;
-        if (state.fullDiagnosticsLoaded) renderProfiles(state.diagnostics || {});
-      }
       if (view === "messages" && !await selectMessageScope(key)) return;
-      if (isAdvancedView(view)) applyUiMode("advanced");
+      if (view === "profiles") {
+        const destination = ["queue", "controls"].includes(check) ? "queue"
+          : ["recipients", "timing", "delivery"].includes(check) ? "targets" : "profiles";
+        return openProfileLists(key, destination);
+      }
       activateView(view, view === "logs" ? button.dataset.checkSource : null);
       if (check === "telegram") $("#telegram-state").scrollIntoView({block: "center"});
-      if (check === "queue" || check === "controls") window.scrollTo(0, 0);
-      if (["recipients", "timing"].includes(check) || (check === "delivery" && view === "profiles")) $("#profile-targets").scrollIntoView({block: "nearest"});
       if (view === "browser") loadSelectedBrowserProfile().catch(showError);
     });
   }
@@ -385,7 +453,7 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
   return {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfiles};
 })();
 
-// Сводка и подробности диагностики в расширенном режиме.
+// Сводка и подробности диагностики.
 function renderHealthSignals(items) {
   const box = $("#health-signals");
   box.innerHTML = "";
@@ -460,9 +528,9 @@ function renderDiagnosticsPanel(diag) {
           <div class="file-meta">${escapeHtml(item.path || "")}</div>
           <div class="file-meta">${formatBytes(item.size)} · ${formatDate(item.modified_at)} · ${escapeHtml(item.meaning || "")}</div>
           <div class="file-actions">
-            <button class="btn secondary mini" data-open-path="${escapeHtml(item.path || "")}">Открыть</button>
-            <button class="btn secondary mini" data-open-path="${escapeHtml(item.path || "")}" data-open-parent="1">Папка</button>
-            <button class="btn secondary mini" data-copy-path="${escapeHtml(item.path || "")}">Копировать путь</button>
+            <button class="btn secondary" data-open-path="${escapeHtml(item.path || "")}">Открыть</button>
+            <button class="btn secondary" data-open-path="${escapeHtml(item.path || "")}" data-open-parent="1">Папка</button>
+            <button class="btn secondary" data-copy-path="${escapeHtml(item.path || "")}">Копировать путь</button>
           </div>
         </div>
       `;
@@ -482,7 +550,7 @@ function renderRunProgress(run = {}) {
       <span>${escapeHtml(run.outcome?.label || "Ожидание отправки")}</span>
       <span>${percent}%</span>
     </div>
-    <div class="progress-track"><span style="width:${percent}%"></span></div>
+    <progress class="progress-track" value="${percent}" max="100" aria-label="Ход отправки"></progress>
     <div class="progress-meta">
       <span>Подтверждено: ${Number(run.outcome?.confirmed_count || 0)}</span>
       <span>Пропущено: ${Number(run.skipped_count || 0)}</span>
@@ -559,7 +627,7 @@ function renderOverviewSummary(diag, schedule) {
   const worker = diag.worker || {};
   const telegram = diag.telegram_bot || {};
   const app = diag.app || {};
-  renderHomeEnvironment(app, diag.dependencies);
+  renderHomeEnvironment(diag.dependencies);
   const summary = $("#setup-summary");
   const report = $("#setup-report");
   const timeline = $("#overview-timeline");

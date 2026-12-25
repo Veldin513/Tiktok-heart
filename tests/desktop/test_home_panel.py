@@ -35,8 +35,16 @@ def test_shortcuts_use_the_displayed_profile_without_changing_schedule(panel):
     page, _, _ = panel
     assert '2 из 3' in page.inner_text('#home-targets-info')
     assert page.inner_text('#home-messages-info') == 'Личный набор · 4'
-    page.click('#home-targets')
+    page.set_viewport_size(dict(width=395, height=598))
+    page.focus('#home-targets')
+    page.keyboard.press('Enter')
     assert 'beta' in page.inner_text('#target-profile-caption')
+    assert page.evaluate("document.activeElement.id === 'profile-targets'")
+    page.keyboard.press('Tab')
+    assert page.evaluate("document.activeElement.id === 'back-to-profiles'")
+    page.click('[data-view="overview"]')
+    page.click('#home-open-queue')
+    assert page.evaluate("document.activeElement.id === 'worker-queue-status'")
     page.click('[data-view="overview"]')
     page.click('#home-messages')
     assert page.input_value('#message-scope') == 'beta'
@@ -115,6 +123,30 @@ def test_empty_message_action_respects_an_unsaved_shared_draft(panel):
     assert page.input_value('#message-scope') == 'beta'
 
 
+def test_setup_steps_follow_the_profile_and_yield_to_problems(panel):
+    page, _, data = panel
+    page.set_viewport_size({'width': 1041, 'height': 680})
+    data.update(history_revision='empty', run={})
+    data['message_summary']['count'] = 0
+    steps = page.locator('.home-steps')
+    for count, action, label in [(0, 'profiles', 'Адресат'), (1, 'browser', 'Вход'), (1, 'messages', 'Текст')]:
+        data['queue'] = {'target_count': count}
+        data['readiness'] = {'kind': 'warn', 'action': action, 'label': label}
+        page.evaluate('loadHomeProfile()')
+        assert steps.is_visible()
+        assert steps.locator('[aria-current=step]').inner_text() == label
+        assert steps.evaluate('el => el.scrollWidth <= el.clientWidth')
+        assert page.get_attribute('#home-next-step', 'data-destination') == action
+    data['message_summary']['error'] = 'Недоступно'
+    page.evaluate('loadHomeProfile()')
+    assert steps.is_hidden()
+    assert page.inner_text('#home-next-step') == 'К сообщениям'
+    data['message_summary'].update(count=1, error=None)
+    data['readiness'] = {'kind': 'ok', 'label': 'Можно запустить'}
+    page.evaluate('loadHomeProfile()')
+    assert steps.is_hidden() and page.is_visible('#launch-selected')
+
+
 def test_first_run_prompts_to_create_a_profile_without_posting(panel):
     page, diag, _ = panel
     diag['profiles'].update(items=[], total=0)
@@ -122,15 +154,17 @@ def test_first_run_prompts_to_create_a_profile_without_posting(panel):
     assert page.locator('#home-editors').is_hidden()
     assert page.locator('#launch-profile').is_hidden()
     assert page.inner_text('#home-next-step') == 'Создать профиль'
+    assert page.inner_text('.home-steps [aria-current=step]') == 'Профиль'
+    assert page.inner_text('#home-queue-status') == 'Нет ожидающих запусков'
     page.click('#home-next-step')
     assert page.locator('#new-profile-key').evaluate('el => document.activeElement === el')
 
 
-@pytest.mark.parametrize(('width', 'height', 'theme', 'mode'), [
-    (360, 640, 'light', 'simple'), (490, 340, 'dark', 'advanced'), (426, 273, 'dark', 'simple'),
-    (640, 410, 'light', 'advanced'), (653, 453, 'dark', 'simple'),
+@pytest.mark.parametrize(('width', 'height', 'theme'), [
+    (360, 640, 'light'), (490, 340, 'dark'), (426, 273, 'dark'),
+    (640, 410, 'light'), (653, 453, 'dark'),
 ])
-def test_compact_first_setup_shows_the_next_control_after_each_step(monkeypatch, width, height, theme, mode):
+def test_compact_first_setup_shows_the_next_control_after_each_step(monkeypatch, width, height, theme):
     browsers = BROWSERS
     if not browsers.exists():
         pytest.skip('local Chromium not installed')
@@ -139,7 +173,7 @@ def test_compact_first_setup_shows_the_next_control_after_each_step(monkeypatch,
         page.set_default_timeout(4000)
         page.set_viewport_size({'width': width, 'height': height})
         page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
-        page.evaluate('args => {applyTheme(args[0]); applyUiMode(args[1]);}', [theme, mode])
+        page.evaluate('theme => applyTheme(theme)', theme)
         diag.update(profiles={'items': [], 'total': 0}, state={}, browser_profile={})
         page.evaluate('refresh({full:true})')
         profile = {'key': 'demo', 'label': 'demo', 'active': True, 'enabled': True, 'targets': [], 'target_count': 0}
@@ -227,15 +261,123 @@ def test_deadline_refreshes_only_once_and_never_launches(panel):
 
 def test_wrong_profile_data_clears_the_overview_and_allows_retry(panel):
     page, _, data = panel
+    page.focus('#launch-selected')
     data['queue']['profile_key'] = 'alpha'
     page.evaluate('refresh()')
+    assert page.evaluate("document.activeElement.id === 'launch-profile'")
     assert page.locator('#home-editors').is_hidden()
     assert page.locator('#launch-selected').is_disabled()
     assert page.inner_text('#home-next-step') == 'Повторить'
     data['queue']['profile_key'] = 'beta'
-    page.click('#home-next-step')
+    page.keyboard.press('Tab')
+    assert page.evaluate("document.activeElement.id === 'home-next-step'")
+    page.keyboard.press('Enter')
     page.locator('#launch-selected').wait_for()
     assert page.locator('#launch-selected').is_enabled()
+    page.wait_for_function("document.activeElement.id === 'launch-profile'", timeout=1000)
+
+
+def test_streaks_and_pauses_belong_to_visible_recipients(panel):
+    page, _, data = panel
+    until = int(time.time()) + 3600
+    data['queue'].update(target_count=4, ready_count=2, cooldown_count=1, unconfirmed_count=1,
+                         next_send_at=until, recipients=[
+                             {'name': '<Оля>', 'streak': 21, 'ready': True},
+                             {'name': 'Маша', 'streak': 11, 'unconfirmed': True},
+                             {'name': 'Дима', 'streak': None, 'ready': True},
+                             {'name': 'Коля', 'streak': 182, 'next_send_at': until, 'cooldown_progress_percent': 75},
+                         ])
+    page.evaluate('loadHomeProfile()')
+    rows = page.locator('#availability-list .availability-row')
+    assert rows.count() == 3
+    assert '11 дней' in rows.nth(0).inner_text() and 'Проверьте чат' in rows.nth(0).inner_text()
+    assert '<Оля>' in rows.nth(1).inner_text() and '21 день' in rows.nth(1).inner_text()
+    assert '182 дня' in rows.nth(2).inner_text() and 'Пауза до' in rows.nth(2).inner_text()
+    assert rows.locator('progress').get_attribute('value') == '75'
+    assert page.inner_text('#availability-open') == 'Все (4)'
+    assert page.evaluate('''() => {
+        const bottom = s => document.querySelector(s).getBoundingClientRect().bottom;
+        return Math.abs(bottom('.home-history') - bottom('.home-services')) <= 1;
+    }''')
+    data['queue'].update(target_count=1, ready_count=0, unconfirmed_count=0,
+                         recipients=[{'name': 'Дима', 'streak': None, 'next_send_at': until}])
+    page.evaluate('loadHomeProfile()')
+    assert rows.count() == 1
+    assert rows.locator('.home-streak').get_attribute('title') == 'Длина серии неизвестна'
+    assert rows.locator('progress').count() == 0
+    assert page.is_hidden('#queue-until')
+    page.select_option('#launch-profile', 'alpha')
+    page.wait_for_function('state.homeReadiness?.key === "alpha"')
+    assert page.is_hidden('.home-availability')
+
+
+def test_home_skips_incomplete_counts_and_keeps_real_zero(panel):
+    page, _, data = panel
+    now = int(time.time())
+    skipped = dict(code='skipped', kind='info', label='Пропущено')
+    data.update(history_revision='short', run=dict(run_id='latest', completed_at=now, outcome=skipped))
+    history = dict(profile_key='beta', runs=[
+        dict(run_id='old', at=now - 60, outcome=skipped, total=1),
+        dict(run_id='complete', at=now - 120, outcome=dict(skipped, confirmed_count=0), total=1),
+    ])
+    page.route('**/api/run-activity?*', lambda r: r.fulfill(json={'ok': True, 'data': history}))
+    page.evaluate('refresh()')
+    page.locator('#home-earlier .prior-run').first.wait_for()
+    assert page.locator('#home-earlier .run-count').all_text_contents() == ['', '0 из 1']
+    assert page.locator('.home-history .result-skipped').count() == 3
+    assert page.locator('.home-history').evaluate('''card => {
+        const layout = card.closest('.home-layout').getBoundingClientRect();
+        const services = document.querySelector('.home-services').getBoundingClientRect();
+        const history = card.getBoundingClientRect();
+        return history.width === layout.width && history.top >= services.bottom;
+    }''')
+
+
+def test_history_refresh_keeps_the_focused_run_until_new_data_arrives(panel):
+    page, _, data = panel
+    run = dict(run_id='older', at=int(time.time()), outcome=dict(code='accepted', label='Принято', kind='ok'))
+    history = dict(profile_key='beta', runs=[run])
+    page.route('**/api/run-activity?*', lambda r: r.fulfill(json={'ok': True, 'data': history}))
+    page.evaluate("d => activity.showHome('beta', d)", dict(data, history_revision='first'))
+    page.focus('#home-earlier .prior-run')
+    for revision in ('same', 'added'):
+        if revision == 'added':
+            history['runs'].insert(0, dict(run, run_id='new'))
+        assert page.evaluate("""async d => {
+            const request = activity.showHome('beta', d);
+            const pending = document.activeElement.dataset.run;
+            await request;
+            return [pending, document.activeElement.dataset.run];
+        }""", dict(data, history_revision=revision)) == ['older', 'older']
+    assert page.locator('#home-earlier .prior-run').count() == 2
+
+
+def test_home_with_a_report_and_partial_history_fits_desktop(panel):
+    page, diag, data = panel
+    now = int(time.time())
+    outcome = {'code': 'accepted', 'kind': 'ok', 'label': 'TikTok принял сообщение', 'confirmed_count': 1}
+    data.update(history_revision='partial', run={'run_id': 'current', 'completed_at': now,
+                'outcome': outcome, 'notification': {'ok': True, 'sent_count': 1}})
+    data['queue'].update(target_count=1, ready_count=0, next_send_at=now + 9600,
+                         recipients=[{'name': 'Адресат', 'next_send_at': now + 9600}])
+    diag['worker_schedule'].update(next_run_time='2099-12-01 08:04:59')
+    history = {'profile_key': 'beta', 'notice': 'Часть истории не удалось прочитать.',
+               'runs': [{'run_id': str(i), 'at': now - 60 * i, 'outcome': outcome, 'total': 1}
+                        for i in range(1, 4)]}
+    page.route('**/api/run-activity?*', lambda r: r.fulfill(json={'ok': True, 'data': history}))
+    page.evaluate('refresh()')
+    page.locator('#home-earlier .hint').wait_for()
+    assert 'Telegram' in page.inner_text('#home-notification')
+    assert page.locator('#home-earlier button').count() == 3
+    label = page.locator('#home-earlier button strong').first
+    label.hover()
+    assert label.evaluate('''el => getComputedStyle(el).textDecorationLine === "none"
+        && getComputedStyle(el, "::before").textDecorationLine === "none"
+        && getComputedStyle(el.querySelector("span")).textDecorationLine === "underline"''')
+    for width, height in ((980, 680), (875, 720), (990, 755), (1280, 745), (1280, 765), (1280, 820)):
+        page.set_viewport_size({'width': width, 'height': height})
+        assert page.locator('.home-system-summary').evaluate('el => el.getBoundingClientRect().bottom <= innerHeight')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
 
 
 def test_layout_with_long_worker_name_and_small_window(panel):

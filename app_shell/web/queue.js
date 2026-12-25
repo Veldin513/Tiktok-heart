@@ -32,10 +32,7 @@ function renderWorkerQueue(queue, stopping = false) {
   const profileItems = state.diagnostics?.profiles?.items;
   const profiles = indexBy(profileItems, "key");
   const names = distinctProfileNames([...profiles.values()]);
-  const queueName = item => {
-    const name = names.get(item.profile);
-    return name && name !== (profiles.get(item.profile)?.label || item.profile) ? name : item.label || item.profile;
-  };
+  const queueName = item => names.get(item.profile) || item.label || item.profile;
   const heldReason = (item) => {
     if (item.access_changed) return changedAccessLabel;
     if (!profileItems) return "Загрузка профилей…";
@@ -49,10 +46,9 @@ function renderWorkerQueue(queue, stopping = false) {
     return stopping ? "Остановка…" : queue.paused ? "На паузе" : "";
   };
   const dryRun = Boolean(state.diagnostics?.state?.dry_run);
-  $(".queue-help").textContent = state.modeChange ? "Перед запуском очереди обновите данные о режиме." : dryRun
-    ? "Профили проверяются по очереди. Сообщения в TikTok не отправляются."
-    : "Запуски нескольких профилей выполняются по очереди.";
-  $(".queue-help").hidden = Boolean(current || entries.length || held.length || stopping || queue.error || queue.paused);
+  const help = $(".queue-help");
+  help.hidden = Boolean((!state.modeChange && !dryRun) || current || entries.length || held.length || stopping || queue.error || queue.paused);
+  if (!help.hidden) setPlainText(".queue-help", state.modeChange ? "Обновите режим перед запуском очереди." : "При проверке сообщения не отправляются.");
   const summary = [];
   if (queue.error) summary.push(queue.error);
   else if (stopping) summary.push("Остановка ещё не завершена.");
@@ -60,7 +56,7 @@ function renderWorkerQueue(queue, stopping = false) {
     if (queue.paused && state.diagnostics?.state?.settings_recovered_at) {
       summary.push("Прежние настройки не найдены. " + recoveryHint);
     } else if (queue.paused) summary.push("Отправка на паузе. Ожидающие профили сохранены.");
-    else if (current) summary.push(`Сейчас: ${queueName(current)}.`);
+    else if (current && !entries.length && !held.length) summary.push("В работе");
     if (waitingCount) summary.push(`Ожидают запуска: ${waitingCount}.`);
     const loginCount = held.filter(item => !item.access_changed && !item.can_resume && profiles.has(item.profile)).length;
     const readyCount = held.filter(item => canResumeAfterLogin(item) && !heldReason(item)).length;
@@ -94,7 +90,10 @@ function renderWorkerQueue(queue, stopping = false) {
     const link = document.createElement("button");
     link.type = "button";
     link.className = "queue-profile-link";
-    link.textContent = text;
+    const name = document.createElement("span");
+    name.className = "queue-profile-name";
+    name.textContent = text;
+    link.append(name);
     link.disabled = !profiles.has(item.profile);
     link.dataset.queueProfile = item.profile;
     link.title = !profileItems ? "Загрузка профилей…" : link.disabled ? "Профиль недоступен" : "Показать адресатов";
@@ -111,19 +110,18 @@ function renderWorkerQueue(queue, stopping = false) {
   if (current) {
     const row = document.createElement("div");
     row.className = "worker-queue-row current";
-    const name = document.createElement("strong");
-    name.append(profileLink(current, queueName(current)));
+    const name = profileLink(current, queueName(current));
     const status = document.createElement("span");
     status.className = stopping || queue.paused ? "badge warn" : "badge ok";
     status.textContent = stopping ? "Остановка…" : queue.paused ? "На паузе" : dryRun ? "Проверка" : "Выполняется";
-    row.append(name, status);
+    name.append(status);
+    row.append(name);
     put(row, "current:" + current.profile);
   }
   for (const item of [...entries, ...held]) {
     const needsLogin = held.includes(item);
     const row = document.createElement("div");
     row.className = "worker-queue-row";
-    const title = document.createElement("span");
     const label = queueName(item);
     const actions = document.createElement("div");
     actions.className = "worker-queue-actions";
@@ -132,17 +130,16 @@ function renderWorkerQueue(queue, stopping = false) {
     const profileButton = profileLink(item, label);
     if (needsLogin || item.access_changed) {
       const stateLabel = document.createElement("span");
-      stateLabel.className = "queue-job-status";
-      stateLabel.classList.toggle("warn", Boolean(item.access_changed));
+      stateLabel.className = "queue-job-status badge " + (item.can_resume && !reason ? "info" : "warn");
       stateLabel.textContent = status;
       profileButton.append(stateLabel);
     }
     if (!needsLogin) {
       const position = document.createElement("span");
-      position.textContent = item.position + ". ";
+      position.className = "queue-position";
+      position.textContent = item.position;
       profileButton.prepend(position);
     }
-    title.append(profileButton);
     const created = new Date(Number(item.created_at) * 1000);
     if (created.getTime() > 0) {
       const time = document.createElement("time");
@@ -150,7 +147,12 @@ function renderWorkerQueue(queue, stopping = false) {
       time.textContent = "В очереди с " + created.toLocaleString("ru-RU", {
         day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"
       });
-      title.append(time);
+      profileButton.append(time);
+    } else if (!needsLogin && !item.access_changed) {
+      const waiting = document.createElement("span");
+      waiting.className = "badge info";
+      waiting.textContent = "Ожидает запуска";
+      profileButton.append(waiting);
     }
     if (needsLogin && !item.access_changed) {
       const action = document.createElement("button");
@@ -187,15 +189,15 @@ function renderWorkerQueue(queue, stopping = false) {
         await trackProfileAction("cancel_queue", item.profile, () => postJson("/api/worker-queue/cancel", {
           profile: item.profile, cancel_token: item.cancel_token,
         }));
-      } catch (error) { toast(error.message); }
+      } catch (error) { showError(error); }
       await refresh().catch(showError);
     });
     actions.append(cancel);
-    row.append(title, actions);
+    row.append(profileButton, actions);
     put(row, "pending:" + item.profile + ":" + item.cancel_token);
   }
   for (const old of previous.values()) old.remove();
-  const animate = box.offsetWidth && !document.hidden && !matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const animate = motionAllowed() && box.offsetWidth;
   for (const [index, row] of rows.entries()) {
     if (box.children[index] === row) continue;
     const changed = !row.isConnected;
@@ -223,9 +225,9 @@ function bindQueueActions() {
       button.disabled = true;
       try {
         await postJson(path, makePayload(button.dataset));
-        toast(message);
+        toast(message, "ok");
       } catch (error) {
-        toast(error.message);
+        showError(error);
       } finally {
         if (!await syncSetup()) toast("Проверьте состояние очереди после восстановления связи.");
         button.disabled = false;

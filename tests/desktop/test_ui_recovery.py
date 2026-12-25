@@ -14,7 +14,7 @@ def window(monkeypatch):
     with desktop_page() as (page, calls, diag):
         page.set_default_timeout(4000)
         page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
-        page.evaluate("state.autoRefresh = false; applyUiMode('advanced')")
+        page.evaluate("state.autoRefresh = false")
         yield page, calls, diag
 
 
@@ -178,14 +178,14 @@ def test_refresh_returns_keyboard_to_the_field_unless_user_moved(window, view, f
         assert page.locator(field).evaluate('el => [el.selectionStart, el.selectionEnd]') == [2, 5]
 
 
-@pytest.mark.parametrize(('mode', 'theme', 'width'), [
-    ('simple', 'light', 360), ('advanced', 'dark', 640),
-    ('simple', 'dark', 820), ('advanced', 'light', 1280),
+@pytest.mark.parametrize(('theme', 'width'), [
+    ('light', 360), ('dark', 640),
+    ('dark', 820), ('light', 1280),
 ])
-def test_offline_home_and_reordered_recipient_draft_recover_together(window, mode, theme, width):
+def test_offline_home_and_reordered_recipient_draft_recover_together(window, theme, width):
     page, calls, diag = window
     page.set_viewport_size({'width': width, 'height': 650})
-    page.evaluate('args => {applyUiMode(args[0]); applyTheme(args[1]);}', [mode, theme])
+    page.evaluate('theme => applyTheme(theme)', theme)
     profile = diag['profiles']['items'][0]
     profile.update(target_count=2, targets=[
         {'name': name, 'url': 'https://www.tiktok.com/@' + name, 'state': {'streak_count': 5, 'ready': True}}
@@ -238,7 +238,10 @@ def test_late_messages_cannot_reopen_a_removed_profile(window):
     page.route('**/api/profile-messages?*', lambda route: pending.append(route))
     with page.expect_request('**/api/profile-messages?*'):
         page.select_option('#message-scope', 'beta')
+    page.keyboard.press('Control+2')
+    page.keyboard.press('Control+3')
     assert editor.is_disabled()
+    assert page.input_value('#message-scope') == 'beta'
     diag['profiles']['items'] = [p for p in diag['profiles']['items'] if p['key'] != 'beta']
     diag['profiles']['total'] = 1
     page.evaluate('refresh({full:true})')
@@ -246,6 +249,7 @@ def test_late_messages_cannot_reopen_a_removed_profile(window):
         pending[0].fulfill(json={'ok': True, 'data': {
             'profile_key': 'beta', 'text': 'old beta text', 'revision': 'beta-v1', 'source': 'personal'}})
     page.evaluate('() => new Promise(requestAnimationFrame)')
+    assert len(pending) == 1
     assert editor.input_value() != 'old beta text'
     assert page.locator('#message-use-shared').is_hidden()
     assert page.locator('#message-save').is_disabled()
@@ -350,8 +354,11 @@ def test_dirty_refresh_compares_revisions_and_waits_for_explicit_choice(window, 
         assert editor.input_value() == 'New version <b>safe</b>'
         assert page.is_disabled('#message-save') and not writes
     else:
-        page.click('#message-keep-draft')
+        editor.evaluate("e => e.setSelectionRange(1, 5, 'backward')")
+        page.locator('#message-keep-draft').press('Enter')
         assert editor.input_value() == 'Local draft' and not writes
+        assert editor.evaluate('e => [e.matches(":focus"), e.selectionStart, e.selectionEnd, e.selectionDirection]') == [
+            True, 1, 5, 'backward']
         page.click('#message-save')
         page.wait_for_function("document.querySelector('#message-editor-state').textContent.startsWith('Сохранено')")
         assert len(writes) == 1
@@ -563,7 +570,9 @@ def test_queue_warning_is_visible_after_saving_and_opens_affected_profile(window
     note.wait_for(timeout=1500)
     assert 'Не удалось обновить очередь' in note.inner_text()
     page.wait_for_function("""() => {
-        const rect = document.querySelector('#message-queue-note').getBoundingClientRect();
+        const notice = document.querySelector('#message-queue-note');
+        if (notice.getAnimations().length) return false;
+        const rect = notice.getBoundingClientRect();
         const top = parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 0;
         return rect.top >= top && rect.bottom <= innerHeight;
     }""")

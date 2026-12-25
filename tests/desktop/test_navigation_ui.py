@@ -14,23 +14,24 @@ def test_compact_navigation_keeps_labels_apart_with_scrollbar(theme):
         page.evaluate('theme => applyTheme(theme)', theme)
         # Reserve the space taken by a non-overlay Windows scrollbar.
         page.add_style_tag(content='html { scrollbar-gutter: stable; }')
-        for mode in ('simple', 'advanced'):
-            page.evaluate('mode => applyUiMode(mode)', mode)
-            for width in (360, 400, 621, 640, 680, 720, 820):
-                page.set_viewport_size({'width': width, 'height': 410})
-                labels = page.locator('.nav-item:visible').evaluate_all("""buttons => buttons.map(button => {
-                    const range = document.createRange();
-                    range.selectNodeContents(button.lastChild);
-                    const {top, left, right} = range.getBoundingClientRect();
-                    return {top, left, right, name: button.innerText};
-                })""")
-                assert len(labels) == (7 if mode == 'advanced' else 6)
-                assert len({r['top'] for r in labels}) == (3 if width == 360 else 2), (width, mode)
-                for prev, current in pairwise(labels):
-                    if prev['top'] == current['top']:
-                        assert current['left'] - prev['right'] >= 16, (width, mode, prev['name'], current['name'])
-                assert page.locator('.nav').evaluate('el => el.scrollWidth <= el.clientWidth')
-                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        for width in (320, 360, 380, 400, 621, 640, 680, 720, 820):
+            page.set_viewport_size({'width': width, 'height': 410})
+            labels = page.locator('.nav-item:visible').evaluate_all("""buttons => buttons.map(button => {
+                const range = document.createRange();
+                range.selectNodeContents(button.lastChild);
+                const {top, left, right} = range.getBoundingClientRect();
+                return {top, left, right, name: button.innerText};
+            })""")
+            assert len(labels) == 7
+            assert len({r['top'] for r in labels}) == (3 if width < 400 else 2), width
+            for prev, current in pairwise(labels):
+                if prev['top'] == current['top']:
+                    assert current['left'] - prev['right'] >= 16, (width, prev['name'], current['name'])
+            assert page.locator('.nav').evaluate('el => el.scrollWidth <= el.clientWidth')
+            assert page.locator('.top-actions').evaluate(
+                "el => el.clientHeight === el.querySelector('button').offsetHeight"
+            ), width
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
 
 
 @pytest.mark.parametrize('theme', ['light', 'dark'])
@@ -39,7 +40,7 @@ def test_navigation_is_stable_at_minimum_window_width(theme):
         page.set_viewport_size({'width': 980, 'height': 680})
         page.evaluate('theme => applyTheme(theme)', theme)
         assert page.locator('#page-title').inner_text() == 'Главная'
-        page.click('#mode-toggle')
+        assert page.locator('#dry-run-button').is_visible()
         items = page.locator('.nav-item:visible')
         assert items.count() == 7
         positions = items.evaluate_all('nodes => nodes.map(n => [n.offsetLeft, n.offsetTop])')
@@ -54,7 +55,7 @@ def test_navigation_is_stable_at_minimum_window_width(theme):
         assert page.locator('.top-actions').evaluate('el => el.clientHeight === el.querySelector("button").offsetHeight')
         page.keyboard.press('Control+8')
         assert page.locator('#page-title').inner_text() == 'Журнал'
-        page.click('#mode-toggle')
+        page.click('[data-view="overview"]')
         assert page.locator('.nav-item[aria-current="page"]').inner_text() == 'Главная'
 
 
@@ -83,7 +84,7 @@ def test_refresh_shortcut_never_starts_workers_and_keeps_drafts():
 
 
 @pytest.mark.parametrize('shortcut', ['Control+8', 'Control+l'])
-def test_log_shortcuts_open_journal_from_simple_mode(shortcut):
+def test_log_shortcuts_open_journal_for_selected_profile(shortcut):
     with desktop_page() as (page, _, _):
         page.click('[data-view="browser"]')
         page.select_option('#bot-profile', 'beta')
@@ -101,12 +102,27 @@ def test_log_shortcuts_open_journal_from_simple_mode(shortcut):
             assert page.evaluate('document.activeElement.id') == 'log-search'
 
 
+def test_old_simple_preference_cannot_hide_sections_or_controls():
+    with desktop_page() as (page, calls, _):
+        page.evaluate('localStorage.setItem("tiktok-heart-ui-mode", "simple")')
+        page.reload()
+        page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
+        assert page.locator('#mode-toggle').count() == 0
+        assert page.locator('#dry-run-button').is_visible()
+        assert page.locator('[data-view="logs"]').is_visible()
+        assert page.locator('#view-overview [data-open-log-source]').is_visible()
+        page.click('[data-view="services"]')
+        assert page.locator('#service-maintenance summary').is_visible()
+        page.click('[data-view="diagnostics"]')
+        assert page.locator('#diagnostic-dependencies').is_visible()
+        assert not any(method == 'POST' for method, *_ in calls)
+
+
 def test_keyboard_navigation_is_visible_in_a_short_window():
     with desktop_page() as (page, _, _):
         page.set_viewport_size({'width': 1280, 'height': 460})
-        page.evaluate("applyUiMode('advanced')")
         page.emulate_media(reduced_motion='reduce')
-        controls = page.locator('.sidebar button:visible')
+        controls = page.locator('.sidebar :is(button, summary):visible')
         assert controls.count() == 9
         for button in controls.all():
             page.keyboard.press('Tab')
@@ -128,7 +144,7 @@ def _prepare_long_names(page, diag):
     page.set_default_timeout(4000)
     page.emulate_media(reduced_motion='reduce')
     page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
-    page.evaluate('state.autoRefresh = false; applyUiMode("advanced")')
+    page.evaluate('state.autoRefresh = false')
     name = 'Александра' + 'я' * 33
     label = 'ОсновнойПрофильБезПробелов' * 2 + ' · @friend_test · 1234567890'
     target = {'name': name, 'url': 'https://www.tiktok.com/@' + 'friend_' * 4, 'state': {'streak_count': 123, 'ready': True}}
@@ -194,18 +210,24 @@ def test_all_sections_with_keyboard_long_names_and_small_viewports(theme):
     with desktop_page() as (page, calls, diag):
         _prepare_long_names(page, diag)
         page.evaluate('theme => applyTheme(theme)', theme)
-        for width, height in [(1280, 820), (980, 680), (784, 544), (653, 453), (490, 340), (420, 600), (320, 480)]:
+        for width, height in [(1280, 820), (980, 680), (784, 544), (653, 453), (621, 530), (490, 340), (420, 600), (320, 480)]:
             page.set_viewport_size({'width': width, 'height': height})
             page.wait_for_function("""() => {
                 const nav = document.querySelector('.sidebar');
-                const sticky = nav.offsetWidth >= document.documentElement.clientWidth - 1 &&
+                const sticky = nav.offsetWidth >= nav.parentElement.clientWidth - 1 &&
                     getComputedStyle(nav).position === 'sticky';
                 return parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop)
                     === (sticky ? nav.offsetHeight : 0);
             }""")
+            bar_height = None
             for number, view in views.items():
                 page.keyboard.press(f'Control+{number}')
                 assert page.evaluate('document.activeElement.id') == 'view-' + view
+                bar = page.locator('.topbar').bounding_box()
+                if bar_height is None:
+                    bar_height = bar['height']
+                assert bar['height'] == bar_height, (width, view, bar)
+                assert page.locator('#refresh-button').bounding_box()['width'] >= 32, (width, view)
                 page.evaluate("document.querySelectorAll('.view.active details').forEach(el => el.open = true)")
                 if view == 'overview':
                     box = page.locator('#launch-selected').bounding_box()

@@ -25,7 +25,6 @@ def _open(page, source, parts):
     page.evaluate("""source => {
         Object.defineProperty(navigator, 'clipboard', {value: {writeText: async text => window.saved = text}});
         state.autoRefresh = true;
-        applyUiMode('advanced');
         activateView('logs', source);
     }""", source)
     page.wait_for_function('eventSnapshot !== null')

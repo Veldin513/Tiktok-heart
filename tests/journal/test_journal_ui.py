@@ -46,7 +46,6 @@ def test_source_can_be_changed_after_first_read_failed(journal, window):
         else:
             route.fulfill(json={'ok': True, 'data': read(query)})
     page.route('**/api/logs?*', handle)
-    page.click('#mode-toggle')
     page.click('[data-view="logs"]')
     page.click('#tab-events')
     page.locator('#logs').get_by_text('Ошибка чтения').wait_for()
@@ -76,7 +75,6 @@ def test_journal_shows_selected_profile_and_common_logs_separately(journal, wind
     (adapter.common_logs_dir / 'worker_scheduler.log').write_text('skip_cooldown', encoding='utf-8')
     page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
     page.select_option('#launch-profile', 'beta')
-    page.click('#mode-toggle')
     page.click('.home-history [data-open-log-source]')
     page.click('#log-alternate')
     page.wait_for_function("document.querySelector('#logs').innerText.includes('second beta')")
@@ -112,7 +110,6 @@ def test_events_keep_scroll_search_and_source_when_new_output_arrives(journal, w
     files = adapter.log_files('alpha')
     files['log'].write_text('\n'.join(f'[ERROR] event {i}' for i in range(130)), encoding='utf-8')
     page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
-    page.click('#mode-toggle')
     page.click('[data-view="logs"]')
     page.click('#tab-events')
     page.locator('#logs').get_by_text('[ERROR] event 129', exact=True).wait_for()
@@ -152,7 +149,6 @@ def test_stale_log_response_cannot_overwrite_new_profile(journal, window):
             request.fulfill(json={'ok': True, 'data': read(query)})
 
     page.route('**/api/logs?*', route)
-    page.click('#mode-toggle')
     page.click('[data-view="logs"]')
     page.click('#tab-events')
     page.locator('#logs').get_by_text('alpha').wait_for()
@@ -172,7 +168,6 @@ def test_first_open_from_performance_reads_only_that_source(journal, window):
     page, _, _ = window
     adapter.log_files()['app_shell_perf'].write_text('performance', encoding='utf-8')
     page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
-    page.click('#mode-toggle')
     page.click('[data-view="diagnostics"]')
     page.click('#diagnostic-technical-summary > summary')
     page.click('[data-open-log-source="app_shell_perf"]')
@@ -185,7 +180,6 @@ def test_diagnostics_opens_the_selected_profile_app_log(journal, window):
     page, _, _ = window
     adapter.log_files('beta')['log'].write_text('app beta', encoding='utf-8')
     page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
-    page.click('#mode-toggle')
     page.click('[data-view="diagnostics"]')
     page.locator('[data-check-key]').first.wait_for()
     page.evaluate("() => { state.diagnosticProfileKey = 'beta'; activateView('logs', 'log'); }")
@@ -217,7 +211,6 @@ def test_latest_run_opens_real_events_and_manual_source_stays_selected(journal, 
     diag['state']['last_run_profile'] = 'beta'
     page.evaluate('refresh()')
     page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
-    page.click('#mode-toggle')
     page.click('[data-view="logs"]')
     page.click('#tab-events')
     page.click('#log-latest')
@@ -275,7 +268,6 @@ def test_open_from_browser_preserves_its_profile(journal, window):
     page, _, _ = window
     adapter.log_files('beta')['log'].write_text('beta worker', encoding='utf-8')
     page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
-    page.click('#mode-toggle')
     page.click('[data-view="browser"]')
     page.select_option('#bot-profile', 'beta')
     page.keyboard.press('Control+8')
@@ -303,7 +295,6 @@ def test_worker_exit_refreshes_visible_log_once_without_polling(journal, window)
     page.select_option('#launch-profile', 'beta')
     diag['worker_queue']['current'] = {'profile': 'beta', 'pid': 321, 'started_at': 13.5}
     page.evaluate('refresh()')
-    page.click('#mode-toggle')
     page.click('[data-view="logs"]')
     page.click('#tab-events')
     page.click('#log-alternate')
@@ -410,7 +401,7 @@ def test_install_log_navigation_and_context(journal, window, theme, width):
     assert install == adapter.base_dir / 'logs/install.log'
     install.write_bytes(('\r\n'.join(f'Шаг {i}' for i in range(101)) + '\r\n').encode('utf-8-sig'))
     page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
-    page.evaluate('theme => { state.autoRefresh = false; applyTheme(theme); applyUiMode("advanced"); }', theme)
+    page.evaluate('theme => { state.autoRefresh = false; applyTheme(theme); }', theme)
     page.set_viewport_size({'width': width, 'height': 820})
     page.click('[data-view="logs"]')
     page.click('#tab-events')
@@ -454,7 +445,7 @@ def test_refresh_preserves_first_visible_row_even_when_page_size_stays_constant(
     log = adapter.log_files('alpha')['log']
     log.write_bytes(('\n'.join(f'[INFO] "row" {i}' for i in range(250)) + '\n').encode())
     page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
-    page.evaluate('applyUiMode("advanced");activateView("logs", "log")')
+    page.evaluate('activateView("logs", "log")')
     page.wait_for_selector('.log-line')
     page.eval_on_selector('#logs', 'el => el.scrollTop = 350')
     top = 'el => [...el.children].find(n => n.getBoundingClientRect().bottom > el.getBoundingClientRect().top + 1).textContent'
@@ -478,7 +469,7 @@ def test_repeated_events_group_without_losing_times_or_search_matches(journal, w
     log.write_text('\n'.join(f'19.12.2026 10:{stamp} [WARNING] Вход недоступен'
                              for stamp in ('00:00', '02:02', '02:03', '02:04')), encoding='utf8')
     page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
-    page.evaluate('applyUiMode("advanced");activateView("logs", "log")')
+    page.evaluate('activateView("logs", "log")')
     page.wait_for_selector('.log-repeat')
     assert page.locator('.log-line').count() == 2
     assert page.locator('.log-repeat').inner_text() == '×3'
@@ -575,7 +566,6 @@ def test_console_summary_keeps_crash_and_allows_inspecting_copies(journal, windo
     os.utime(files['worker_stdout'], (100, 100))
     files['log'].write_text(event, encoding='utf-8')
     page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
-    page.click('#mode-toggle')
     page.evaluate('activateView("logs", "worker_stdout")')
     page.locator('#logs').get_by_text('Все найденные строки', exact=False).wait_for()
     assert 'Технические подробности' in page.inner_text('#log-events h2')
@@ -596,7 +586,7 @@ def test_console_summary_keeps_crash_and_allows_inspecting_copies(journal, windo
 
 def test_journal_refresh_keeps_output_order_and_rechecks_overlapping_rows(window):
     page, _, _ = window
-    page.evaluate('state.autoRefresh = false; applyUiMode("advanced"); activateView("logs", "log")')
+    page.evaluate('state.autoRefresh = false; activateView("logs", "log")')
     page.evaluate('loadLogs()')
     page.wait_for_function('document.querySelector("#logs").clientHeight > 0')
     page.evaluate("""() => {
@@ -690,7 +680,6 @@ def test_technical_journal_can_be_chosen_before_first_attempt_and_keeps_selectio
     adapter, read = journal
     page, _, _ = window
     page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
-    page.click('#mode-toggle')
     page.click('[data-view="logs"]')
     page.click('#tab-events')
     page.select_option('#log-source', 'worker_stdout')
@@ -714,7 +703,6 @@ def test_process_file_and_converted_statistics_share_one_paused_snapshot(journal
     files = _write_isolated_worker_log(adapter, True)
     page, calls, _ = window
     page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
-    page.click('#mode-toggle')
     page.evaluate('activateView("logs", "worker_stdout")')
     page.select_option('#log-profile', 'beta')
     page.locator('#logs .log-message').get_by_text('Проверка соединения', exact=False).wait_for()
@@ -760,7 +748,6 @@ def test_check_statistics_separate_completed_chats_from_skips(journal, window, w
     write('run_finished', status='skipped', dry_run=True, reason='dry_run', duration_seconds=1.84,
           success_count=0, failed_count=0, total_targets=2, checked_count=1, skipped_count=2)
     page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
-    page.click('#mode-toggle')
     page.evaluate('activateView("logs", "worker_stdout")')
     summary = page.locator('#logs .log-totals')
     assert summary.locator('.checked').inner_text() == 'Проверено 1'

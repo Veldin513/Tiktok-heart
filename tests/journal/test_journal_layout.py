@@ -15,7 +15,7 @@ def test_keyboard_retry_keeps_focus_on_failure_and_returns_to_tab_on_success(des
             route.abort('connectionreset')
 
     page.route('**/api/journal-feed?*', serve)
-    page.evaluate('applyUiMode("advanced"); activateView("logs")')
+    page.evaluate('activateView("logs")')
     retry = page.locator('#journal-retry')
     retry.wait_for()
     retry.focus()
@@ -32,7 +32,7 @@ def test_keyboard_retry_keeps_focus_on_failure_and_returns_to_tab_on_success(des
 def test_immediate_retry_success_moves_focus_from_hidden_button_to_feed(desktop):
     page = desktop
     page.route('**/api/journal-feed?*', lambda route: route.abort('connectionreset'))
-    page.evaluate('applyUiMode("advanced"); activateView("logs")')
+    page.evaluate('activateView("logs")')
     page.locator('#journal-retry').wait_for()
     page.evaluate("""() => {
         const original = window.fetch;
@@ -60,7 +60,7 @@ def test_zoom_during_history_read_and_raw_toggle_keeps_the_same_event(desktop):
 
     page.route('**/api/logs?*', lambda route: route.fulfill(json=batch(80)))
     page.route('**/api/logs?*before=*', lambda route: pending.append(route))
-    page.evaluate('applyUiMode("advanced"); activateView("logs", "worker_stdout")')
+    page.evaluate('activateView("logs", "worker_stdout")')
     box = page.locator('#logs')
     page.wait_for_function('document.querySelector("#logs").childElementCount === 80')
     with page.expect_request('**/api/logs?*before=*'):
@@ -94,7 +94,7 @@ def test_long_run_details_remain_readable_and_focused(desktop, tab, last_filter,
     run = {
         'run_id': 'example', 'at': 1794000000, 'duration': 42, 'reason': reason, 'total': 1,
         'outcome': {'code': 'failed', 'kind': 'bad', 'label': 'Ошибка отправки', 'confirmed_count': 0},
-        'targets': [{'name': 'Получатель' * 4, 'label': 'Нет подтверждения'}],
+        'targets': [{'name': 'Получатель' * 4, 'label': 'Нет подтверждения. ' * 6}],
         'steps': [{'at': 1794000000, 'label': 'Проверка', 'target': 'Получатель', 'elapsed_ms': 1000}],
     }
     page.route('**/api/run-activity?*', lambda route: route.fulfill(json={'ok': True, 'data': {
@@ -108,26 +108,46 @@ def test_long_run_details_remain_readable_and_focused(desktop, tab, last_filter,
     row = page.locator(listing + ' summary')
     body = page.locator(listing + ' .run-body')
     row.wait_for()
-    for width in (360, 1280):
+    for width in (360, 790, 1280):
         page.set_viewport_size({'width': width, 'height': 750})
         for theme in ('light', 'dark'):
             page.evaluate('theme => applyTheme(theme)', theme)
             page.focus(last_filter)
             page.keyboard.press('Tab')
             assert row.evaluate('el => el.matches(":focus-visible")')
-            if tab == 'feed' and width == 360:
+            if tab == 'feed':
                 assert row.locator('.feed-title + small').evaluate('el => el.clientHeight < el.scrollHeight')
             page.keyboard.press('Enter')
             assert body.is_visible() and reason in body.inner_text()
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), (width, theme)
             assert body.evaluate('el => el.scrollWidth <= el.clientWidth')
-            if width == 360:
-                assert body.locator('.run-target').evaluate("""el =>
-                    el.lastElementChild.getBoundingClientRect().top >= el.firstElementChild.getBoundingClientRect().bottom
-                """)
+            assert body.locator('.run-target').evaluate("""el =>
+                el.lastElementChild.getBoundingClientRect().top >= el.firstElementChild.getBoundingClientRect().bottom
+            """)
             run['duration'] += 1
             page.evaluate('loadLogs()')
             assert f"{run['duration']} с" in body.inner_text()
             assert row.evaluate('el => el.matches(":focus-visible")')
             page.keyboard.press('Space')
             assert body.is_hidden()
+
+
+@pytest.mark.parametrize('tab', ['feed', 'runs'])
+def test_new_runs_keep_open_row_in_place(desktop, tab):
+    page = desktop
+    runs = [{'run_id': str(i), 'at': 1794000000 - i, 'duration': 42, 'total': 1,
+             'outcome': {'code': 'failed', 'kind': 'bad', 'label': 'Ошибка отправки', 'confirmed_count': 0}}
+            for i in range(32)]
+    page.route('**/api/run-activity?*', lambda r: r.fulfill(json={'ok': True, 'data': {
+        'profile_key': 'alpha', 'runs': runs}}))
+    page.route('**/api/journal-feed?*', lambda r: r.fulfill(json={'ok': True, 'data': {
+        'entries': [{'profile_key': 'alpha', 'at': run['at'], 'run': run} for run in runs]}}))
+    page.evaluate('tab => activateView("logs", tab === "runs" ? "runs" : null)', tab)
+    row = page.locator('#view-logs article:visible details summary').nth(15)
+    row.press('Space')
+    row.evaluate('el => el.scrollIntoView({block:"center", behavior:"instant"})')
+    top = row.bounding_box()['y']
+    runs[:0] = [dict(runs[0], run_id=f'new-{i}') for i in range(6)]
+    page.evaluate('loadLogs()')
+    focused = page.locator('#view-logs details[open] summary:focus')
+    assert abs(focused.bounding_box()['y'] - top) < 2

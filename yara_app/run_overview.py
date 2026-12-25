@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import re
+from codecs import BOM_UTF8
 from typing import Any
 
 from yara_app.fileio import file_lock
@@ -57,6 +58,7 @@ class RunOverview:
                     'unconfirmed': bool(target_state.get('delivery_unconfirmed')),
                     'next_send_at': target_state.get('next_send_at'),
                     'streak': target_state.get('streak_count'),
+                    'cooldown_progress_percent': target_state.get('cooldown_progress_percent'),
                 })
             if target_state.get("ready"):
                 ready_count += 1
@@ -346,11 +348,14 @@ class RunOverview:
         if not raw and not truncated:
             return {'items': [], 'status': 'empty', 'message': 'Отправок пока нет.'}
         damaged = 0
-        # JSON strings can themselves contain Unicode line separators.
-        for line in reversed(raw.decode("utf-8-sig", errors="replace").removesuffix('\n').split('\n')):
+        # Split bytes so CR/LF delimit records but Unicode separators inside JSON survive.
+        for line in reversed(raw.splitlines()):
+            line = line.removeprefix(BOM_UTF8)
+            if not line.strip(b' \t'):
+                continue
             try:
-                payload = json.loads(line)
-            except Exception:
+                payload = json.loads(line.decode('utf-8'))
+            except (ValueError, RecursionError):
                 damaged += 1
                 continue
             if isinstance(payload, dict) and payload.get('profile_name', profile) == profile:

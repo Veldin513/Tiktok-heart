@@ -855,6 +855,43 @@ def test_dry_run_is_named_in_control_and_personal_profile(bot, monkeypatch):
         assert any('Остановить проверку' in b['text'] for b in buttons(bot))
 
 
+def test_archived_profile_keeps_owner_and_name_but_invalidates_buttons(bot, monkeypatch):
+    adapter = bot.adapter
+    setup = TelegramSetup(adapter)
+    monkeypatch.setattr(adapter, 'get_telegram_bot_status', lambda: WorkerStatus(False, None))
+    monkeypatch.setattr(adapter, 'profile_login_confirmed', lambda _key: True)
+    monkeypatch.setattr(adapter, 'start_profile_worker', lambda *a, **kw: pytest.fail('stale button'))
+    key = add_recipient(bot, 200, 'example')
+
+    def revision(profile):
+        return adapter.profile_edit_revision(key, profile.raw['source'])
+
+    original = next(p for p in adapter.get_profiles() if p.key == key)
+    renamed = adapter.rename_profile(key, 'Рабочий', revision(original))
+    command = start_data(bot, 200, key)
+    archived = adapter.archive_profile(key, revision(renamed))
+    before = adapter.profiles_path.read_bytes()
+    owners = bot.settings.profile_owners
+    visible = {k: ids for k, ids in owners.items() if k != key}
+    assert setup.save({'profile_owners': visible})['profile_owners'] == owners
+    assert setup.save({'profile_owners': owners})['profile_owners'] == owners
+    with pytest.raises(ValueError):
+        setup.save({'profile_owners': {**owners, key: [300]}})
+    bot.process_update(message(200, '/start', 'new_name'))
+    assert 'администратору' in bot.api.messages[-1][1]
+    assert not bot._login_allowed(200, key)
+    bot.process_update(callback(200, command))
+    assert adapter.profiles_path.read_bytes() == before
+
+    adapter.restore_profile(key, revision(archived))
+    bot.process_update(message(200, '/start', 'new_name'))
+    assert owned_key(bot, 200) == key and bot._login_allowed(200, key)
+    assert next(p.label for p in adapter.get_profiles() if p.key == key) == 'Рабочий'
+    bot.process_update(callback(200, command))
+    assert 'устарела' in bot.api.messages[-1][1]
+    assert start_data(bot, 200, key) != command
+
+
 def test_stale_personal_start_after_logout_is_rejected(bot, monkeypatch):
     key = add_recipient(bot, 200, 'recipient')
     monkeypatch.setattr(bot.adapter, 'profile_login_confirmed', lambda _key: True)

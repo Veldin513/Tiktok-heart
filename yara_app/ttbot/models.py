@@ -24,6 +24,8 @@ from yara_app.config import (
 from yara_app.fileio import atomic_write_text, file_lock, missing_file, read_json, read_text
 from yara_app.profile_settings import (
     effective_messages,
+    first_profile_key,
+    is_archived,
     legacy_profile_mapping,
     profile_handle,
     profile_record,
@@ -400,8 +402,10 @@ class ControlStore:
                 atomic_write_text(PROFILES_FILE, json.dumps(DEFAULT_PROFILES, ensure_ascii=False, indent=2))
         with file_lock(CONTROL_STATE_FILE):
             if missing_file(CONTROL_STATE_FILE):
-                state = ControlState(DEFAULT_PROFILE_NAME, DEFAULT_COOLDOWN_HOURS, False, False, False).to_dict()
-                state.update(recovery_defaults(read_json(PROFILES_FILE)))
+                profiles = read_json(PROFILES_FILE)
+                key = first_profile_key(profiles, DEFAULT_PROFILE_NAME)
+                state = ControlState(key, DEFAULT_COOLDOWN_HOURS, False, False, False).to_dict()
+                state.update(recovery_defaults(profiles))
                 atomic_write_text(CONTROL_STATE_FILE, json.dumps(state, ensure_ascii=False, indent=2))
         with file_lock(MESSAGE_POOL_FILE):
             if missing_file(MESSAGE_POOL_FILE):
@@ -415,6 +419,8 @@ class ControlStore:
             raise ValueError('Профили должны быть объектом с именами профилей.')
         result = {}
         for key, value in raw.items():
+            if is_archived(value):
+                continue
             if isinstance(value, dict) and not value.get('enabled', True):
                 result[key] = []
                 continue

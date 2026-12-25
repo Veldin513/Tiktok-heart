@@ -16,6 +16,11 @@ def test_browser_shows_login_state_without_expanding_technical_data():
         assert page.locator('#dedicated-login-verify').is_visible()
         assert page.locator('#dedicated-login-cancel').is_visible()
         assert page.locator('#browser-kv').is_hidden()
+        page.evaluate("renderBrowser({profile_key:'alpha', backup_count:2})")
+        assert page.is_enabled('#prune-backups-button')
+        page.evaluate('renderBrowser({}, {loading:true})')
+        assert 'alpha' in page.locator('#browser-kv').text_content()
+        assert page.is_disabled('#prune-backups-button')
         page.evaluate('renderBrowser({default_profile_exists:true, cookies_exists:true, session_validation:{valid:true}})')
         assert badge.inner_text() == 'Вход проверен ранее'
         assert page.locator('#dedicated-login-actions').is_hidden()

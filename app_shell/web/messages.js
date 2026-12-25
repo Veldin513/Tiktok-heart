@@ -51,27 +51,44 @@ function messageStatsFromText(raw) {
   };
 }
 
-function renderMessagesStats(stats = {}) {
+function renderMessagesStats(stats) {
+  const available = Boolean(stats);
+  stats ??= {};
+  const duplicates = stats.duplicates ?? stats.duplicate_count ?? 0;
+  const blank = stats.blank_lines ?? 0;
   const rows = [
     ["Уникальных", stats.unique_count ?? stats.count ?? 0],
-    ["Строк", stats.raw_lines ?? 0],
-    ["Дублей", stats.duplicates ?? stats.duplicate_count ?? 0],
-    ["Пустых", stats.blank_lines ?? 0],
-    ["Комментариев", stats.comment_lines ?? 0],
-    ["Средняя длина", stats.avg_length ?? 0],
+    ["Всего строк", stats.raw_lines ?? 0],
+    ["Повторы", duplicates, duplicates > 0],
+    ["Пустые строки", blank, blank > 0],
+    ["Комментарии", stats.comment_lines ?? 0],
+    ["Средняя длина", (stats.avg_length ?? 0) + " симв."],
   ];
   const statsBox = $("#message-stats");
   if (statsBox) {
-    statsBox.innerHTML = rows.map(([label, value]) => (
-      `<div class="stat-card"><div class="stat-value">${escapeHtml(value)}</div><div class="stat-label">${escapeHtml(label)}</div></div>`
-    )).join("");
+    updateMarkup(statsBox, rows.map(([label, value, removable]) => (
+      `<div class="stat-card${removable ? " removable" : ""}"><div class="stat-value">${available ? escapeHtml(value) : "—"}</div><div class="stat-label">${escapeHtml(label)}</div></div>`
+    )).join(""));
   }
 
   const sampleBox = $("#message-sample");
   if (!sampleBox) return;
   const sample = Array.isArray(stats.sample) ? stats.sample : [];
-  const visible = sample.length ? sample : ["В наборе пока нет сообщений"];
-  sampleBox.innerHTML = visible.map((item) => `<div class="list-item">${escapeHtml(item)}</div>`).join("");
+  const total = stats.unique_count ?? stats.count;
+  setPlainText("#message-sample-count", sample.length && sample.length < total ? sample.length + " из " + total : "");
+  // Keep the existing bubbles in place when only one line changes.
+  const rowsToShow = sample.length ? sample : [
+    available ? "Здесь появятся первые сообщения из набора." : "Нет данных для предпросмотра.",
+  ];
+  const rowClass = sample.length ? "list-item" : "hint";
+  const bubbles = sampleBox.children;
+  if (bubbles[0]?.className !== rowClass) sampleBox.replaceChildren();
+  while (bubbles.length > rowsToShow.length) sampleBox.lastElementChild.remove();
+  rowsToShow.forEach((value, index) => {
+    const bubble = bubbles[index] || sampleBox.appendChild(document.createElement("div"));
+    if (bubble.className !== rowClass) bubble.className = rowClass;
+    if (bubble.textContent !== value) bubble.textContent = value;
+  });
 }
 
 function renderMessageProfiles(profiles, names) {
@@ -85,6 +102,7 @@ function renderMessageProfiles(profiles, names) {
     detachMessageProfile();
   }
   messages.value = state.messageScope;
+  messages.title = messages.selectedOptions[0]?.text || "";
 }
 
 async function selectMessageScope(scope) {
@@ -113,6 +131,7 @@ async function selectMessageScope(scope) {
     state.messageRevision = null;
   }
   selector.value = scope;
+  selector.title = selector.selectedOptions[0]?.text || "";
   renderMessageNextStep();
   return true;
 }
@@ -135,14 +154,14 @@ function renderMessageNextStep(busy = $("#message-scope").disabled, diag = state
   setPlainText("#message-next-hint", reason || (offer
     ? "Проверка без отправки действует для всех профилей. Запуск — отдельно на главной."
     : dryRun ? "Включена проверка без отправки. Запустите её на главной, когда будете готовы."
-    : "На главной можно проверить режим и запустить выбранный профиль."));
+    : "Перед запуском проверьте режим отправки."));
   setPlainText("#message-to-home", !reason && dryRun ? "К проверке на главной →" : "На главную →");
 }
 
 function clearMessageComparison() {
   state.messageUnconfirmed = null;
   state.messageComparison = null;
-  $("#message-editor-label").textContent = "Текст сообщений";
+  setPlainText("#message-editor-label", "Текст сообщений");
   $("#message-comparison").hidden = true;
   $("#message-stored").value = "";
   $("#message-compare").hidden = true;
@@ -157,6 +176,9 @@ function setMessageControls(busy) {
   // Keep a detached draft selectable for copying, never for saving to a different profile.
   const editor = $("#message-editor");
   const detached = state.messageDirty && !state.messageLoaded;
+  setPlainText("#message-stats-title", state.messageDirty && !detached ? "Состав черновика" : "Состав набора");
+  $("#message-editor-state").dataset.state = busy ? "busy" : !state.messageLoaded ? "unavailable"
+    : state.messageDirty || state.messageUnconfirmed ? "draft" : "ready";
   editor.readOnly = state.updateEditingLocked || detached;
   if (detached && !busy) editor.disabled = false;
   const comparing = Boolean(state.messageComparison || state.messageUnconfirmed);
@@ -169,6 +191,7 @@ function detachMessageProfile() {
   $("#message-queue-note").hidden = true;
   clearMessageComparison();
   ++state.messageRequest;
+  state.loadingMessageScope = null;
   state.messageLoaded = false;
   state.messageRevision = null;
   state.messageOriginal = "";
@@ -188,16 +211,20 @@ function fetchMessageSnapshot(scope) {
 }
 
 async function loadMessages({force = false} = {}) {
-  if (state.messageDirty || $("#message-scope").disabled || (state.messageLoaded && !force)) return;
+  const scope = state.messageScope;
+  if (state.messageDirty || $("#message-scope").disabled) return;
+  if (!force && (state.messageLoaded || state.loadingMessageScope === scope)) return;
   if ($("#message-scope").selectedOptions[0]?.disabled) return;
   state.messageLoaded = false;
   $("#message-queue-note").hidden = true;
-  const scope = state.messageScope;
+  state.loadingMessageScope = scope;
   const request = ++state.messageRequest;
   clearMessageComparison();
   setMessageControls(false);
   $("#message-editor").value = "";
-  $("#message-editor-state").textContent = "Загрузка…";
+  const status = $("#message-editor-state");
+  status.dataset.state = "loading";
+  status.textContent = "Загрузка…";
   $("#message-source-hint").textContent = "";
   $("#message-source-type").hidden = true;
   $("#message-use-shared").hidden = true;
@@ -210,8 +237,11 @@ async function loadMessages({force = false} = {}) {
     setMessageControls(false);
   } catch (error) {
     if (request !== state.messageRequest || scope !== state.messageScope) return;
-    $("#message-editor-state").textContent = "Не удалось загрузить текст. Нажмите «Обновить».";
+    status.dataset.state = "unavailable";
+    status.textContent = "Не удалось загрузить текст. Нажмите «Обновить».";
     throw error;
+  } finally {
+    if (request === state.messageRequest) state.loadingMessageScope = null;
   }
 }
 
@@ -220,14 +250,15 @@ function isMessageSnapshot(data, scope) {
     (data.profile_key || "") === scope && (!scope || ["shared", "personal"].includes(data.source));
 }
 
-function displayMessages(data) {
+function displayMessages(data, {keepDraft = false} = {}) {
   const scope = state.messageScope;
   if (!isMessageSnapshot(data, scope)) {
     throw new Error("Не удалось подтвердить набор сообщений. Обновите список профилей.");
   }
   clearMessageComparison();
-  $("#message-editor").value = data.text;
-  state.messageOriginal = $("#message-editor").value;
+  // Don't replace a retained draft: the textarea owns its selection, scroll and undo stack.
+  state.messageOriginal = data.text.replace(/\r\n?/g, "\n");
+  if (!keepDraft) $("#message-editor").value = state.messageOriginal;
   const sourceBadge = $("#message-source-type");
   sourceBadge.hidden = !scope;
   sourceBadge.textContent = data.source === "personal" ? "Личный" : "Общий";
@@ -237,11 +268,15 @@ function displayMessages(data) {
   state.messageRevision = data.revision;
   const stats = data.stats?.count != null ? data.stats : messageStatsFromText(data.text);
   state.messageHasText = stats.count > 0;
-  renderMessagesStats(stats);
+  if (!keepDraft) {
+    // Keep the editor height stable while typing, even when the preview grows.
+    $("#message-editor").classList.toggle("short-pool", !scope && (stats.raw_lines ?? stats.count) < 8);
+    renderMessagesStats(stats);
+  }
   $("#message-source-hint").textContent = scope
-    ? (data.source === "personal" ? "У этого профиля свой текст. Остальные профили не изменятся."
-       : "Пока используется общий набор. Сохраните здесь свой текст для этого профиля.")
-    : "Этот набор используют все профили без своего текста.";
+    ? (data.source === "personal" ? "Изменения затронут только этот профиль."
+       : "При сохранении у профиля появится личный набор.")
+    : "Для всех профилей без личного набора.";
   $("#message-editor-state").textContent = "Загружено";
 }
 
@@ -278,10 +313,7 @@ function bindMessageEditor() {
   });
   $("#message-use-shared").addEventListener("click", () => refreshEditor(restoreSharedMessages));
 
-  $("#message-open-queue").addEventListener("click", async () => {
-    await openHomeDestination("queue", state.messageScope);
-    $("#worker-queue-status").focus({preventScroll: true});
-  });
+  $("#message-open-queue").addEventListener("click", () => openHomeDestination("queue", state.messageScope));
 
   function waitingInEditor() {
     // A fast local reply can precede Chromium blurring the disabled control.
@@ -379,9 +411,9 @@ function bindMessageEditor() {
     }
     setMessageControls($("#message-scope").disabled);
     if (!state.messageDirty && !state.messageUnconfirmed) $("#message-compare").hidden = true;
-    $("#message-editor-state").textContent = state.messageUnconfirmed ? "Сверьте текст перед повторным сохранением."
+    setPlainText("#message-editor-state", state.messageUnconfirmed ? "Сверьте текст перед повторным сохранением."
       : state.messageComparison ? "Сравните два варианта"
-      : state.messageDirty ? "Есть несохранённые изменения" : "Без изменений";
+      : state.messageDirty ? "Черновик не сохранён" : "Без изменений");
     renderMessagesStats(messageStatsFromText(editor.value));
   }
   editor.addEventListener("input", updateMessageDraft);
@@ -449,9 +481,7 @@ function bindMessageEditor() {
   $("#message-keep-draft").addEventListener("click", () => {
     const data = state.messageComparison;
     if (!data) return;
-    const draft = editor.value;
-    displayMessages(data);
-    editor.value = draft;
+    displayMessages(data, {keepDraft: true});
     updateMessageDraft();
     if (state.messageDirty) {
       $("#message-editor-state").textContent = "Черновик оставлен. Нажмите «Сохранить», чтобы заменить текст.";
@@ -488,7 +518,7 @@ function bindMessageEditor() {
       }
       clearMessageComparison();
       showMessageResult("Сохранено", result);
-      if (!result.queue_update_failed && !result.cancelled_jobs) toast("Сообщения сохранены");
+      if (!result.queue_update_failed && !result.cancelled_jobs) toast("Сообщения сохранены", "ok");
       refresh().catch(showError);
     } catch (error) {
       if (request !== state.messageRequest) return;
@@ -501,22 +531,28 @@ function bindMessageEditor() {
   }
 
   $("#message-normalize").addEventListener("click", () => {
-    editor.value = parseMessageLines(editor.value, {keepComments: true}).values.join("\n");
+    const {values, duplicates, blankLines} = parseMessageLines(editor.value, {keepComments: true});
+    const normalized = values.join("\n");
+    if (normalized === editor.value) return toast("Повторов и пустых строк нет.");
+    editor.value = normalized;
     updateMessageDraft();
-    if (state.messageDirty && !state.messageComparison && !state.messageUnconfirmed) $("#message-editor-state").textContent = "Повторы и пустые строки убраны. Нажмите «Сохранить».";
+    if (duplicates + blankLines && state.messageDirty && !state.messageComparison && !state.messageUnconfirmed) {
+      $("#message-editor-state").textContent = `Убрано ${duplicates + blankLines} стр. · Не сохранено`;
+    }
   });
 
-  $("#message-backup").addEventListener("click", async () => {
+  $("#message-backup").addEventListener("click", () => refreshEditor(backupMessages));
+  async function backupMessages() {
     setMessageControls(true);
     try {
       await postJson("/api/message-pool/backup", { text: editor.value });
-      toast("Копия списка сообщений создана");
+      toast("Копия списка сообщений создана", "ok");
     } catch (error) {
-      toast(error.message);
+      showError(error);
     } finally {
       setMessageControls(false);
     }
-  });
+  }
 
   return () => refreshEditor(state.messageDirty || state.messageUnconfirmed
     ? compareMessageDraft : () => loadMessages({force: true}));

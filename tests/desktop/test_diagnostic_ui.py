@@ -13,7 +13,7 @@ def test_previous_attempt_is_visible_after_current_blockers_without_replaying_ol
                   'checks': [{'key': 'delivery', 'status': 'info', 'outcome': 'partial',
                               'action': 'logs', 'state': 'Отправлено не всё', 'details': 'TikTok принял: 1 из 2.',
                               'notification': 'Отчёты Telegram · доставлено 1 из 3.'},
-                             {'key': 'queue', 'status': 'warning', 'state': 'Заявка устарела',
+                             {'key': 'queue', 'status': 'warning', 'state': 'Заявка устарела', 'details': 'Заявка устарела',
                               'action': 'profiles', 'blocking': True}]}
         page.route('**/api/checks?**', lambda route: route.fulfill(json={'ok': True, 'data': report}))
         page.click('#open-checks')
@@ -21,6 +21,9 @@ def test_previous_attempt_is_visible_after_current_blockers_without_replaying_ol
         attempt.wait_for(timeout=4000)
         assert page.locator('[data-check-group]').evaluate_all(
             'els => els.map(el => el.dataset.checkGroup)') == ['blocked', 'attempt']
+        assert page.inner_text('#check-blockers') == '1'
+        assert page.inner_text('[data-check-key="queue"]').count('Заявка устарела') == 1
+        assert page.inner_text('#check-issues') == '0'
         assert '1 из 2' in attempt.inner_text() and '1 из 3' in attempt.inner_text()
         assert attempt.locator('[data-check-action="logs"]').is_visible()
         page.evaluate('report => renderAppChecks(report, true)', report)
@@ -30,7 +33,7 @@ def test_previous_attempt_is_visible_after_current_blockers_without_replaying_ol
 
 def test_normal_pause_does_not_hide_real_warnings_or_linger_after_refresh():
     with desktop_page() as (page, _, diag):
-        report = {'profile_key': 'alpha', 'profiles': diag['profiles']['items'], 'status': 'ok',
+        report = {'profile_key': 'alpha', 'profiles': diag['profiles']['items'], 'status': 'ok', 'kind': 'preview',
                   'checks': [{'key': 'timing', 'reason': 'cooldown', 'status': 'info',
                               'next_send_at_text': '13.12.2026 02:06'},
                              {'key': 'settings', 'status': 'ok', 'state': 'Настройки прочитаны'}]}
@@ -42,9 +45,16 @@ def test_normal_pause_does_not_hide_real_warnings_or_linger_after_refresh():
         assert not page.locator('[data-check-key="timing"]').count()
         attention = page.locator('[data-check-group="attention"]')
         assert not attention.count()
+        assert page.inner_text('#check-passed') == '1'
+        assert page.inner_text('#check-issues') == '0'
+        settings = page.locator('[data-check-key="settings"] summary')
+        settings.press('Space')
         report['checks'].append({'key': 'schedule', 'status': 'warning', 'state': 'Проверьте автоматику'})
-        page.evaluate('report => renderAppChecks(report)', report)
+        settings.press('F5')
+        attention.wait_for()
+        assert settings.evaluate('el => el.matches(":focus") && el.parentElement.open')
         assert pause.is_visible() and 'Проверьте автоматику' in attention.inner_text()
+        assert page.inner_text('#check-issues') == '1'
         report['checks'].pop(0)
         report.update(summary='Самотест запуска не пройден. Истекло время ожидания.',
                       self_test={'ok': False, 'details': 'Истекло время ожидания.'})

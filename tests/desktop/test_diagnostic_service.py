@@ -430,7 +430,7 @@ def test_diagnostic_page_runs_checks_and_self_test_and_opens_history(diagnostic_
                 assert DiagnosticService(adapter).history()[0]['self_test']['ok']
                 page.locator('#diagnostic-history [data-check-history]').first.click()
                 page.locator('#diagnostic-summary').get_by_text('Сохранённая проверка.', exact=False).wait_for()
-                assert page.locator('html').get_attribute('data-ui-mode') == 'simple'
+                assert page.locator('#diagnostic-dependencies').is_visible()
                 assert page.locator('.health-score').count() == 0
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
                 assert not errors

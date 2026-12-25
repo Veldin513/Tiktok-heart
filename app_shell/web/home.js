@@ -2,17 +2,12 @@
 
 // Главная страница. Подключение обработчиков и запуск часов остаются в app.js.
 
-function setHomeStatus(selector, label, tone = "") {
-  setText(selector, label);
-  $(selector).closest(".home-system-item").dataset.state = tone;
-}
-
-function renderHomeEnvironment(app, dependencies) {
-  setText("#home-version", app.version ? `v${app.version}` : "");
+function renderHomeEnvironment(dependencies) {
   const required = (dependencies?.modules || []).filter(item => item.required);
-  if (!required.length) setHomeStatus("#home-environment", "Проверить приложение");
-  else if (required.every(item => item.installed)) setHomeStatus("#home-environment", "Компоненты найдены", "ok");
-  else setHomeStatus("#home-environment", "Не хватает компонентов", "warn");
+  const missing = required.some(item => !item.installed);
+  $("#open-checks").dataset.state = missing ? "warn" : required.length ? "ok" : "";
+  setText("#home-environment", missing ? "Не хватает компонентов"
+    : required.length ? "Компоненты найдены" : "Проверить приложение");
 }
 
 function renderHomeReadinessLabel() {
@@ -22,7 +17,7 @@ function renderHomeReadinessLabel() {
   const ready = selected && selected.key === state.launchProfileKey;
   const badge = $("#home-readiness");
   badge.className = "visually-hidden";
-  badge.textContent = ready ? selected.label : "Проверяем профиль…";
+  setPlainText("#home-readiness", ready ? selected.label : "Проверяем профиль…");
 }
 
 function renderProfileSelectors(diag) {
@@ -47,6 +42,7 @@ function renderProfileSelectors(diag) {
   $(".home-stop").classList.toggle("has-queue", Boolean(diag.worker_queue?.waiting?.length || diag.worker_queue?.awaiting_login?.length));
   $(".home-picker").hidden = !profiles.length;
   setText("#home-profile-count", `Профилей: ${diag.profiles?.total ?? profiles.length}`);
+  renderQueueStatus(diag);
   if (!profiles.length) {
     ++state.homeRequest;
     state.launchProfileKey = null;
@@ -55,10 +51,12 @@ function renderProfileSelectors(diag) {
     showHomeAction("create", "Создать профиль");
     setPlainText("#launch-readiness", "");
     setPlainText("#home-last-result", "Запусков пока нет");
+    $("#home-last-result").className = "no-runs";
     renderHomeReadinessLabel();
     renderHomeQueue();
     setPlainText("#home-schedule-profile", "Профиль не выбран");
-    setPlainText("#home-queue-status", "");
+    $("#home-schedule-profile").removeAttribute("title");
+    renderHomeWorkerState(diag);
     return;
   }
   const active = profiles.find(p => p.key === diag.state?.active_profile);
@@ -69,7 +67,28 @@ function renderProfileSelectors(diag) {
   launch.value = state.launchProfileKey;
   const scheduled = active || profiles.find(p => p.active);
   launch.title = launch.selectedOptions[0]?.text || "";
-  setText("#home-schedule-profile", scheduled ? "Профиль · " + launch.options[profiles.indexOf(scheduled)].text : "Профиль не выбран");
+  const scheduledName = scheduled ? launch.options[profiles.indexOf(scheduled)].text : "Профиль не выбран";
+  setText("#home-schedule-profile", scheduledName);
+  $("#home-schedule-profile").title = scheduledName;
+}
+
+// «Остановить всё» относится к работающему процессу, даже если выбран другой профиль.
+function renderHomeWorkerState(diag, runningProfile = "", dryRun = diag.state?.dry_run) {
+  const queue = diag.worker_queue || {};
+  const active = Boolean(runningProfile || queue.current || diag.worker?.running);
+  const name = runningProfile || queue.current?.label || queue.current?.profile;
+  const suffix = name ? ` · ${name}` : "";
+  $("#home-current-state").title = name || "";
+  $("#home-current-state").dataset.running = String(active);
+  setPlainText("#home-current-state", diag.state?.stop_requested ? `Останавливаем работу${suffix}`
+    : active ? (dryRun ? "Идёт проверка" : "Идёт отправка") + suffix
+    : queue.error ? "Состояние очереди неизвестно"
+    : diag.state?.paused || queue.paused ? "Новые запуски на паузе"
+    : "Сейчас отправка не выполняется.");
+  return active;
+}
+
+function renderQueueStatus(diag) {
   const queue = diag.worker_queue || {};
   const {waitingCount, changed, needsLogin, resumable} = queueCounts(queue);
   const counts = [
@@ -95,11 +114,13 @@ function clearHomeProfile(error = "") {
   const launch = $("#launch-selected");
   launch.disabled = true;
   launch.removeAttribute("aria-busy");
+  launch.classList.remove("is-running");
   $("#home-editors").hidden = true;
   setPlainText("#home-targets-info", "");
   setPlainText("#home-messages-info", "");
   showHomeAction(error ? "retry" : null, "Повторить");
   delete $("#home-current-state").dataset.running;
+  $("#home-current-state").removeAttribute("title");
   launch.textContent = "Запустить";
   delete launch.dataset.launchRevision;
   setPlainText("#launch-readiness", error || "Загрузка…");
@@ -121,7 +142,7 @@ function notificationSummary(report) {
   return text;
 }
 
-function showHomeAction(action, caption) {
+function showHomeAction(action, caption, setup = action === "create") {
   const shortcut = $("#home-next-step");
   const replaceLaunch = Boolean(action && caption);
   shortcut.hidden = !replaceLaunch;
@@ -129,6 +150,12 @@ function showHomeAction(action, caption) {
   shortcut.dataset.destination = replaceLaunch ? action : "";
   shortcut.textContent = replaceLaunch ? caption : "";
   $("#launch-selected").hidden = replaceLaunch;
+  const current = $(".home-steps [aria-current]");
+  const next = setup ? $(`.home-steps [data-step="${action}"]`) : null;
+  if (current !== next) {
+    current?.removeAttribute("aria-current");
+    next?.setAttribute("aria-current", "step");
+  }
 }
 
 function renderHomeEditors(data) {
@@ -136,6 +163,7 @@ function renderHomeEditors(data) {
   const messages = data.message_summary;
   const total = Number(queue.target_count ?? data.targets?.length ?? 0);
   const targets = queue.duplicate_targets ? "Есть повторы" : !total ? "Пока нет"
+    : queue.cooldown_count === total && !queue.ready_count ? `На паузе · ${total}`
     : state.homeReadiness?.kind === "ok" ? `Готовы · ${queue.ready_count || 0} из ${total}` : `Всего · ${total}`;
   setPlainText("#home-targets-info", targets);
   setPlainText("#home-messages-info", !messages ? "Открыть редактор" : messages.error ? "Проверить набор"
@@ -183,13 +211,17 @@ function renderHomeReadiness(data, { queue, paused, stopping, dryRun, waiting, h
   }
   const enqueue = Boolean(queue.current || queue.waiting?.length || state.diagnostics?.worker?.running);
   const addTarget = data.enabled !== false && data.queue?.target_count === 0;
-  state.homeReadiness = { key, kind, label, action, dryRun, enqueue, addTarget, waiting: Boolean(waiting),
+  const setup = data.history_revision === "empty" && !data.run?.run_id && !held
+    && !data.queue?.duplicate_targets && !data.queue?.unconfirmed_count
+    && (action === "browser" || (action === "profiles" && addTarget)
+      || (action === "messages" && !data.message_summary?.error));
+  state.homeReadiness = { key, kind, label, action, dryRun, enqueue, addTarget, setup, waiting: Boolean(waiting),
     position: waiting?.position, running: data.worker_running, accessChanged: (waiting || held)?.access_changed };
   renderHomeReadinessLabel();
   setPlainText("#launch-readiness", hint);
   const caption = { browser: "Войти в TikTok", profiles: addTarget ? "Добавить адресата" : "Открыть профиль",
     messages: "К сообщениям", queue: "К очереди", diagnostics: "Диагностика" }[action];
-  showHomeAction(action, caption);
+  showHomeAction(action, caption, setup);
   renderHomeEditors(data);
 }
 
@@ -213,17 +245,9 @@ async function openHomeDestination(destination, key = state.launchProfileKey) {
     return;
   }
   if (destination === "browser") return openBrowserProfile(key);
-  state.selectedProfileKey = key;
-  activateView("profiles");
-  renderProfiles(state.diagnostics || {});
-  if (destination === "targets" || (destination === "profiles" && state.homeQueue?.target_count === 0)) {
-    $("#profile-targets").scrollIntoView({block: "nearest"});
-    if (state.homeQueue?.target_count === 0) focusSetupForm($("#add-target-form"));
-  } else if (destination === "profiles") {
-    $("#profiles-list .selected")?.scrollIntoView({ block: "nearest" });
-  } else {
-    $(".profile-queue-panel").scrollIntoView({ block: "nearest" });
-  }
+  const addTarget = (destination === "targets" || destination === "profiles") && state.homeQueue?.target_count === 0;
+  openProfileLists(key, addTarget ? "targets" : destination);
+  if (addTarget) focusSetupForm($("#add-target-form"));
 }
 
 function markPendingLaunch(button) {
@@ -264,17 +288,22 @@ async function loadHomeProfile() {
     const waiting = (queue.waiting || []).find(p => p.profile === key);
     const held = (queue.awaiting_login || []).find(p => p.profile === key);
     const running = Boolean(data.worker_running || queue.current?.profile === key);
-    const workerActive = Boolean(running || queue.current || state.diagnostics?.worker?.running);
+    const activeName = running ? $("#launch-profile").title || data.label || key : "";
+    const workerActive = renderHomeWorkerState(state.diagnostics || {}, activeName, dryRun);
     const blocked = held && !canResumeAfterLogin(held);
     renderHomeReadiness({ ...data, worker_running: running }, { queue, paused, stopping, dryRun, waiting, held });
     $("#launch-selected").removeAttribute("aria-busy");
+    $("#launch-selected").classList.toggle("is-running", running || stopping);
     $("#launch-selected").disabled = Boolean(state.modeChange) || data.readiness.kind !== "ok" || stopping || paused || Boolean(queue.error || waiting || running || blocked);
     $("#launch-selected").textContent = stopping ? "Остановка…" : running ? (dryRun ? "Проверка…" : "Отправляется…")
       : (waiting || held)?.access_changed ? "Запуск недоступен" : waiting ? `В очереди · №${waiting.position}`
       : blocked ? "Нужен вход" : held ? "Продолжить" : workerActive || queue.waiting?.length ? "В очередь"
       : dryRun ? "Запустить проверку" : "Запустить";
     if (profileActionPending("start", key) && !stopping) markPendingLaunch($("#launch-selected"));
-    state.homeQueue = {...data.queue, receivedAt: Date.now()};
+    const next = data.queue?.next_send_at;
+    const showDeadline = next && !data.queue.recipients?.some(item =>
+      !item.unconfirmed && !item.ready && item.next_send_at === next);
+    state.homeQueue = {...data.queue, showDeadline, receivedAt: Date.now()};
     renderHomeQueue();
     const result = data.run?.outcome;
     const run = data.run || {};
@@ -293,17 +322,8 @@ async function loadHomeProfile() {
     if (result?.code === "unknown") detail = ["offline", "queue_interrupted", "run_incomplete", "run_unreadable", "inbox_unavailable"].includes(reason)
       ? runReasons[reason] + " " + runReasons.delivery_unconfirmed : runReasons.delivery_unconfirmed;
     else if (accepted > 0) detail = detail.replace(" Отправка не начиналась.", "");
-    $("#home-last-meta").textContent = [count, at ? `Когда: ${formatDate(at)}` : "", detail].filter(Boolean).join(" · ");
-    // The global stop control applies to the actual worker, even when viewing another profile.
-    const activeName = running ? $("#launch-profile").title || data.label || key : queue.current?.label || queue.current?.profile;
-    const suffix = activeName ? ` · ${activeName}` : "";
-    $("#home-current-state").dataset.running = String(workerActive);
-    $("#home-current-state").textContent = stopping ? `Останавливаем работу${suffix}`
-      : workerActive ? (dryRun ? "Идёт проверка" : "Идёт отправка") + suffix
-      : queue.error ? "Состояние очереди неизвестно"
-      : paused ? "Новые запуски на паузе"
-      : "Сейчас отправка не выполняется.";
-    const resultClass = `result-${result?.kind || "info"}`;
+    $("#home-last-meta").textContent = [count, at ? `Когда: ${formatShortTime(at, true)}` : "", detail].filter(Boolean).join(" · ");
+    const resultClass = result ? `result-${activity.resultKind(run)}` : "no-runs";
     if (!$("#home-last-result").classList.contains(resultClass)) $("#home-last-result").className = resultClass;
     $("#home-notification").textContent = notificationSummary(data.run?.notification);
     activity.showHome(key, data);
@@ -311,11 +331,9 @@ async function loadHomeProfile() {
     const presented = state.homePresented;
     state.homePresented = true;
     if (presented && state.activeView === "overview" && !document.hidden) {
-      if (previous?.label !== state.homeReadiness.label || previous?.kind !== state.homeReadiness.kind) {
-        flashChange($("#home-readiness"));
-      }
       if (!previous || previousResult !== $("#home-last-result").textContent) flashChange($("#home-last-result"));
-      if (!previousQueue || ["ready_count", "unconfirmed_count", "duplicate_targets"].some(
+      if (previous?.label !== state.homeReadiness.label || previous?.kind !== state.homeReadiness.kind ||
+        !previousQueue || ["ready_count", "unconfirmed_count", "duplicate_targets"].some(
         field => previousQueue[field] !== state.homeQueue[field]
       )) flashChange($("#queue-value"));
     }
@@ -329,7 +347,7 @@ async function loadHomeProfile() {
   }
 }
 
-function homeStatus(tone, value, meta = "") {
+function homeStatus(tone, value, meta = "", until = "") {
   const box = $("#home-status");
   if (box.dataset.tone !== tone) {
     box.dataset.tone = tone;
@@ -337,6 +355,7 @@ function homeStatus(tone, value, meta = "") {
     $("#home-status-icon").setAttribute("d", icon[tone]);
   }
   setPlainText("#queue-value", value);
+  setPlainText("#queue-until", until);
   setPlainText("#queue-meta", meta);
 }
 
@@ -365,7 +384,7 @@ function renderHomeQueue() {
       ? homeStatus("warn", "Не удалось загрузить данные", "Связь с приложением прервалась. Отправка и очередь могут продолжать работу.")
       : homeStatus("info", "Загружаем данные…");
   }
-  if (!key) return homeStatus("info", "Создайте первый профиль", "Затем войдите в TikTok и добавьте адресата.");
+  if (!key) return homeStatus("info", "Создайте первый профиль", "Затем добавьте адресата и войдите в TikTok.");
   if (!queue || !status) return homeStatus(status ? "warn" : "info", status?.label || "Проверяем профиль…");
   const deadline = Number(queue.next_send_at || 0) * 1000;
   const remaining = deadline || (queue.next_send_in_s > 0 ? queue.receivedAt + queue.next_send_in_s * 1000 : 0);
@@ -382,7 +401,7 @@ function renderHomeQueue() {
   }
   if (profileActionPending("start", key)) return homeStatus("info", "Запрашиваем запуск…");
   if (status.addTarget && status.action === "profiles" && !queue.duplicate_targets && !queue.unconfirmed_count && status.kind === "warn") {
-    return homeStatus("info", "Настройка профиля", "Укажите имя и ссылку на профиль TikTok. Затем проверьте вход в разделе «Браузер».");
+    return homeStatus("info", "Настройка профиля", "Укажите имя из списка чатов TikTok и ссылку или @username.");
   }
   if (status.kind === "warn" || status.kind === "bad") {
     const details = {
@@ -395,7 +414,7 @@ function renderHomeQueue() {
         : "",
       diagnostics: "Не удалось прочитать очередь.",
     };
-    return homeStatus("warn", status.label, details[status.action]);
+    return homeStatus(status.setup ? "info" : "warn", status.label, details[status.action]);
   }
   if (status.running || status.waiting) return homeStatus("info", status.label, "Результат появится после завершения.");
   if (queue.duplicate_targets) return homeStatus("warn", "Адресаты повторяются", "Проверьте имена и ссылки в профиле.");
@@ -409,12 +428,14 @@ function renderHomeQueue() {
     return homeStatus("ready", "Можно отправить", meta);
   }
   if (!left) return homeStatus("info", scheduledNow ? "Пауза истекла" : "Нет данных о времени", "Обновите данные для уточнения.");
-  const at = new Date(remaining);
-  const day = at.toDateString() === new Date().toDateString() ? "сегодня" : at.toLocaleDateString("ru-RU", {day: "numeric", month: "short"});
-  const time = at.toLocaleTimeString("ru-RU", {hour: "2-digit", minute: "2-digit"});
-  const when = deadline ? ` · ${day} в ${time}` : "";
-  homeStatus("wait", "Через " + formatDuration(left) + when, status.enqueue
-    ? "При запуске из очереди время проверится заново." : "Сейчас отправка будет пропущена из-за паузы.");
+  let when = "";
+  if (deadline && queue.showDeadline) {
+    const at = new Date(remaining);
+    const day = at.toDateString() === new Date().toDateString() ? "Сегодня" : shortDay(at);
+    when = day + " в " + at.toLocaleTimeString("ru-RU", {hour: "2-digit", minute: "2-digit"});
+  }
+  homeStatus("wait", "Через " + formatDuration(left), status.enqueue
+    ? "При запуске из очереди время проверится заново." : "Если запустить сейчас, отправка будет пропущена.", when);
 }
 
 function startQueueClock() {
@@ -425,6 +446,11 @@ function startQueueClock() {
 }
 
 function bindHomeActions() {
+  // При смене доступного действия повторный Enter не должен запускать отправку.
+  $(".home-control").addEventListener("focusout", ({target, relatedTarget}) => {
+    if (!relatedTarget && state.activeView === "overview" && (target.disabled || target.hidden) &&
+        target.matches("#launch-selected, #home-next-step")) $("#launch-profile").focus({preventScroll: true});
+  });
   for (const [id, destination] of [["home-next-step", null], ["home-open-queue", "queue"],
     ["home-messages", "messages"], ["home-targets", "targets"]]) {
     $("#" + id).addEventListener("click", event => {
@@ -455,7 +481,7 @@ function bindHomeActions() {
       result = await request || {};
     } catch (error) {
       if (error instanceof UnconfirmedLaunch) return;
-      toast(error.message);
+      showError(error);
     }
     if (result) {
       const notice = launchMessage(result, dryRun);

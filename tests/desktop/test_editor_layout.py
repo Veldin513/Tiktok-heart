@@ -17,6 +17,154 @@ def editor_page(monkeypatch):
         assert not any(method == 'POST' for method, *_ in calls)
 
 
+def test_recipient_filter_keeps_rows_and_unsaved_streaks(editor_page):
+    page, diag = editor_page
+    items = diag['profiles']['items']
+    items[0].update(target_count=3, targets=[
+        dict(name=name, url='https://www.tiktok.com/@' + handle, state=dict(streak_count=index, ready=True))
+        for index, (name, handle) in enumerate([('Анна', 'anna'), ('Марк', 'mark'), ('Мария', 'masha')])
+    ])
+    page.evaluate('refresh({full:true})')
+    page.click('[data-view=profiles]')
+    field = page.locator('#target-search')
+    field.fill('мА')
+    assert page.inner_text('#targets-count') == '2 / 3'
+    field.fill('@MASH')
+    assert page.evaluate("""() => {
+        const [match] = CSS.highlights.get('target');
+        return match.startContainer.data.slice(match.startOffset, match.endOffset) === '@mash';
+    }""")
+    assert page.locator('.target-item:visible .target-name').all_inner_texts() == ['Мария']
+    page.fill('.target-item:visible [data-streak-input]', '55')
+    field.fill('никого')
+    assert page.is_visible('#target-search-summary')
+    page.evaluate('refresh({full:true})')
+    assert field.input_value() == 'никого'
+    page.click('#target-search-clear')
+    assert not page.evaluate("CSS.highlights.has('target')")
+    assert page.locator('.target-item:visible').count() == 3
+    assert page.locator('[data-streak-input]').evaluate_all('rows => rows.map(row => row.value)') == ['0', '1', '55']
+    field.fill('Анна')
+    page.click('[data-profile-select=beta]')
+    assert field.is_hidden()
+    page.click('[data-profile-select=alpha]')
+    assert field.input_value() == ''
+    assert page.locator('[data-streak-input]').last.input_value() == '55'
+
+
+def test_profile_forms_follow_their_own_list(editor_page):
+    page, diag = editor_page
+    profiles = diag['profiles']['items']
+    profiles.append(dict(key='third', label='Третий', enabled=True))
+    diag['profiles']['total'] = len(profiles)
+    targets = [dict(name=f'Имя {i}', url=f'@demo{i}', state=dict(streak_count=i, ready=True)) for i in range(5)]
+    profiles[0].update(targets=targets[:1], target_count=1)
+    profiles[1].update(targets=targets, target_count=len(targets))
+    page.evaluate('refresh({full:true})')
+    page.click('[data-view=profiles]')
+
+    def check_gap():
+        for selector in ('#profiles-list', '#targets-list'):
+            gap = page.locator(selector).evaluate('''list => {
+                const form = list.parentElement.querySelector('.profile-create-disclosure');
+                return form.getBoundingClientRect().top - list.getBoundingClientRect().bottom;
+            }''')
+            assert 4 <= gap <= 20, (selector, gap)
+
+    check_gap()
+    page.click('[data-profile-select=beta]')
+    page.fill('#profile-search', 'beta')
+    check_gap()
+    page.fill('#profile-search', '')
+    page.fill('#target-search', '@demo4')
+    check_gap()
+    page.fill('#target-search', '')
+    page.set_viewport_size(dict(width=980, height=680))
+    assert page.locator('#targets-list').evaluate('list => list.scrollHeight > list.clientHeight')
+    assert page.locator('#add-target-form').evaluate('form => form.getBoundingClientRect().bottom <= innerHeight')
+    field = page.locator('[data-streak-input]').first
+    field.fill('555')
+    box = page.locator('#targets-list')
+    position = box.evaluate('el => { el.scrollTop = 158; return el.scrollTop; }')
+    assert position > 120
+    page.evaluate('refresh({full:true})')
+    assert box.evaluate('el => el.scrollTop') == position
+    assert field.input_value() == '555'
+
+
+def test_profile_switch_keeps_form_motion_continuous_and_skips_it_when_reduced(editor_page):
+    page, diag = editor_page
+    targets = [dict(name=f'Имя {i}', url=f'@demo{i}', state=dict(ready=True)) for i in range(3)]
+    diag['profiles']['items'][0].update(targets=targets, target_count=len(targets))
+    page.evaluate('refresh({full:true})')
+    page.click('[data-view=profiles]')
+    page.emulate_media(reduced_motion='no-preference')
+    assert page.evaluate("""() => {
+        const list = document.querySelector('#targets-list');
+        const y = () => document.querySelector('#add-target-details').offsetTop;
+        const start = y();
+        document.querySelector('[data-profile-select=beta]').click();
+        const a = list.getAnimations().find(a => a.effect.getKeyframes()[0].height);
+        a.pause();
+        a.currentTime = a.effect.getTiming().duration / 2;
+        const mid = y();
+        document.querySelector('[data-profile-select=alpha]').click();
+        const resumed = y();
+        for (const effect of list.getAnimations()) effect.finish();
+        return mid < start && Math.abs(mid - resumed) <= 2 && y() === start;
+    }""")
+    title = page.locator('#page-title')
+    height = title.bounding_box()['height']
+    page.evaluate('''() => {
+        document.querySelector('[data-profile-select=beta]').click();
+        document.querySelector('#targets-list').getAnimations()[0].pause();
+    }''')
+    page.emulate_media(reduced_motion='reduce')
+    page.wait_for_function("!document.querySelector('#targets-list').getAnimations().length", timeout=1000)
+    assert title.bounding_box()['height'] == height
+    page.click('[data-profile-select=alpha]')
+    assert not page.locator('#targets-list').evaluate('el => el.getAnimations().length')
+    page.emulate_media(reduced_motion='no-preference')
+    assert not page.locator('.view.active').evaluate('el => el.getAnimations().length')
+
+
+def test_long_profile_lists_open_the_right_card_and_return_on_small_screens(editor_page):
+    page, diag = editor_page
+    profiles = diag['profiles']['items']
+    profiles.extend(dict(key=f'work{i}', label=f'Работа {i}', enabled=True, targets=[]) for i in range(10))
+    diag['profiles']['total'] = len(profiles)
+    page.evaluate('refresh({full: true})')
+    page.click('[data-view=profiles]')
+    assert page.is_hidden('#back-to-profiles')
+    page.fill('#profile-search', 'Работа')
+    page.keyboard.press('ArrowDown')
+    assert page.get_attribute(':focus', 'data-profile-select') == 'work0'
+    page.keyboard.press('ArrowUp')
+    assert page.get_attribute(':focus', 'id') == 'profile-search'
+    page.keyboard.press('ArrowDown')
+    page.keyboard.press('End')
+    assert page.get_attribute(':focus', 'data-profile-select') == 'work9'
+    assert page.evaluate('state.selectedProfileKey') == 'alpha'
+    page.keyboard.press('Enter')
+    assert page.inner_text('#target-profile-caption') == 'Работа 9'
+    page.fill('#profile-search', 'beta')
+    page.evaluate('openProfileLists("work9")')
+    assert page.inner_text('#target-profile-caption') == 'Работа 9'
+    assert page.input_value('#profile-search') == ''
+    assert page.locator('#profiles-list').evaluate('''list => {
+        const card = list.querySelector('.selected').getBoundingClientRect();
+        const box = list.getBoundingClientRect();
+        return card.top >= box.top - 1 && card.bottom <= box.bottom + 1;
+    }''')
+    page.emulate_media(reduced_motion='reduce')
+    page.set_viewport_size(dict(width=390, height=760))
+    page.click('[data-profile-select=work9]')
+    assert page.locator('#profile-targets').evaluate('panel => panel === document.activeElement')
+    page.click('#back-to-profiles')
+    assert page.locator('[data-profile-select=work9]').evaluate('button => button === document.activeElement')
+    assert page.inner_text('#target-profile-caption') == 'Работа 9'
+
+
 def test_target_drafts_are_private_to_the_selected_profile(editor_page):
     page, diag = editor_page
     page.click('[data-view="profiles"]')

@@ -73,6 +73,16 @@ def test_active_worker_and_selected_profile_can_differ(home):
     assert start.is_disabled() and start.inner_text() == 'Проверка…'
 
 
+def test_global_activity_stays_visible_when_no_profile_is_listed(home):
+    page, diag = home
+    diag['profiles'].update(items=[], total=0)
+    diag['worker_queue'].update(current={'profile': 'beta', 'label': 'Второй'}, paused=True)
+    page.evaluate('refresh()')
+    assert page.inner_text('#home-current-state') == 'Идёт отправка · Второй'
+    assert page.inner_text('#home-queue-status') == 'Очередь на паузе'
+    assert page.is_hidden('#launch-profile')
+
+
 def test_pause_and_stop_take_priority_over_an_idle_selected_profile(home):
     page, diag = home
     diag['state']['paused'] = True

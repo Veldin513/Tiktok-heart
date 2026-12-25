@@ -43,6 +43,17 @@ def setup_login(tmp_path, monkeypatch):
     return adapter, active, state, calls
 
 
+def test_stale_login_cannot_reopen_an_archived_profile(setup_login, monkeypatch):
+    adapter, active, _, calls = setup_login
+    adapter.profiles_path.write_text('{"main":{"archived":true,"enabled":false},"other":[]}')
+    monkeypatch.setattr(adapter, '_import_chrome_request', lambda **kw: pytest.fail('archived import'))
+    with pytest.raises(ValueError, match='Профиль не найден'):
+        adapter.begin_dedicated_login('main')
+    with pytest.raises(ValueError, match='Профиль не найден'):
+        adapter.import_chrome_request(request_text='', bot_profile_key='main')
+    assert not calls and not (active.parent / LOGIN_PENDING).exists()
+
+
 def test_manual_login_uses_native_chrome_and_preserves_old_profile(setup_login):
     adapter, active, state, calls = setup_login
     result = adapter.begin_dedicated_login('main')

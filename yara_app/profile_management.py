@@ -8,7 +8,7 @@ import os
 import re
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -17,9 +17,10 @@ from urllib.parse import urlparse
 from yara_app.delivery import guard_deadline, read_send_guard, send_guard_seconds
 from yara_app.fileio import atomic_write_text, file_lock, missing_file, read_text
 from yara_app.journal_writer import LOG_NAME, append_event
-from yara_app.native_login import LOGIN_PENDING
+from yara_app.native_login import LOGIN_PENDING, browser_lease, chrome_profile_running
 from yara_app.profile_settings import (
     effective_messages,
+    is_archived,
     legacy_profile_mapping,
     message_lines,
     message_pool_payload,
@@ -60,11 +61,16 @@ class ProfileManagement:
 
     def profiles_from_data(self, payload: dict[str, Any] | list[Any], active_name: str) -> list[ProfileEntry]:
         """Read a snapshot without editing or migrating the original profile records."""
+        return self._profile_groups(payload, active_name)[0]
+
+    def _profile_groups(self, payload, active_name) -> tuple[list[ProfileEntry], list[ProfileEntry]]:
         legacy = isinstance(payload, list)
         if legacy:
             payload = legacy_profile_mapping(payload)
-        items: list[ProfileEntry] = []
-        for index, (key, raw) in enumerate(payload.items()):
+        groups: tuple[list[ProfileEntry], list[ProfileEntry]] = ([], [])
+        for key, raw in payload.items():
+            archived = is_archived(raw)
+            items = groups[archived]
             key_text = str(key)
             targets = self._extract_targets(raw)
             settings = raw if isinstance(raw, dict) else {}
@@ -72,24 +78,100 @@ class ProfileManagement:
                 ProfileEntry(
                     key=key_text,
                     label=str(settings.get("name") or key_text),
-                    enabled=bool(settings.get("enabled", True)),
-                    active=key_text == active_name,
+                    enabled=not archived and bool(settings.get("enabled", True)),
+                    active=not archived and key_text == active_name,
                     raw={
                         "target_count": len(targets),
                         "targets": targets,
                         "duplicate_targets": has_duplicate_recipients(targets),
-                        "index": index,
+                        "index": len(items),
                         "supports_enabled": legacy or "enabled" in settings,
                         "source": raw,
                     },
                 )
             )
-        return items
+        return groups
 
-    def get_profiles(self) -> list[ProfileEntry]:
+    def get_profiles_with_archived(self) -> tuple[list[ProfileEntry], list[ProfileEntry]]:
         payload = self._read_json(self.profiles_path, {})
         active_name = str(self.get_control_state().get("active_profile") or "")
-        return self.profiles_from_data(payload, active_name) if isinstance(payload, (dict, list)) else []
+        return self._profile_groups(payload, active_name) if isinstance(payload, (dict, list)) else ([], [])
+
+    def get_profiles(self) -> list[ProfileEntry]:
+        return self.get_profiles_with_archived()[0]
+
+    def get_archived_profiles(self) -> list[ProfileEntry]:
+        return self.get_profiles_with_archived()[1]
+
+    @staticmethod
+    def profile_edit_revision(key: str, raw: Any) -> str:
+        snapshot = json.dumps([key, raw], sort_keys=True, separators=(',', ':'))
+        return hashlib.sha256(snapshot.encode()).hexdigest()[:24]
+
+    def rename_profile(self, key: str, name: str, revision: str) -> ProfileEntry:
+        if not isinstance(name, str) or not name.isprintable() or not 1 <= len(name.strip()) <= 96:
+            raise ValueError('Укажите отображаемое имя от 1 до 96 символов без переносов строк.')
+        return self._edit_profile(key, revision, 'rename', name.strip())
+
+    def archive_profile(self, key: str, revision: str) -> ProfileEntry:
+        return self._edit_profile(key, revision, 'archive')
+
+    def restore_profile(self, key: str, revision: str) -> ProfileEntry:
+        return self._edit_profile(key, revision, 'restore')
+
+    @contextmanager
+    def _archive_guard(self, key: str, records: dict, active: str) -> Iterator[None]:
+        if key.casefold() == active.casefold() or not any(
+                other != key and not is_archived(value) for other, value in records.items()):
+            raise ValueError('Сначала выберите другой профиль для расписания.')
+        status = self.get_worker_status()
+        if status.running and (self._running_worker_profile(status) or key).casefold() == key.casefold():
+            raise WorkerBusyError()
+        queue = self.worker_queue().read()
+        jobs = [queue['current'], *queue['waiting'], *queue['awaiting_login']]
+        if any(job and job['profile'].casefold() == key.casefold() for job in jobs):
+            raise WorkerBusyError('Профиль занят в очереди. Дождитесь окончания запуска или отмените заявку.')
+        browser = self._bot_profile_root(key) / 'browser'
+        if browser.resolve() != browser:
+            raise ValueError('Проверьте папку браузера выбранного профиля.')
+        with browser_lease(browser, lock_only=True):
+            if (browser / LOGIN_PENDING).exists() or chrome_profile_running(browser / 'user_data'):
+                raise WorkerBusyError('Завершите или отмените вход в TikTok для этого профиля.')
+            yield
+
+    def _edit_profile(self, key: str, revision: str, action: str, name: str = '') -> ProfileEntry:
+        with self._locked_profile_edit():
+            payload = self._read_json(self.profiles_path, None)
+            records = legacy_profile_mapping(payload) if isinstance(payload, list) else payload
+            raw = records.get(key) if isinstance(records, dict) else None
+            if (not key or not isinstance(raw, (list, dict)) or is_archived(raw) != (action == 'restore')
+                    or revision != self.profile_edit_revision(key, raw)):
+                raise ValueError('Профиль изменился. Обновите список и выберите его заново.')
+            if any(other != key and other.casefold() == key.casefold() for other in records):
+                raise ValueError('У профилей совпадают имена папок. Проверьте настройки.')
+            active = self._active_profile_name()
+            with self._archive_guard(key, records, active) if action == 'archive' else nullcontext():
+                record = {'targets': raw} if isinstance(raw, list) else raw
+                if action == 'archive':
+                    if 'enabled' in record:
+                        record['archived_enabled'] = record['enabled']
+                    record.update(archived=True, enabled=False)
+                elif action == 'restore':
+                    record.pop('archived')
+                    record.pop('enabled', None)
+                    if 'archived_enabled' in record:
+                        record['enabled'] = record.pop('archived_enabled')
+                else:
+                    # In older list files the display name doubled as the folder key.
+                    if isinstance(payload, list) and not (record.get('key') or record.get('id')):
+                        record['key'] = key
+                    record.update(name=name, custom_name=True)
+                # Even an archive–restore cycle must invalidate old confirmation dialogs.
+                record['edit_id'] = os.urandom(12).hex()
+                records[key] = record
+                self._write_json(self.profiles_path, payload)
+            entries = self._profile_groups(payload, active)[action == 'archive']
+            return next(entry for entry in entries if entry.key == key)
 
     def create_profile(self, profile_key: str) -> ProfileEntry:
         key = str(profile_key or '').strip()
@@ -100,11 +182,14 @@ class ProfileManagement:
         with self._profile_edit_lock, file_lock(self.profiles_path):
             if self.get_worker_status().running:
                 raise WorkerBusyError()
-            if any(item.key.casefold() == key.casefold() for item in self.get_profiles()):
-                raise ValueError('Профиль с таким названием уже существует.')
-            payload = self._read_json(self.profiles_path, {})
+            payload = self._read_json(self.profiles_path, None)
             if not isinstance(payload, dict):
                 raise ValueError('Создание профиля требует стандартного формата profiles.json: объект профилей.')
+            for existing, raw in payload.items():
+                if existing.casefold() == key.casefold():
+                    if is_archived(raw):
+                        raise ValueError('Профиль с таким ключом уже есть в «Удалённых». Восстановите его.')
+                    raise ValueError('Профиль с таким названием уже существует.')
             payload[key] = []
             self._write_json(self.profiles_path, payload)
         return next(item for item in self.get_profiles() if item.key == key)
@@ -267,11 +352,11 @@ class ProfileManagement:
                                  and raw.get('telegram_owner_id') == user_id), None)
             if existing_key:
                 # The original creator is not necessarily the current owner.
-                if existing_key not in owned_keys:
+                if existing_key not in owned_keys or is_archived(data[existing_key]):
                     return None
                 key = existing_key
                 name = f'default · {label}' if key == 'default' else label
-                if data[key].get('name') != name:
+                if not data[key].get('custom_name') and data[key].get('name') != name:
                     data[key]['name'] = name
                     self._write_json(self.profiles_path, data)
             else:
@@ -280,7 +365,7 @@ class ProfileManagement:
                     return None
                 data[key] = {'name': label, 'enabled': True, 'telegram_owner_id': user_id, 'targets': []}
                 self._write_json(self.profiles_path, data)
-        return next(profile for profile in self.get_profiles() if profile.key == key)
+        return next((profile for profile in self.get_profiles() if profile.key == key), None)
 
     def bind_telegram_profile(self, profile_key: str, user_id: int, username: str, display_name: str = '') -> list[str]:
         """Attach an existing account to a user; discard only empty duplicate entries."""
@@ -288,7 +373,7 @@ class ProfileManagement:
             raise WorkerBusyError()
         with self._profile_edit_lock, file_lock(self.profiles_path):
             data = self._read_json(self.profiles_path, None)
-            if not isinstance(data, dict) or profile_key not in data:
+            if not isinstance(data, dict) or profile_key not in data or is_archived(data[profile_key]):
                 raise ValueError('Профиль для объединения не найден.')
             target = data[profile_key]
             if isinstance(target, list):
@@ -298,13 +383,18 @@ class ProfileManagement:
             duplicates = [key for key, raw in data.items() if key != profile_key and isinstance(raw, dict)
                           and raw.get('telegram_owner_id') == user_id]
             for key in duplicates:
+                if is_archived(data[key]):
+                    raise ValueError('Сначала восстановите удалённый профиль владельца Telegram.')
                 browser = self._bot_profile_root(key) / 'browser'
                 user_data = browser / 'user_data'
                 if (self._extract_targets(data[key]) or self.profile_login_confirmed(key)
                         or (browser / LOGIN_PENDING).exists() or (user_data.exists() and any(user_data.iterdir()))):
                     raise ValueError('Другой личный профиль уже настроен. Автоматическое объединение отменено.')
             nick = '@' + username if username else display_name or 'Telegram'
-            data[profile_key] = {**target, 'name': f'{profile_key} · {nick} · {user_id}', 'telegram_owner_id': user_id}
+            target['telegram_owner_id'] = user_id
+            if not target.get('custom_name'):
+                target['name'] = f'{profile_key} · {nick} · {user_id}'
+            data[profile_key] = target
             for key in duplicates:
                 del data[key]  # The directories are retained; no cookies/state are moved or deleted.
             self._write_json(self.profiles_path, data)
@@ -326,27 +416,14 @@ class ProfileManagement:
 
     def _toggle_profile_locked(self, index: int) -> ProfileEntry:
         payload = self._read_json(self.profiles_path, {})
-        if isinstance(payload, list):
-            if index < 0 or index >= len(payload) or not isinstance(payload[index], dict):
-                raise IndexError("profile index out of range")
-            payload[index]["enabled"] = not payload[index].get("enabled", True)
-            self._write_json(self.profiles_path, payload)
-            return self.get_profiles()[index]
-        if isinstance(payload, dict):
-            profiles = self.get_profiles()
-            if index < 0 or index >= len(profiles):
-                raise IndexError("profile index out of range")
-            profile = profiles[index]
-            raw = payload.get(profile.key)
-            if isinstance(raw, list):
-                raw = {'name': profile.label, 'targets': raw, 'enabled': True}
-            if not isinstance(raw, dict):
-                raise ValueError('Некорректный формат профиля.')
-            raw["enabled"] = not raw.get("enabled", True)
-            payload[profile.key] = raw
-            self._write_json(self.profiles_path, payload)
-            return next(item for item in self.get_profiles() if item.key == profile.key)
-        raise ValueError("Profiles configuration must be a list or object")
+        profiles = self.get_profiles()
+        if index < 0 or index >= len(profiles):
+            raise IndexError("profile index out of range")
+        profile = profiles[index]
+        raw = profile_record(payload, profile.key, update=True)
+        raw["enabled"] = not profile.enabled
+        self._write_json(self.profiles_path, payload)
+        return self.get_profiles()[index]
 
     def toggle_profile_key(self, profile_key: str) -> ProfileEntry:
         return self._change_profile_enabled(profile_key, None)
@@ -497,9 +574,23 @@ class ProfileManagement:
                 raise ValueError('Адресат изменился. Обновите список и проверьте профиль.')
             yield
 
+    def _check_target_profile(self, profile_key: str | None) -> None:
+        # Low-level state tools also support folders left by earlier versions.
+        key = (profile_key or self._active_profile_name()).strip().casefold()
+        profiles = self._read_json(self.profiles_path, None)
+        if isinstance(profiles, list):
+            profiles = legacy_profile_mapping(profiles)
+        if not isinstance(profiles, dict):
+            if missing_file(self.profiles_path):
+                return
+            raise DamagedSettings(self.profiles_path)
+        if any(name.casefold() == key and is_archived(raw) for name, raw in profiles.items()):
+            raise ValueError('Профиль удалён. Сначала восстановите его.')
+
     def confirm_visible_message(self, target_name: str, profile_key: str, reviewed_guard: str) -> float:
         """A manual review protects the interval. It is not a TikTok receipt or a streak update."""
         with file_lock(self.control_dir / 'worker_launch'):
+            self._check_target_profile(profile_key)
             if self.get_worker_status().running:
                 raise WorkerBusyError('Дождитесь окончания отправки или проверки и обновите страницу.')
             state = self.get_target_state(target_name, profile_key)
@@ -517,6 +608,7 @@ class ProfileManagement:
     def reset_target_cooldown(self, target_name: str, profile_key: str | None = None, *,
                               reviewed_guard: str = '') -> tuple[int, str]:
         with file_lock(self.control_dir / 'worker_launch'):
+            self._check_target_profile(profile_key)
             if self.get_worker_status().running:
                 raise WorkerBusyError('Дождитесь окончания отправки или проверки и обновите страницу.')
             return self._reset_target_locked(target_name, profile_key, reviewed_guard)
@@ -552,8 +644,10 @@ class ProfileManagement:
                           *, expected_count=_UNCHECKED_STREAK) -> tuple[int, str]:
         if type(new_count) is not int or not 0 <= new_count <= 1_000_000:
             raise ValueError('Введите целое число от 0 до 1000000.')
-        with file_lock(self._iter_target_state_paths(target_name, profile_key)['stats'][0]):
-            return self._set_target_streak_locked(target_name, new_count, profile_key, expected_count)
+        with file_lock(self.control_dir / 'worker_launch'):
+            self._check_target_profile(profile_key)
+            with file_lock(self._iter_target_state_paths(target_name, profile_key)['stats'][0]):
+                return self._set_target_streak_locked(target_name, new_count, profile_key, expected_count)
 
     def _set_target_streak_locked(self, target_name: str, new_count: int,
                                   profile_key: str | None, expected_count) -> tuple[int, str]:

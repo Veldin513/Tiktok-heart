@@ -1,6 +1,6 @@
 "use strict";
 
-const {journalRows, renderLogLines, firstVisibleLogRow, workerEvent} = (() => {
+const {journalRows, renderLogLines, firstVisibleLogRow, workerEvent, highlightMatches, searchPattern} = (() => {
   const levels = {info: "Инфо", warning: "Внимание", error: "Ошибка", success: "Успех", debug: "Отладка"};
   const header = /^(\d{2}\.\d{2}\.\d{4}|\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:[.,]\d{1,6})?)\s+\[(\w+)\]\s+(.+)$/;
   const views = new WeakMap();
@@ -72,6 +72,15 @@ const {journalRows, renderLogLines, firstVisibleLogRow, workerEvent} = (() => {
     node.className = name;
     if (text) node.textContent = text;
     return node;
+  }
+
+  function searchPattern(query) {
+    return query ? new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu") : null;
+  }
+
+  function highlightMatches(nodes, query) {
+    const search = searchPattern(query);
+    for (const node of nodes) updateHighlight(node, node.textContent, search);
   }
 
   function highlight(node, text, search) {
@@ -349,11 +358,11 @@ const {journalRows, renderLogLines, firstVisibleLogRow, workerEvent} = (() => {
       technical, raw, query, pin, length: lines.length, updateSizes: previous?.updateSizes,
       groups: journalRows(lines, raw, query, technical),
       expanded: (output.childElementCount && previous?.expanded) || new Set(),
-      search: query ? new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu") : null,
+      search: searchPattern(query),
     };
     views.set(output, view);
     draw(output, view);
   }
 
-  return {journalRows, renderLogLines, firstVisibleLogRow, workerEvent};
+  return {journalRows, renderLogLines, firstVisibleLogRow, workerEvent, highlightMatches, searchPattern};
 })();

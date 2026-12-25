@@ -122,7 +122,8 @@ class PersonalProfileControls:
                 f'{notice}')
 
     def _no_profiles_text(self, chat_id: int) -> str:
-        for profile in self.adapter.get_profiles():
+        active, archived = self.adapter.get_profiles_with_archived()
+        for profile in active + archived:
             source = profile.raw.get('source')
             if isinstance(source, dict) and source.get('telegram_owner_id') == chat_id:
                 return 'Нет доступных профилей. Обратитесь к администратору и сообщите свой Telegram ID.'

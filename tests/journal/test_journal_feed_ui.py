@@ -23,7 +23,7 @@ def test_update_recovery_and_setup_results_match_feed_and_event_filters(journal,
           '2026-12-18 10:00:01 [SUCCESS] Установка завершена. Следующий запуск — через start_app.vbs.')
     page.route('**/api/journal-feed?*', lambda r: r.fulfill(json={'ok': True, 'data': journal_feed(app)}))
     page.route('**/api/logs?*', lambda r: r.fulfill(json={'ok': True, 'data': read(urlparse(r.request.url).query)}))
-    page.evaluate('state.autoRefresh = false; applyUiMode("advanced"); activateView("logs")')
+    page.evaluate('state.autoRefresh = false; activateView("logs")')
     page.locator('#feed-list .feed-title').first.wait_for()
     page.select_option('#feed-filter', 'app')
     assert page.locator('#feed-list .feed-title').count() == 7
@@ -68,7 +68,7 @@ def test_feed_opens_steps_filters_and_keeps_profiles_separate(journal, window, t
 
     page.route('**/api/journal-feed?*', feed)
     page.set_viewport_size({'width': width, 'height': 820})
-    page.evaluate('theme => { state.autoRefresh = false; applyTheme(theme); applyUiMode("advanced"); }', theme)
+    page.evaluate('theme => { state.autoRefresh = false; applyTheme(theme); }', theme)
     page.keyboard.press('Control+8')
     page.locator('#feed-list details').first.wait_for()
     assert page.get_attribute('#tab-feed', 'aria-pressed') == 'true'
@@ -115,7 +115,7 @@ def test_scoped_feed_and_runs_follow_profile_changes_with_equal_run_ids(journal,
 
     page.route('**/api/journal-feed?*', serve)
     page.route('**/api/run-activity?*', serve)
-    page.evaluate('state.autoRefresh = false; applyUiMode("advanced"); activateView("logs")')
+    page.evaluate('state.autoRefresh = false; activateView("logs")')
     page.wait_for_function('document.querySelectorAll("#feed-list details").length === 2')
     page.select_option('#feed-profile', 'alpha')
     page.wait_for_function('document.querySelectorAll("#feed-list details").length === 1')
@@ -187,7 +187,7 @@ def test_selected_text_source_follows_new_output_until_view_hidden(journal, wind
 def test_journal_preserves_position_only_during_transport_failure(window, tab, source, endpoint, width, theme):
     page, _, _ = window
     page.set_viewport_size({'width': width, 'height': 820})
-    page.evaluate('t=>{applyTheme(t);state.autoRefresh=false;applyUiMode("advanced")}', theme)
+    page.evaluate('t=>{applyTheme(t);state.autoRefresh=false}', theme)
     run = {'run_id': 'example', 'at': 1794000000, 'total': 1, 'targets': [],
            'outcome': {'code': 'skipped', 'label': 'Пропущено', 'kind': 'info'}}
     rows = [{'kind': 'info', 'text': f'20.12.2026 10:11:12 [INFO] Строка {i}'} for i in range(120)]

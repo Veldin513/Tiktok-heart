@@ -240,10 +240,15 @@ class TelegramSetup:
                 raw_owners = payload['profile_owners']
                 if not isinstance(raw_owners, dict):
                     raise ValueError('Некорректный список владельцев профилей.')
-                keys = {profile.key for profile in self.adapter.get_profiles()}
-                owners = {}
+                active, archived = self.adapter.get_profiles_with_archived()
+                keys = {profile.key for profile in active}
+                # Hidden rows must survive saving the visible list. Revoking a user
+                # still removes all their assignments in the allowlist pass below.
+                owners = {p.key: owners[p.key] for p in archived if p.key in owners}
                 for key, raw_ids in raw_owners.items():
                     if key not in keys:
+                        if key in owners and parse_chat_ids(raw_ids) == parse_chat_ids(owners[key]):
+                            continue
                         raise ValueError('Выбранный профиль больше не существует. Обновите список.')
                     owner_ids = parse_chat_ids(raw_ids)
                     if any(item <= 0 for item in owner_ids):

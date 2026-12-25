@@ -10,7 +10,6 @@ def viewer(journal, window):
     page, _, _ = window
     page.evaluate("""() => {
         Object.defineProperty(navigator, 'clipboard', {value: {writeText: async text => window.saved = text}});
-        applyUiMode("advanced");
     }""")
     requests = []
 
@@ -69,13 +68,14 @@ def test_text_mode_is_local_to_source_and_newest_direction_is_correct(viewer):
     page.eval_on_selector('#logs', 'box => box.scrollTop = 0')
     page.click('#log-jump')
     assert page.eval_on_selector('#logs', 'box => box.scrollHeight - box.clientHeight - box.scrollTop < 2')
-    page.select_option('#log-source', 'log')
+    page.locator('#log-alternate').press('Enter')
     page.locator('#logs').get_by_text('Запись 119', exact=False).wait_for()
+    assert page.locator('#log-source').evaluate('el => el.matches(":focus-visible") && el.value === "log"')
     assert page.get_attribute('#log-raw', 'aria-pressed') == 'true'
 
 
 @pytest.mark.parametrize('theme', ['dark', 'light'])
-def test_focus_highlights_only_the_selected_source_in_the_wide_list(viewer, theme):
+def test_source_dropdown_keeps_keyboard_focus_and_selection_across_resizes(viewer, theme):
     page, files, _ = viewer
     page.set_viewport_size({'width': 1280, 'height': 820})
     files['log'].write_text('20.12.2026 10:11:12 [INFO] Пример', encoding='utf8')
@@ -83,27 +83,31 @@ def test_focus_highlights_only_the_selected_source_in_the_wide_list(viewer, them
     page.evaluate('activateView("logs", "log")')
     page.locator('#logs .log-message').first.wait_for()
     source = page.locator('#log-source')
-    source.click(position={'x': 70, 'y': 40})
-    assert source.evaluate('s => s === document.activeElement && getComputedStyle(s).outlineStyle === "none"')
+    page.focus('#log-profile')
+    page.keyboard.press('Tab')
+    assert source.evaluate('s => s.matches(":focus-visible") && getComputedStyle(s).outlineStyle === "solid"')
     source.press('ArrowDown')
     page.wait_for_function('document.querySelector("#log-source").value === "worker_stdout"')
-    assert source.evaluate('''s => s.matches(":focus-visible") && getComputedStyle(s).outlineStyle === "none"
-        && getComputedStyle(s.selectedOptions[0]).boxShadow.includes("inset")''')
     page.set_viewport_size({'width': 640, 'height': 720})
-    page.wait_for_function('document.querySelector("#log-source").size === 1')
-    source.focus()
-    assert source.evaluate('s => getComputedStyle(s).outlineStyle === "solid"')
+    assert source.input_value() == 'worker_stdout'
+    assert source.evaluate('s => s.matches(":focus-visible") && getComputedStyle(s).outlineStyle === "solid"')
 
 
-def test_source_list_uses_compact_control_on_small_screen_without_moving_filter_off_screen(viewer):
+def test_source_dropdown_stays_beside_profile_and_keeps_viewer_on_screen(viewer):
     page, files, _ = viewer
+    page.emulate_media(reduced_motion='reduce')
     files['log'].write_text('18.12.2026 10:24:10 [INFO] Пример', encoding='utf8')
     page.evaluate('activateView("logs", "log")')
     page.locator('#logs .log-message').first.wait_for()
-    for width, height, size in [(1280, 820, 11), (420, 660, 1), (640, 410, 1), (1140, 720, 11)]:
+    for width, height in [(1280, 820), (420, 660), (640, 410), (1140, 720)]:
         page.set_viewport_size({'width': width, 'height': height})
-        page.wait_for_function(f'document.querySelector("#log-source").size === {size}')
-        assert page.locator('#log-filter').bounding_box()['height'] < 48
+        source = page.locator('#log-source').bounding_box()
+        profile = page.locator('#log-profile').bounding_box()
+        controls = page.locator('#log-filter').bounding_box()
+        assert profile['y'] == source['y'] and profile['x'] + profile['width'] < source['x']
+        assert source['height'] == controls['height'] < 48
+        if width >= 1140:
+            assert source['y'] == controls['y']
         assert page.locator('#logs').bounding_box()['y'] < height - 48
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
 
@@ -190,6 +194,27 @@ def test_technical_steps_have_run_headings_and_keep_verbatim_tracebacks_and_copy
     page.click('#log-raw')
     page.wait_for_function('document.querySelectorAll(".log-plain").length === 4')
     assert page.locator('.log-line').all_text_contents() == lines
+
+
+def test_success_shortcut_filters_loaded_rows_with_keyboard(viewer):
+    page, files, requests = viewer
+    files['log'].write_text('18.12.2026 10:11:12 [INFO] Чат открыт\n'
+                            '18.12.2026 10:11:13 [INFO] ✅ Принято\n'
+                            '18.12.2026 10:11:14 [INFO] ✅ Второй чат\n', encoding='utf8')
+    page.evaluate('activateView("logs", "log")')
+    shortcut = page.locator('#log-success')
+    shortcut.wait_for()
+    reads = len(requests)
+    assert shortcut.locator('span').inner_text() == '2'
+    page.fill('#log-search', 'чат')
+    page.wait_for_function('document.querySelector("#log-success span").textContent === "1"')
+    shortcut.hover()
+    assert shortcut.evaluate('el => getComputedStyle(el).textDecorationLine') == 'none'
+    shortcut.press('Enter')
+    assert page.input_value('#log-filter') == 'success'
+    assert page.locator('#log-filter').evaluate('el => el === document.activeElement')
+    assert page.locator('#logs .log-message').all_text_contents() == ['Второй чат']
+    assert len(requests) == reads
 
 
 def test_problem_counts_follow_search_and_filter_without_refresh(viewer):

@@ -69,8 +69,8 @@ def test_long_text_wraps_and_latest_toast_waits_for_confirmation():
         page.set_viewport_size({'width': 380, 'height': 620})
         page.evaluate("""() => {
             window.answer = confirmAction({title: 'First', message: 'x'.repeat(160)});
-            toast('Old');
-            toast('New');
+            toast('Old', 'ok');
+            showError(new Error('New'));
         }""")
         assert page.locator('#confirm-dialog').evaluate('el => el.scrollWidth <= el.clientWidth')
         notice = page.locator('#toast')
@@ -80,6 +80,7 @@ def test_long_text_wraps_and_latest_toast_waits_for_confirmation():
         notice.wait_for(state='visible', timeout=2000)
         assert notice.get_attribute('role') == 'status'
         assert notice.inner_text() == 'New'
+        assert notice.get_attribute('data-kind') == 'error'
 
 
 @pytest.mark.parametrize('theme', ['dark', 'light'])

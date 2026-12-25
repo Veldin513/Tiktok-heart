@@ -7,7 +7,6 @@ def compact_page(desktop, request):
     page = desktop
     width, height = request.param
     page.set_viewport_size({'width': width, 'height': height})
-    page.evaluate('applyUiMode("advanced")')
     page.add_style_tag(content="""
         :is(#view-diagnostics,#view-services) :is(.hint,button,select,input,textarea,.field-label,strong,
         h2,.badge,.setting-toggle,#diagnostic-summary) { font-size: 21px !important; }
@@ -84,9 +83,11 @@ def test_large_text_services_wait_and_error_keep_controls_in_view(compact_page, 
             assert 'Подождите' in page.inner_text(status)
         else:
             assert 'Сохраняю' in page.inner_text(button)
-        error = 'ОшибкаЧтенияФайла' * 5
+        error = 'ОшибкаЧтенияФайла' * 40
         pending.pop().fulfill(status=409, json={'ok': False, 'error': error})
         page.wait_for_selector(status + '[data-error="true"]')
         assert error in page.inner_text(status)
         _visible(page, status)
         _visible(page, button + ':focus')
+        page.keyboard.press('Tab')
+        assert page.locator(status).evaluate('el => el === document.activeElement && el.scrollHeight > el.clientHeight')

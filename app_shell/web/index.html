@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ru" data-ui-mode="simple" data-current-view="overview">
+<html lang="ru">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -10,33 +10,60 @@
     <link rel="stylesheet" href="/logs.css" />
   </head>
   <body>
+    <svg class="icon-library" width="0" height="0" aria-hidden="true">
+      <defs>
+        <linearGradient id="fire-fill" x2="0" y2="1"><stop stop-color="#ff5964"/><stop offset="1" stop-color="#ff942e"/></linearGradient>
+        <g id="streak-fire" stroke="none">
+          <path fill="url(#fire-fill)" d="M11 1C13.3 7 3 8 3 15a9 8 0 0 0 18 0c0-3.5-2.4-6.5-3.8-7.3.2 1.8-.6 3.2-1.6 3.7C16 6.8 14.7 3 11 1Z"/>
+          <path fill="#ffe185" d="M12 11c0 3-4 4.4-4 7.5a4 4 0 0 0 8 0c0-2.9-2-5.3-4-7.5Z"/>
+        </g>
+        <path id="save-icon" d="M5 3h11l5 5v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM8 3v6h7V3M7 21v-7h10v7"/>
+        <g id="copy-icon"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2"/></g>
+        <g id="profile-icon"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></g>
+        <path id="download-icon" d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/>
+        <path id="folder-icon" d="M3 19V5q0-2 2-2h5l3 3h6q2 0 2 2v11q0 2-2 2H5q-2 0-2-2ZM3 10h18"/>
+        <path id="pencil-icon" d="M15 5l4 4M4 20l5-1L20 8a2.83 2.83 0 0 0-4-4L5 15z"/>
+        <path id="login-icon" d="M13 3h5q3 0 3 3v12q0 3-3 3h-5M3 12h12m-5-5 5 5-5 5"/>
+        <path id="message-icon" d="M21 13a5 5 0 0 1-5 5H9l-6 3V8a5 5 0 0 1 5-5h8a5 5 0 0 1 5 5zM8 9h8m-8 4h5"/>
+      </defs>
+    </svg>
     <div class="app-shell">
       <aside class="sidebar">
         <div class="brand">
           <div class="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 32 32"><path d="M16 27 5 16C-2 8 8 0 16 8 24 0 34 8 27 16Z" fill="currentColor"/><path d="M3 15h8l2-4 4 9 2-5h10" stroke="var(--blue)" stroke-width="2" fill="none" stroke-linejoin="round"/></svg>
+            <svg viewBox="0 0 32 32"><path d="M16 27 5 16C-2 8 8 0 16 8 24 0 34 8 27 16Z" fill="currentColor"/><path d="M3 15h8l2-4 4 9 2-5h10" stroke="#7061ea" stroke-width="2.2" fill="none" stroke-linejoin="round"/></svg>
           </div>
           <div class="brand-title">TikTok Heart</div>
         </div>
         <nav class="nav" aria-label="Разделы приложения">
-          <button class="nav-item active" data-view="overview" aria-current="page" aria-keyshortcuts="Control+1" title="Главная (Ctrl+1)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10 12 3l9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z"/></svg>Главная</button>
+          <button class="nav-item active" data-view="overview" aria-current="page" aria-keyshortcuts="Control+1" title="Главная (Ctrl+1)"><span class="nav-highlight" aria-hidden="true"></span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10 12 3l9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z"/></svg>Главная</button>
           <button class="nav-item" data-view="browser" aria-keyshortcuts="Control+2" title="Браузер (Ctrl+2)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM3 9h18M6 6.5h.2M9 6.5h.2"/></svg>Браузер</button>
-          <button class="nav-item" data-view="messages" aria-keyshortcuts="Control+3" title="Сообщения (Ctrl+3)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 13a5 5 0 0 1-5 5H9l-6 3V8a5 5 0 0 1 5-5h8a5 5 0 0 1 5 5zM8 9h8m-8 4h5"/></svg>Сообщения</button>
+          <button class="nav-item" data-view="messages" aria-keyshortcuts="Control+3" title="Сообщения (Ctrl+3)"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#message-icon"/></svg>Сообщения</button>
           <button class="nav-item" data-view="profiles" aria-keyshortcuts="Control+4" title="Профили и очередь (Ctrl+4)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 20v-1a5 5 0 0 0-5-5H7a5 5 0 0 0-5 5v1M12 7.5a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0Zm4-3a3.5 3.5 0 0 1 0 6.5m1 3a5 5 0 0 1 5 5v1"/></svg>Профили и очередь</button>
           <button class="nav-item" data-view="services" aria-keyshortcuts="Control+6" title="Управление (Ctrl+6)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h4m4 0h10M3 18h10m4 0h4M11 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0Zm6 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z"/></svg>Управление</button>
           <button class="nav-item" data-view="diagnostics" aria-keyshortcuts="Control+7" title="Диагностика (Ctrl+7)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>Диагностика</button>
-          <button class="nav-item" data-view="logs" data-advanced-nav aria-keyshortcuts="Control+8" title="Журнал (Ctrl+8)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14v18H5zM9 8h6m-6 4h6m-6 4h4"/></svg>Журнал</button>
+          <button class="nav-item" data-view="logs" aria-keyshortcuts="Control+8" title="Журнал (Ctrl+8)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14v18H5zM9 8h6m-6 4h6m-6 4h4"/></svg>Журнал</button>
         </nav>
         <div class="sidebar-footer">
-          <div class="footer-row">
-            <div class="refresh-stack">
-              <div class="muted-label" id="refresh-label">Автообновление</div>
-              <button id="refresh-toggle" class="soft-toggle on" aria-labelledby="refresh-label refresh-toggle" title="Переключить автообновление">Включено</button>
+          <details id="source-updates">
+            <summary title="Обновление приложения с GitHub" aria-label="Обновление приложения с GitHub">
+              <svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#download-icon"/></svg>
+              <span>Обновления</span><span id="update-version"></span>
+            </summary>
+            <div class="version-sheet">
+              <h2><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#download-icon"/></svg>Версия приложения</h2>
+              <p class="hint" id="update-message" tabindex="-1" role="status">Перед установкой обновления сохраним текущую версию.</p>
+              <div class="button-grid">
+                <button class="btn primary" id="update-check">Проверить на GitHub</button>
+                <button class="btn secondary" id="update-status">Проверить локальную копию</button>
+                <button class="btn primary" id="update-install" hidden>Установить</button>
+                <button class="btn secondary" id="update-rollback" hidden>Вернуть версию</button>
+              </div>
             </div>
-            <button id="theme-toggle" class="icon-toggle theme-toggle" type="button" aria-label="Переключить тему" title="Переключить тему">
-              <span class="theme-glyph" aria-hidden="true"></span>
-            </button>
-          </div>
+          </details>
+          <button id="theme-toggle" class="icon-toggle theme-toggle" type="button" aria-label="Тёмная тема">
+            <span class="theme-glyph" aria-hidden="true"></span>
+          </button>
         </div>
       </aside>
 
@@ -46,9 +73,11 @@
             <h1 id="page-title">Главная</h1>
           </div>
           <div class="top-actions">
-            <button class="btn secondary" data-change-mode id="dry-run-button" data-advanced disabled>Режим</button>
-            <button class="btn ghost" id="mode-toggle" type="button">Расширенный режим</button>
-            <button class="btn ghost" id="refresh-button" aria-keyshortcuts="F5 Control+R" title="Обновить данные (F5 или Ctrl+R)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v5h-5M4 19v-5h5m11-4A8 8 0 0 0 5 8m-1 6a8 8 0 0 0 15 2"/></svg>Обновить</button>
+            <button class="btn secondary" data-change-mode id="dry-run-button" disabled><span id="home-mode">Режим</span></button>
+            <div class="refresh-tools" role="group" aria-label="Обновление данных">
+              <button class="btn ghost" id="refresh-button" aria-label="Обновить данные" aria-describedby="refresh-state" aria-keyshortcuts="F5 Control+R" title="Обновить данные (F5 или Ctrl+R)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v5h-5M4 19v-5h5m11-4A8 8 0 0 0 5 8m-1 6a8 8 0 0 0 15 2"/></svg><span>Обновить</span></button>
+              <button id="refresh-toggle" type="button" role="switch" aria-checked="true" aria-label="Автообновление данных" title="Автообновление данных каждые 30 секунд">Авто</button>
+            </div>
             <span id="refresh-state" class="refresh-state">ожидание</span>
           </div>
         </header>
@@ -81,24 +110,23 @@
           <button type="button" class="btn secondary" id="verify-launch">Проверить запуск</button>
         </div>
 
-        <section class="status-strip" data-advanced aria-label="Состояние профиля расписания">
-          <div class="status-pill" id="worker-pill">Отправка</div>
-          <div class="status-pill" id="telegram-pill">Telegram</div>
-          <div class="status-pill" id="browser-pill">Browser</div>
-          <div class="status-pill" id="schedule-pill">Schedule</div>
-        </section>
-
         <section class="view active" id="view-overview" tabindex="-1" aria-labelledby="page-title">
           <div class="home-layout">
             <div class="home-main">
               <article class="panel home-control">
                 <div class="home-heading">
-                  <h2>Разовая отправка</h2>
+                  <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 3 3 10.5l7.5 3L14 21zM10.5 13.5 21 3"/></svg><span>Разовая отправка</span><span class="home-intro">Начало работы</span></h2>
                   <span id="launch-readiness" class="hint">Загрузка…</span>
                 </div>
+                <ol class="home-steps" aria-label="Настройка приложения">
+                  <li data-step="create">Профиль</li>
+                  <li data-step="profiles">Адресат</li>
+                  <li data-step="browser">Вход</li>
+                  <li data-step="messages">Текст</li>
+                </ol>
                 <div class="home-launch">
                   <div class="home-picker">
-                    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></svg>
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#profile-icon"/></svg>
                     <select id="launch-profile" class="select" aria-label="Профиль для отправки"></select>
                   </div>
                   <button id="launch-selected" class="btn primary" disabled>Запустить</button>
@@ -108,9 +136,35 @@
                   <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path id="home-status-icon" d="M12 7v5l4 2"/></svg>
                   <div>
                     <div id="home-readiness" role="status">Проверяем профиль…</div>
-                    <div id="queue-value" class="metric-value"></div>
+                    <div class="home-deadline">
+                      <div id="queue-value" class="metric-value"></div>
+                      <span id="queue-until"></span>
+                    </div>
                     <div id="queue-meta" class="metric-meta"></div>
+                    <button class="home-link" type="button" data-change-mode id="retry-mode" hidden disabled>Обновить режим</button>
                   </div>
+                  <svg class="heart-pulse" viewBox="0 0 180 94" aria-hidden="true">
+                    <defs>
+                      <linearGradient id="heart-light" x1="0" x2=".8" y1="0" y2="1">
+                        <stop stop-color="#fff" stop-opacity=".6"/><stop offset="1" stop-color="#fff" stop-opacity="0"/>
+                      </linearGradient>
+                    </defs>
+                    <g stroke="currentColor">
+                      <circle cx="112" cy="47" r="44" opacity=".14"/>
+                      <circle cx="112" cy="47" r="56" opacity=".1"/>
+                      <circle cx="112" cy="47" r="70" opacity=".065"/>
+                      <path d="M8 49h28l6-7 6 14 8-24 8 17h110" opacity=".38" stroke-width="1.5"/>
+                    </g>
+                    <g class="home-heart" stroke="none" fill="currentColor">
+                      <path id="heart-shape" d="M112 77C105 72 79 56 79 39C79 21 101 15 112 30C124 15 145 22 145 39C145 55 124 69 112 77Z"/>
+                      <use href="#heart-shape" fill="url(#heart-light)"/>
+                      <path d="M81 46H98L104 37L111 57L118 41L122 46H143" fill="none" stroke="#fff" stroke-width="3"/>
+                      <path d="M86 37Q88 29 96 29" stroke="#fff" opacity=".55" fill="none" stroke-width="3"/>
+                    </g>
+                    <path d="M149 14v10m-5-5h10M74 66v7m-3.5-3.5h7" opacity=".8"/>
+                    <circle cx="57" cy="21" r="2" fill="currentColor" stroke="none"/>
+                    <circle cx="159" cy="65" r="2.6" fill="currentColor" stroke="none"/>
+                  </svg>
                 </div>
                 <div class="home-editors" id="home-editors" hidden>
                   <button type="button" id="home-targets">
@@ -118,33 +172,53 @@
                     <span>Адресаты<strong id="home-targets-info"></strong></span>
                   </button>
                   <button type="button" id="home-messages">
-                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 13a5 5 0 0 1-5 5H9l-6 3V8a5 5 0 0 1 5-5h8a5 5 0 0 1 5 5zM8 9h8m-8 4h5"/></svg>
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#message-icon"/></svg>
                     <span>Сообщения<strong id="home-messages-info"></strong></span>
                   </button>
                 </div>
+                <div class="home-stop">
+                  <p id="home-current-state" class="hint" role="status"></p>
+                  <button class="btn secondary" data-action="stop_all" aria-keyshortcuts="Control+." title="Остановить отправку, очередь и бота (Ctrl+. или Ctrl+Ю)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12q2 0 2 2v12q0 2-2 2H6q-2 0-2-2V6q0-2 2-2Z"/></svg>Остановить всё</button>
+                </div>
+                <p id="home-stop-error" class="hint" role="alert" hidden></p>
               </article>
               <article class="panel home-history">
                 <div class="history-heading">
                   <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2.2 7M3 5v6h6M12 7v5l3 2"/></svg>Последние запуски</h2>
-                  <button class="home-link" id="home-all-runs">История</button>
-                  <button class="home-link" data-open-log-source="log" data-advanced>События</button>
+                  <div class="history-links">
+                    <button class="home-link" id="home-all-runs">История</button>
+                    <button class="home-link" data-open-log-source="log">События</button>
+                  </div>
                 </div>
-                <div role="status"><button type="button" id="home-last-result" disabled>Загрузка…</button></div>
-                <p id="home-last-meta" class="hint"></p>
-                <p id="home-notification" class="hint"></p>
+                <div class="home-latest">
+                  <svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13l3-9h12l3 9v7H3zM3 13h5l2 3h4l2-3h5"/></svg>
+                  <div role="status"><button type="button" id="home-last-result" disabled>Загрузка…</button></div>
+                  <p id="home-last-meta" class="hint"></p>
+                  <p id="home-notification" class="hint"></p>
+                </div>
                 <div id="home-earlier" hidden></div>
               </article>
             </div>
 
             <div class="home-side">
+              <article class="panel home-availability" hidden>
+                <div class="history-heading">
+                  <h2><svg viewBox="0 0 24 24" aria-hidden="true">
+                    <circle cx="12" cy="12" r="9"/><path d="M12 7v5l4 2"/>
+                  </svg>Серии и паузы</h2>
+                  <button type="button" class="home-link" id="availability-open">Все</button>
+                </div>
+                <div id="availability-list"></div>
+              </article>
               <article class="panel home-schedule">
                 <div class="home-heading">
                   <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM7 3v4m10-4v4M3 10h18m-13 5 2 2 5-4"/></svg>Автозапуск</h2>
                   <button class="home-link" id="home-edit-schedule" aria-label="Настроить автозапуск">Настроить</button>
                 </div>
-                <div class="metric-value" id="schedule-value">—</div>
+                <div class="metric-value" id="schedule-value"><span id="schedule-clock">—</span><span id="schedule-day"></span></div>
                 <div class="metric-meta" id="schedule-card-meta"></div>
                 <div class="home-schedule-owner">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#profile-icon"/></svg>
                   <p id="home-schedule-profile" class="hint"></p>
                 </div>
               </article>
@@ -159,52 +233,36 @@
                   <div><h2>Telegram</h2><p id="home-bot-status" class="hint"></p></div>
                   <button id="home-telegram" class="home-link" data-go-view="services">Настроить</button>
                 </div>
-                <div class="home-stop">
-                  <p id="home-current-state" class="hint" role="status"></p>
-                  <button class="btn secondary" data-action="stop_all" aria-keyshortcuts="Control+." title="Остановить отправку, очередь и бота (Ctrl+. или Ctrl+Ю)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12q2 0 2 2v12q0 2-2 2H6q-2 0-2-2V6q0-2 2-2Z"/></svg>Остановить всё</button>
-                </div>
-                <p id="home-stop-error" class="hint" role="alert" hidden></p>
-              </article>
-              <article class="panel home-availability" hidden>
-                <div class="history-heading">
-                  <h2 title="Когда закончится пауза между отправками"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l4 2"/></svg>Паузы у адресатов</h2>
-                  <button type="button" class="home-link" id="availability-open">Все</button>
-                </div>
-                <div id="availability-list"></div>
               </article>
             </div>
           </div>
           <footer class="home-system-summary" aria-label="Состояние приложения">
-            <div class="home-system-line">
-              <button type="button" class="home-system-item" data-change-mode disabled>
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>
-                <span><small>Режим работы</small><strong id="home-mode">Проверяем…</strong></span>
-              </button>
-              <button type="button" class="home-system-item" id="open-checks">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>
-                <span><small>Диагностика</small><strong id="home-environment">Проверить приложение</strong></span>
-              </button>
+            <div class="home-system-item home-background-note">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="14" rx="3"/><path d="M8 21h8M12 18v3M7 11h2l2-3 2 6 2-3h2"/></svg>
+              <span><strong>Работа в фоне <span id="home-profile-count">Профилей: —</span></strong><small>Закрытие окна не прервёт отправку, очередь и работу бота.</small></span>
             </div>
-            <p class="home-background-note">
-              <span>Закрытие окна не прервёт отправку, очередь и работу бота.</span>
-              <span id="home-profile-count">Профилей: —</span>
-              <span id="home-version" data-advanced></span>
-            </p>
+            <button type="button" class="home-system-item" id="open-checks">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>
+              <span><strong>Диагностика</strong><small id="home-environment">Проверить приложение</small></span>
+            </button>
           </footer>
         </section>
 
         <section class="view" id="view-messages" tabindex="-1" aria-labelledby="page-title">
           <div class="message-layout">
-            <article class="panel editor-panel">
-              <div class="editor-heading">
-                <label class="editor-title" for="message-scope">Набор сообщений <span id="message-source-type" class="badge info" hidden></span></label>
-                <select id="message-scope" class="select" aria-describedby="message-source-hint"><option value="">Общий набор сообщений</option></select>
-              </div>
+            <div class="message-source">
+              <label>
+                <svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg>
+                <select id="message-scope" class="select" aria-label="Набор сообщений" aria-describedby="message-source-hint"><option value="">Общий набор сообщений</option></select>
+              </label>
+              <span id="message-source-type" class="badge info" hidden></span>
               <p id="message-source-hint" class="hint"></p>
+            </div>
+            <article class="panel editor-panel">
               <div class="message-texts">
                 <div>
                   <div class="editor-heading">
-                    <label class="field-label" id="message-editor-label" for="message-editor">Текст сообщений</label>
+                    <label class="editor-title" id="message-editor-label" for="message-editor">Текст сообщений</label>
                     <span id="message-editor-state" class="hint" role="status">Готово</span>
                     <button id="message-compare" type="button" class="home-link" hidden>Сверить с сохранённым</button>
                   </div>
@@ -212,7 +270,7 @@
                 </div>
                 <section id="message-comparison" aria-labelledby="message-stored-label" hidden>
                   <div class="editor-heading">
-                    <label id="message-stored-label" for="message-stored" class="field-label">Сохранённый текст</label>
+                    <label id="message-stored-label" for="message-stored" class="editor-title">Сохранённый текст</label>
                     <span class="badge info">Только чтение</span>
                   </div>
                   <textarea id="message-stored" class="text-editor" readonly spellcheck="false" aria-describedby="message-compare-hint"></textarea>
@@ -225,36 +283,42 @@
                   <button type="button" class="btn secondary" id="message-load-stored">Загрузить сохранённое</button>
                 </div>
               </div>
-              <p class="hint" id="message-format">Каждое сообщение с новой строки. Строки с # в начале считаются комментариями.</p>
+              <p class="hint" id="message-format">
+                Одно сообщение на строку. <code>#</code> в начале — комментарий.
+              </p>
               <div id="message-queue-note" role="status" hidden>
                 <span>Текст сохранён. Не удалось обновить очередь.</span>
                 <button type="button" class="home-link" id="message-open-queue">Открыть очередь</button>
               </div>
               <div class="editor-actions">
-                <button id="message-save" class="btn primary" aria-keyshortcuts="Control+S" title="Сохранить (Ctrl+S)">Сохранить</button>
-                <button id="message-normalize" class="btn secondary">Убрать повторы и пустые строки</button>
-                <button id="message-backup" class="btn secondary">Создать копию</button>
+                <button id="message-save" class="btn primary" aria-keyshortcuts="Control+S" title="Сохранить (Ctrl+S)"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#save-icon"/></svg>Сохранить <kbd aria-hidden="true">Ctrl + S</kbd></button>
+                <button id="message-normalize" class="btn secondary"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M4 12h8M4 19h8m3-2 2 2 4-5"/></svg>Убрать повторы и пустые строки</button>
+                <button id="message-backup" class="btn secondary"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#copy-icon"/></svg>Создать копию</button>
                 <button id="message-use-shared" class="btn secondary" hidden>Вернуть общий набор</button>
               </div>
             </article>
-            <article class="panel">
-              <div id="message-next" hidden>
+            <aside class="message-summary" aria-label="Сведения о наборе">
+              <div class="panel" id="message-next" hidden>
                 <button type="button" id="message-to-check" data-change-mode class="btn primary" hidden>Включить проверку</button>
                 <p class="hint" id="message-next-hint"></p>
                 <button type="button" id="message-to-home" class="home-link">На главную →</button>
               </div>
-              <h2 class="editor-title">Состав набора</h2>
-              <div id="message-stats" class="stat-grid"></div>
-              <h2 class="editor-title">Примеры сообщений</h2>
-              <div id="message-sample" class="list-block"></div>
-            </article>
+              <section class="panel">
+                <h2 class="editor-title" id="message-stats-title">Состав набора</h2>
+                <div id="message-stats" class="stat-grid"></div>
+              </section>
+              <section class="panel message-preview">
+                <h2 class="editor-title" id="message-preview-title">Предпросмотр <span id="message-sample-count"></span></h2>
+                <div id="message-sample" class="list-block" role="region" aria-labelledby="message-preview-title"></div>
+              </section>
+            </aside>
           </div>
         </section>
 
         <section class="view" id="view-profiles" tabindex="-1" aria-labelledby="page-title">
-          <article class="panel profile-queue-panel">
+          <article class="panel profile-queue-panel" aria-labelledby="queue-heading">
             <div class="section-heading">
-              <div class="queue-heading"><h2 class="editor-title">Очередь</h2><p id="worker-queue-status" class="hint worker-queue-summary" role="status" tabindex="-1">Загрузка…</p></div>
+              <div class="queue-heading"><h2 id="queue-heading" class="editor-title">Очередь</h2><p id="worker-queue-status" class="hint worker-queue-summary" role="status" tabindex="-1">Загрузка…</p></div>
               <div class="queue-actions">
                 <button id="worker-queue-resume" class="btn primary" hidden>Продолжить очередь</button>
                 <button id="worker-queue-pause" class="btn secondary" data-action="set_pause" hidden>Пауза отправки</button>
@@ -262,44 +326,66 @@
               </div>
             </div>
             <div id="worker-queue-list" class="list-block worker-queue-list"></div>
-            <p class="hint queue-help">Запуски нескольких профилей выполняются по очереди.</p>
+            <p class="hint queue-help" hidden></p>
           </article>
           <div class="profile-layout">
             <article class="panel">
-              <div class="editor-heading">
-                <h2 class="editor-title">Профили</h2>
-                <span class="hint">Выберите имя для просмотра адресатов</span>
+              <div class="editor-heading profile-heading">
+                <h2 class="editor-title"><span id="profiles-heading">Профили</span><span class="list-count" id="profiles-count" hidden></span></h2>
+                <span class="hint" id="profiles-help"></span>
+                <div class="list-search" hidden>
+                  <input id="profile-search" class="input" type="search" placeholder="Поиск по профилям" aria-label="Поиск по профилям" aria-keyshortcuts="ArrowDown" title="Стрелка вниз — к результатам, Enter — выбрать профиль" autocomplete="off" aria-controls="profiles-list">
+                  <button id="profile-search-clear" type="button" aria-label="Сбросить поиск по профилям" hidden>×</button>
+                </div>
+                <div class="profile-search-result">
+                  <span id="profile-search-summary" role="status"></span>
+                  <span id="profile-search-help" hidden>Измените запрос или сбросьте поиск. Выбор профиля сохранён.</span>
+                </div>
               </div>
-              <div class="profile-search" hidden>
-                <input id="profile-search" class="input" type="search" placeholder="Поиск по профилям" aria-label="Поиск по профилям" autocomplete="off" aria-controls="profiles-list">
-                <button id="profile-search-clear" class="btn ghost" type="button" hidden>Сбросить</button>
-                <span id="profile-search-summary" class="hint" role="status"></span>
-              </div>
-              <div id="profiles-list" class="profile-list"></div>
+              <div id="profiles-list" class="profile-list" role="region" aria-labelledby="profiles-heading"></div>
+              <details id="deleted-profiles" hidden>
+                <summary>Удалённые профили <span class="list-count" id="deleted-count"></span></summary>
+                <div id="deleted-list"></div>
+              </details>
               <div class="profile-create-disclosure">
                 <form id="create-profile-form" class="profile-form">
-                  <label class="field-label" for="new-profile-key">Название нового профиля</label>
+                  <label class="field-label" for="new-profile-key">Код нового профиля</label>
                   <input id="new-profile-key" class="input" placeholder="Например, main" required maxlength="48" aria-describedby="new-profile-help" pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,47}">
+                  <p class="hint" id="new-profile-help">Латиница, цифры, «-» и «_». Начните с буквы или цифры.</p>
                   <button class="btn secondary" type="submit">Создать профиль</button>
-                  <p class="hint" id="new-profile-help">Латинские буквы, цифры, дефис или подчёркивание. Для каждого профиля нужен отдельный вход.</p>
                   <p id="profile-create-status" class="hint" role="status"></p>
                 </form>
               </div>
             </article>
-            <article class="panel" id="profile-targets" aria-labelledby="target-profile-caption" tabindex="-1">
+            <article class="panel" id="profile-targets" aria-labelledby="targets-heading target-profile-caption" tabindex="-1">
+              <button type="button" id="back-to-profiles" class="btn ghost" aria-controls="profiles-list" hidden>
+                <svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11l7-7 7 7M12 4v16"/></svg>
+                К профилям
+              </button>
               <div class="editor-heading">
-                <h2 class="editor-title">Адресаты</h2>
+                <h2 class="editor-title"><span id="targets-heading">Адресаты</span><span class="list-count" id="targets-count" hidden></span></h2>
                 <p id="target-profile-caption" class="hint profile-item-caption" aria-live="polite"></p>
-                <button id="profile-import-shortcut" class="btn secondary" hidden>Войти в TikTok</button>
+                <button id="profile-import-shortcut" class="btn secondary" hidden><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#login-icon"/></svg>Войти в TikTok</button>
               </div>
-              <div id="targets-list" class="target-list"></div>
+              <div class="list-search" hidden>
+                <input id="target-search" class="input" type="search" placeholder="Имя или @username" aria-label="Поиск по адресатам" autocomplete="off" aria-controls="targets-list">
+                <button id="target-search-clear" type="button" aria-label="Сбросить поиск по адресатам" hidden>×</button>
+              </div>
+              <div id="target-search-summary" role="status"></div>
+              <div id="targets-list" class="target-list" role="region" aria-labelledby="targets-heading target-profile-caption"></div>
+              <ol class="profile-guide" hidden>
+                <li><strong>Добавьте адресата</strong>Укажите имя в чате TikTok и ссылку или @username.</li>
+                <li><strong>Войдите в TikTok</strong>Для каждого профиля нужен отдельный вход.</li>
+                <li><strong>Проверьте сообщения</strong>Оставьте общий набор или напишите свой текст.</li>
+              </ol>
               <div id="add-target-details" class="profile-create-disclosure">
                 <form id="add-target-form" class="profile-form">
-                  <label class="field-label" for="new-target-name">Имя в списке чатов TikTok</label>
-                  <input id="new-target-name" class="input" placeholder="Как в сообщениях TikTok" required maxlength="80">
-                  <label class="field-label" for="new-target-url">Ссылка на аккаунт или @username</label>
+                  <label class="field-label" for="new-target-name">Имя в чате</label>
+                  <input id="new-target-name" class="input" placeholder="Маша" required maxlength="80" aria-describedby="new-target-help">
+                  <label class="field-label" for="new-target-url">Ссылка или @ник</label>
                   <input id="new-target-url" class="input" placeholder="@username" required maxlength="256">
-                  <button class="btn secondary" type="submit">Добавить адресата</button>
+                  <p class="hint" id="new-target-help">Введите имя точно как в списке чатов TikTok.</p>
+                  <button class="btn secondary" type="submit" aria-label="Добавить адресата">Добавить<span>адресата</span></button>
                   <p id="target-create-status" class="hint" role="status"></p>
                 </form>
               </div>
@@ -309,26 +395,34 @@
 
         <section class="view" id="view-browser" tabindex="-1" aria-labelledby="page-title">
           <div class="settings-stack">
-            <article class="panel browser-login">
-              <div class="settings-heading">
-                <h2>Вход в TikTok</h2>
-                <span id="browser-auth-state" class="badge info" role="status">Проверяем…</span>
-              </div>
-              <div class="browser-selection">
-                <label class="field-label" for="bot-profile">Профиль</label>
-                <select id="bot-profile" class="select"></select>
-                <button class="btn secondary" data-go-view="profiles">Создать профиль</button>
-              </div>
-              <p id="browser-auth-note" class="hint"></p>
-              <button id="browser-next" type="button" class="home-link" hidden>Проверить сообщения профиля →</button>
-              <div class="settings-columns">
+            <article class="browser-login">
+              <div class="panel browser-status">
+                <svg class="section-icon auth-glyph" viewBox="0 0 24 24" aria-hidden="true"><use href="#login-icon"/></svg>
                 <div>
+                  <div class="settings-heading">
+                    <h2>Вход в TikTok</h2>
+                    <span id="browser-auth-state" class="badge info" role="status">Проверяем…</span>
+                  </div>
+                  <p id="browser-auth-note" class="hint"></p>
+                  <button id="browser-next" type="button" class="home-link" hidden>Проверить сообщения профиля →</button>
+                </div>
+                <div class="browser-selection">
+                  <div class="browser-picker">
+                    <label class="visually-hidden" for="bot-profile">Профиль для входа в TikTok</label>
+                    <svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#profile-icon"/></svg>
+                    <select id="bot-profile" class="select"></select>
+                  </div>
+                  <button class="btn secondary" data-go-view="profiles"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>Создать профиль</button>
+                </div>
+              </div>
+              <div class="settings-columns">
+                <div class="panel">
                   <h3>В приложении</h3>
                   <div class="button-grid">
-                    <button class="btn primary" data-login-method="qr">По QR-коду</button>
-                    <button class="btn secondary" data-login-method="password">По логину и паролю</button>
+                    <button class="btn primary" data-login-method="qr"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h-3v4m7-7v3m-3 4h3"/></svg>По QR-коду</button>
+                    <button class="btn secondary" data-login-method="password"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></svg>По логину и паролю</button>
                   </div>
-                  <p id="simple-login-status" class="hint" role="status">Для входа по QR-коду понадобится телефон с TikTok.</p>
+                  <p id="simple-login-status" class="hint" role="status">Для QR-кода нужен телефон с TikTok.</p>
                   <img id="simple-login-qr" class="login-qr" alt="QR-код для входа в TikTok" hidden />
                   <form id="simple-login-form" class="profile-form" autocomplete="off" hidden>
                     <label id="simple-login-label" for="simple-login-value">Логин или почта</label>
@@ -342,10 +436,10 @@
                     <button id="simple-login-cancel" class="btn secondary">Отмена</button>
                   </div>
                 </div>
-                <div>
+                <div class="panel">
                   <h3>В отдельном окне Chrome</h3>
                   <button id="dedicated-login-open" class="btn secondary">Открыть TikTok</button>
-                  <p class="hint">Войдите в TikTok, закройте окно Chrome и проверьте вход здесь.</p>
+                  <p class="hint">После входа закройте окно Chrome и вернитесь для проверки.</p>
                   <div id="dedicated-login-actions" class="button-grid" hidden>
                     <button id="dedicated-login-verify" class="btn primary">Я вошёл — проверить</button>
                     <button id="dedicated-login-cancel" class="btn ghost">Отменить вход</button>
@@ -375,9 +469,12 @@
                 <button class="btn secondary" type="submit">Восстановить доступ</button>
               </form>
             </article>
-            <article class="panel browser-tools" aria-label="Данные профиля">
-              <details class="disclosure browser-disclosure">
-                <summary>Резервные копии и восстановление</summary>
+            <article class="panel tool-list" aria-label="Данные профиля">
+              <details class="browser-disclosure">
+                <summary>
+                  <span>Резервные копии<small>Сохранить или восстановить вход, удалить старые копии</small></span>
+                  <span id="browser-copy-count" class="browser-stat"></span>
+                </summary>
                 <div class="disclosure-content">
                   <div class="button-grid">
                     <button id="auth-backup-button" class="btn primary">Создать копию авторизации</button>
@@ -392,8 +489,11 @@
                   </div>
                 </div>
               </details>
-              <details class="disclosure browser-disclosure">
-                <summary>Данные браузера и место на диске</summary>
+              <details class="browser-disclosure">
+                <summary>
+                  <span>Данные браузера<small>Открыть папку профиля или очистить кэш</small></span>
+                  <span id="browser-profile-size" class="browser-stat"></span>
+                </summary>
                 <div class="disclosure-content">
                   <div id="browser-storage" class="storage-summary"></div>
                   <dl class="kv" id="browser-kv"></dl>
@@ -403,8 +503,8 @@
                   </div>
                 </div>
               </details>
-              <details class="disclosure browser-disclosure">
-                <summary>Перенос существующей сессии через cURL</summary>
+              <details class="browser-disclosure">
+                <summary><span>Перенос сессии через cURL<small>Использовать существующий вход из обычного Chrome</small></span></summary>
                 <div class="disclosure-content">
                   <p class="hint">Этот способ копирует сессию обычного Chrome. При одновременном выходе на нескольких устройствах используйте отдельный вход выше.</p>
                   <ol class="hint">
@@ -421,18 +521,24 @@
                   <p class="hint">Проверка занимает до 90 секунд. При успехе создаётся резервная копия текущего входа. После отправки поле очищается. Запрос не попадает в журнал.</p>
                 </div>
               </details>
-              <details class="disclosure browser-disclosure">
-                <summary>Копирование старого профиля Chrome</summary>
+              <details class="browser-disclosure">
+                <summary><span>Копирование профиля Chrome<small>Только для старых версий Chrome</small></span></summary>
                 <div class="disclosure-content">
-                  <p class="hint">Для старых профилей Chrome. Современные защищённые cookies этим способом не переносятся.</p>
-                  <label class="field-label" for="chrome-profile">Профиль Chrome</label>
-                  <select id="chrome-profile" class="select"></select>
-                  <label class="field-label" for="import-mode">Режим импорта</label>
-                  <select id="import-mode" class="select">
-                    <option value="tiktok_session">Только авторизация TikTok</option>
-                    <option value="full_profile">Полный профиль Chrome</option>
-                  </select>
-                  <button id="import-button" class="btn primary full">Импортировать профиль</button>
+                  <p class="hint">Современные защищённые cookies этим способом не переносятся.</p>
+                  <div class="chrome-import">
+                    <div>
+                      <label class="field-label" for="chrome-profile">Профиль Chrome</label>
+                      <select id="chrome-profile" class="select"></select>
+                    </div>
+                    <div>
+                      <label class="field-label" for="import-mode">Режим импорта</label>
+                      <select id="import-mode" class="select">
+                        <option value="tiktok_session">Только авторизация TikTok</option>
+                        <option value="full_profile">Полный профиль Chrome</option>
+                      </select>
+                    </div>
+                    <button id="import-button" class="btn primary">Импортировать профиль</button>
+                  </div>
                   <p class="hint">Перед копированием профиля закройте Chrome и остановите отправку.</p>
                 </div>
               </details>
@@ -444,203 +550,226 @@
           <div class="settings-stack">
             <article class="panel telegram-panel">
               <div class="telegram-heading">
-                <h2>Telegram <span class="badge info" id="telegram-state" role="status">Проверяем…</span></h2>
+                <h2><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 3 3 10.5l7.5 2.8L17 21l4-18ZM10.5 13.3 21 3"/></svg>Telegram <span class="badge info" id="telegram-state" role="status" tabindex="-1">Проверяем…</span></h2>
                 <div class="button-grid">
                   <button type="button" class="btn secondary" id="telegram-send-test" hidden>Отправить тест всем</button>
                   <button type="button" class="btn primary" id="telegram-toggle" hidden>Включить бота</button>
                 </div>
+                <p class="hint" id="telegram-guide"></p>
               </div>
-              <p class="hint" id="telegram-guide"></p>
               <form id="telegram-settings-form" autocomplete="off">
-                <fieldset class="telegram-fields settings-columns" disabled aria-label="Настройки Telegram">
-                  <div class="telegram-column">
-                    <h3>Подключение бота</h3>
-                    <p class="hint" id="telegram-setup-help">В BotFather отправьте <code>/newbot</code>. Скопируйте полученный токен сюда.</p>
-                    <label class="field-label" for="telegram-token">Токен BotFather</label>
-                    <input id="telegram-token" class="input" type="password" autocomplete="new-password" placeholder="Вставьте токен" maxlength="220">
-                    <div class="button-grid">
-                      <button type="button" id="telegram-botfather" class="btn secondary">Открыть BotFather</button>
-                      <button type="button" id="telegram-check" class="btn secondary">Проверить токен</button>
+                <details id="telegram-access" open>
+                  <summary hidden>Настройки и доступ <span id="telegram-access-count"></span></summary>
+                  <fieldset class="telegram-fields settings-columns" disabled aria-label="Настройки Telegram">
+                    <div class="telegram-column">
+                      <label class="field-label" for="telegram-token">Токен бота</label>
+                      <p class="hint" id="telegram-setup-help">Отправьте /newbot в BotFather.</p>
+                      <input id="telegram-token" class="input" type="password" autocomplete="new-password" placeholder="Вставьте токен" maxlength="220" aria-describedby="telegram-setup-help">
+                      <div class="button-grid">
+                        <button type="button" id="telegram-botfather" class="home-link"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6m0-6L10 14M9 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-4"/></svg>Открыть BotFather</button>
+                        <button type="button" id="telegram-check" class="home-link"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>Проверить токен</button>
+                      </div>
+                      <label class="field-label" for="telegram-admin">Имя владельца</label>
+                      <input id="telegram-admin" class="input" maxlength="80" required>
                     </div>
-                    <label class="field-label" for="telegram-admin">Имя владельца</label>
-                    <input id="telegram-admin" class="input" maxlength="80" required>
-                  </div>
-                  <div class="telegram-column">
-                    <h3>Права доступа</h3>
-                    <p class="hint">Для поиска нажмите «Начать» в боте. Вводите ID через запятую.</p>
-                    <label class="field-label" for="telegram-admin-ids">Администраторы · полный доступ</label>
-                    <input id="telegram-admin-ids" class="input" placeholder="Ваш Telegram ID" required>
-                    <button type="button" id="telegram-discover" class="btn secondary">Найти мой ID</button>
-                    <div id="telegram-chat-choices"></div>
-                    <label class="field-label" for="telegram-ids">Пользователи · только свой профиль</label>
-                    <textarea id="telegram-ids" class="input" rows="1" placeholder="Необязательно"></textarea>
-                  </div>
-                </fieldset>
+                    <div class="telegram-column">
+                      <label class="field-label" for="telegram-admin-ids">Администраторы <span>Полный доступ</span></label>
+                      <p class="hint" id="telegram-id-help">Нажмите «Начать» в чате с ботом.</p>
+                      <input id="telegram-admin-ids" class="input" placeholder="Telegram ID через запятую" required aria-describedby="telegram-id-help">
+                      <button type="button" id="telegram-discover" class="home-link"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>Найти мой ID</button>
+                      <div id="telegram-chat-choices"></div>
+                      <label class="field-label" for="telegram-ids">Пользователи <span>Только свои профили</span></label>
+                      <textarea id="telegram-ids" class="input" rows="1" placeholder="ID через запятую, необязательно"></textarea>
+                    </div>
+                  </fieldset>
+                </details>
                 <div class="telegram-footer">
-                  <p id="telegram-settings-status" class="hint" role="status"></p>
-                  <button type="submit" class="btn primary" disabled>Сохранить Telegram</button>
+                  <p id="telegram-settings-status" class="hint" role="status" tabindex="-1"></p>
+                  <button type="submit" class="btn primary" disabled><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#save-icon"/></svg>Сохранить Telegram</button>
                   <button type="button" class="btn secondary" id="telegram-reload" hidden>Загрузить сохранённые</button>
                 </div>
               </form>
             </article>
             <article class="panel schedule-panel">
               <div class="settings-heading">
-                <h2>Автозапуск <span id="schedule-mode" class="badge" role="status">Проверяем…</span></h2>
-                <button id="schedule-save" disabled class="btn secondary">Сохранить расписание</button>
+                <h2><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3v4m10-4v4M3 10h18M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Zm4 10 2 2 4-4"/></svg>Автозапуск <span id="schedule-mode" class="badge" role="status" tabindex="-1">Проверяем…</span></h2>
+                <div id="schedule-next" hidden>
+                  <svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM12 6v6l4 2"/></svg>Следующий запуск
+                  <strong></strong><span></span>
+                </div>
+                <button id="schedule-save" disabled class="btn secondary"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#save-icon"/></svg><span>Сохранить расписание</span></button>
               </div>
               <p id="schedule-result" class="hint" role="status"></p>
               <div class="schedule-row">
                 <label class="setting-toggle">
                   <input id="schedule-enabled" disabled type="checkbox" />
                   <span>
-                    <strong>Запуск в фоне</strong>
+                    <strong>Фоновый запуск</strong>
                     <small>При входе в Windows</small>
                   </span>
                 </label>
                 <label class="setting-toggle">
                   <input id="schedule-12h" disabled type="checkbox" />
                   <span>
-                    <strong>Каждые 12 часов</strong>
+                    <strong>Повтор каждые 12 часов</strong>
                     <small>С учётом последней отправки</small>
                   </span>
                 </label>
               </div>
-              <div id="schedule-meta" class="schedule-meta"></div>
+              <p class="hint schedule-meta" id="schedule-meta"></p>
             </article>
-            <article class="panel" data-advanced>
-              <h2>Отправка</h2>
-              <div class="button-grid">
-                <button class="btn secondary" data-go-view="profiles">Открыть профили и очередь</button>
-                <button class="btn secondary" data-action="stop_worker" hidden>Остановить текущую</button>
-                <button class="btn secondary" data-action="restart_worker">Перезапустить</button>
-                <button class="btn secondary" data-action="restart_all" aria-keyshortcuts="Control+Shift+R" title="Перезапустить всё (Ctrl+Shift+R)">Перезапустить всё</button>
-                <button class="btn secondary" data-action="reset_runtime_flags">Снять паузу и запрос остановки</button>
-              </div>
-            </article>
-            <article class="panel" data-advanced>
-              <h2>Обслуживание</h2>
-              <div class="button-grid">
-                <button class="btn secondary" data-action="clear_telegram_lock">Снять блокировку Telegram</button>
-                <button id="worker-self-test-button" class="btn secondary">Проверить отправку</button>
-                <button id="project-backup-button" class="btn secondary">Создать копию исходников</button>
-                <button id="maintenance-button" class="btn secondary">Очистить кэш и старые копии</button>
-                <button class="btn secondary" data-open-kind="project">Открыть проект</button>
-              </div>
-              <pre id="maintenance-result" class="mono-block compact small-block"></pre>
-            </article>
-            <article id="source-updates" class="panel">
-              <h2>Обновление приложения <span class="badge info" id="update-version"></span></h2>
-              <p class="hint" id="update-message" tabindex="-1" role="status">Проверка на GitHub запускается вручную. Перед установкой сохраняется предыдущая версия.</p>
-              <div class="button-grid">
-                <button class="btn primary" id="update-check">Проверить обновления</button>
-                <button class="btn secondary" id="update-status">Проверить локальную копию</button>
-                <button class="btn primary" id="update-install" hidden>Установить</button>
-                <button class="btn secondary" id="update-rollback" hidden>Вернуть версию</button>
-              </div>
-            </article>
+            <div class="panel tool-list">
+              <details id="service-dispatch">
+                <summary><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4v16l15-8L5 4Z"/></svg><span>Отправка<small>Состояние профиля, перезапуск и снятие паузы</small></span></summary>
+                <section class="status-strip" aria-label="Состояние профиля расписания">
+                  <div class="status-pill" id="worker-pill">Отправка</div>
+                  <div class="status-pill" id="telegram-pill">Telegram</div>
+                  <div class="status-pill" id="browser-pill">Browser</div>
+                  <div class="status-pill" id="schedule-pill">Schedule</div>
+                </section>
+                <div class="button-grid">
+                  <button class="btn secondary" data-go-view="profiles"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 20v-1a5 5 0 0 0-5-5H7a5 5 0 0 0-5 5v1m10-13a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0Zm4-3a3.5 3.5 0 0 1 0 7m2 3a5 5 0 0 1 4 5v1"/></svg>Профили и очередь</button>
+                  <button class="btn secondary" data-action="stop_worker" hidden><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14v14H5Z"/></svg>Остановить текущую</button>
+                  <button class="btn secondary" data-action="restart_worker"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v6h6M3.3 10a9 9 0 1 1 .5 6"/></svg>Перезапустить</button>
+                  <button class="btn secondary" data-action="restart_all" aria-keyshortcuts="Control+Shift+R" title="Перезапустить всё (Ctrl+Shift+R)"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v6h6M3.3 10A9 9 0 0 1 20 8M21 20v-6h-6m5.7 0A9 9 0 0 1 4 16"/></svg>Перезапустить всё</button>
+                  <button class="btn secondary" data-action="reset_runtime_flags"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5v14l11-7ZM20 5v14"/></svg>Снять паузу и запрос остановки</button>
+                </div>
+              </details>
+              <details id="service-maintenance">
+                <summary><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 6.5a6 6 0 0 1-7.9 7.9L6.5 20.5a2.1 2.1 0 1 1-3-3l6.1-6.1a6 6 0 0 1 7.9-7.9L14 7l3 3 3.5-3.5Z"/></svg><span>Обслуживание<small>Проверка отправки, резервное копирование и очистка</small></span></summary>
+                <div class="button-grid">
+                  <button class="btn secondary" data-action="clear_telegram_lock"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 10V7a6 6 0 0 1 11.6-2M4 10h16v11H4ZM12 14v3"/></svg>Снять блокировку Telegram</button>
+                  <button id="worker-self-test-button" class="btn secondary"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM7.5 12l3 3 6-6"/></svg>Проверить отправку</button>
+                  <button id="project-backup-button" class="btn secondary"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#copy-icon"/></svg>Создать копию исходников</button>
+                  <button id="maintenance-button" class="btn secondary"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3m-10 0 1 15h12l1-15m-9 4v7m4-7v7"/></svg>Очистить кэш и старые копии</button>
+                  <button class="btn secondary" data-open-kind="project"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#folder-icon"/></svg>Открыть проект</button>
+                </div>
+                <pre id="maintenance-result" class="mono-block compact small-block"></pre>
+              </details>
+            </div>
           </div>
         </section>
 
         <section class="view" id="view-diagnostics" tabindex="-1" aria-labelledby="page-title">
           <div class="content-grid">
-            <article class="panel span-2 diagnostic-toolbar">
-              <div class="diagnostic-heading">
-                <h2>Проверка без отправки</h2>
-                <button id="diagnostic-copy" class="home-link" disabled>Скопировать отчёт</button>
-              </div>
+            <article class="span-2 diagnostic-toolbar" aria-label="Проверка без отправки">
               <div class="diagnostic-actions">
-                <select id="diagnostic-profile" class="select" aria-label="Профиль для проверки"></select>
-                <button id="diagnostic-run" class="btn primary">Проверить приложение</button>
-                <button id="diagnostic-self-test" class="btn secondary" title="Проверить запуск отдельного процесса без открытия браузера">Самотест запуска</button>
+                <div class="diagnostic-picker">
+                  <svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#profile-icon"/></svg>
+                  <select id="diagnostic-profile" class="select" aria-label="Профиль для проверки"></select>
+                </div>
+                <button id="diagnostic-run" class="btn primary" aria-label="Проверить приложение" title="Проверить приложение без отправки и сохранить отчёт"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-9 4 18 3-9h4"/></svg>Проверить</button>
+                <button id="diagnostic-self-test" class="btn secondary" title="Проверить запуск отдельного процесса без открытия браузера и сохранить отчёт">Самотест запуска</button>
+                <button id="diagnostic-copy" class="btn secondary" title="Скопировать отчёт" aria-label="Скопировать отчёт" disabled><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 9h9a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2ZM15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2"/></svg></button>
               </div>
-              <div class="diagnostic-heading diagnostic-outcome">
-                <p id="diagnostic-summary" role="status" aria-live="polite">Выберите профиль и выполните проверку.</p>
-                <button id="diagnostic-current" class="home-link" hidden>Вернуться к текущей проверке</button>
+              <div class="panel diagnostic-feedback">
+                <div class="diagnostic-outcome">
+                  <svg class="check-mark" viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M3 12h4l3-9 4 18 3-9h4"/>
+                    <path d="m5 12 5 5 9-10"/>
+                    <path d="M12 5v9m0 4v.5"/>
+                  </svg>
+                  <div>
+                    <p id="diagnostic-summary" role="status" aria-live="polite">Выберите профиль и выполните проверку.</p>
+                    <button id="diagnostic-current" class="home-link" hidden>Вернуться к текущей проверке</button>
+                    <p id="diagnostic-meta" class="hint"></p>
+                    <p id="diagnostic-test-result" class="hint" role="status"></p>
+                  </div>
+                </div>
+                <div id="diagnostic-counts" class="summary-counts" role="group" aria-label="Итоги проверки" hidden>
+                  <span><b id="check-passed"></b>В норме</span>
+                  <span><b id="check-blockers"></b>Блокировки</span>
+                  <span><b id="check-issues"></b>Замечания</span>
+                  <span><b id="check-unknown"></b>Нет данных</span>
+                </div>
+                <div class="check-notes">
+                  <p id="diagnostic-timing" class="hint" hidden></p>
+                  <div id="diagnostic-comparison" class="hint" hidden></div>
+                </div>
               </div>
-              <p id="diagnostic-meta" class="hint"></p>
-              <p id="diagnostic-timing" class="hint" hidden></p>
-              <p id="diagnostic-test-result" class="hint" role="status"></p>
-              <div id="diagnostic-comparison" class="hint" hidden></div>
             </article>
-            <div class="diagnostic-body span-2">
-              <div id="diagnostic-results"></div>
-              <article class="panel diagnostic-archive">
-                <h2>История профиля</h2>
-                <div id="diagnostic-history" aria-live="polite" tabindex="-1"></div>
-                <button id="diagnostic-retry-history" class="home-link" hidden>Загрузить историю ещё раз</button>
-                <button id="diagnostic-more" class="home-link" hidden>Показать ещё</button>
-                <p class="hint">Проверка и самотест сохраняют отчёт. Просмотр раздела историю не меняет.</p>
-              </article>
+            <div class="diagnostic-body span-2" id="diagnostic-results">
+              <div id="diagnostic-checks"></div>
+              <aside class="diagnostic-records" aria-label="История профиля">
+                <div id="diagnostic-delivery"></div>
+                <article class="panel diagnostic-archive">
+                  <h2><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v6h6M3 10a9 9 0 1 1 2 8M12 7v5l3 2"/></svg>Сохранённые проверки</h2>
+                  <div id="diagnostic-history" aria-live="polite" tabindex="-1"></div>
+                  <button id="diagnostic-retry-history" class="home-link" hidden>Загрузить историю ещё раз</button>
+                  <button id="diagnostic-more" class="home-link" hidden>Показать ещё</button>
+                  <p class="hint">Проверка и самотест не отправляют сообщения.</p>
+                </article>
+              </aside>
             </div>
-            <article class="panel span-2" data-advanced>
-              <div class="panel-title" id="diagnostic-dependencies" tabindex="-1">Зависимости</div>
-              <div id="dependency-list" class="dependency-list"></div>
-            </article>
-            <article class="panel span-2" data-advanced>
-              <div class="panel-title row-title">
-                <span>Файлы проекта</span>
-                <span>
-                  <button class="btn secondary mini" data-export-diagnostics="json">Экспорт JSON</button>
-                  <button class="btn secondary mini" data-export-diagnostics="txt">Экспорт TXT</button>
-                  <button class="btn secondary mini" data-open-kind="project">Открыть проект</button>
-                </span>
-              </div>
-              <div id="file-list" class="file-list"></div>
-            </article>
-          <details id="diagnostic-technical-summary" class="disclosure span-2" data-advanced>
-            <summary>Техническая сводка профиля расписания</summary>
-            <div class="disclosure-content">
-          <div class="content-grid">
-            <article class="panel">
-              <div class="panel-title">Операционная сводка</div>
-              <div id="setup-summary" class="setup-summary"></div>
-              <div id="overview-timeline" class="timeline-list"></div>
-              <div class="button-grid top-gap">
-                <button class="btn secondary" data-go-view="browser">Вход в TikTok</button>
-                <button class="btn secondary" data-go-view="services">Автозапуск</button>
-                <button class="btn secondary" data-open-kind="browser_profile">Открыть профиль</button>
-                <button class="btn secondary" data-open-kind="logs">Логи</button>
-              </div>
-            </article>
-            <article class="panel">
-              <div class="panel-title">Запуски профиля</div>
-              <div id="run-progress" class="run-progress"></div>
-              <pre id="run-state" class="mono-block"></pre>
-              <div id="run-history" class="history-list"></div>
-            </article>
-          </div>
+            <div class="panel tool-list span-2">
+              <details>
+                <summary id="diagnostic-dependencies"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3 7l9 5 9-5-9-5ZM3 7v10l9 5 9-5V7M12 12v10M7.5 4.5l9 5"/></svg>Зависимости</summary>
+                <div id="dependency-list" class="dependency-list"></div>
+              </details>
+              <details>
+                <summary><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#folder-icon"/></svg>Файлы проекта</summary>
+                <div class="button-grid">
+                  <button class="btn secondary" data-export-diagnostics="json">Экспорт JSON</button>
+                  <button class="btn secondary" data-export-diagnostics="txt">Экспорт TXT</button>
+                  <button class="btn secondary" data-open-kind="project">Открыть проект</button>
+                </div>
+                <div id="file-list" class="file-list"></div>
+              </details>
+              <details id="diagnostic-technical-summary">
+                <summary><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H5zM9 8h6M9 12h6M9 16h3"/></svg>Техническая сводка профиля расписания</summary>
+                <div class="disclosure-content">
+                  <div class="content-grid">
+                    <article class="panel">
+                      <div class="panel-title"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>Операционная сводка</div>
+                      <div id="setup-summary" class="setup-summary"></div>
+                      <div id="overview-timeline" class="timeline-list"></div>
+                      <div class="button-grid top-gap">
+                        <button class="btn secondary" data-go-view="browser">Вход в TikTok</button>
+                        <button class="btn secondary" data-go-view="services">Автозапуск</button>
+                        <button class="btn secondary" data-open-kind="browser_profile">Открыть профиль</button>
+                        <button class="btn secondary" data-open-kind="logs">Логи</button>
+                      </div>
+                    </article>
+                    <article class="panel">
+                      <div class="panel-title"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4l14 8-14 8z"/></svg>Запуски профиля</div>
+                      <div id="run-progress" class="run-progress"></div>
+                      <pre id="run-state" class="mono-block"></pre>
+                      <div id="run-history" class="history-list"></div>
+                    </article>
+                  </div>
 
-          <div class="content-grid">
-            <article class="panel span-2">
-              <div class="panel-title row-title">
-                <span>Этапы работы</span>
-                <button id="overview-worker-self-test-button" class="btn secondary mini">Проверить без отправки</button>
-              </div>
-              <div id="worker-lifecycle" class="lifecycle-list"></div>
-            </article>
-          </div>
+                  <div class="content-grid">
+                    <article class="panel span-2">
+                      <div class="panel-title row-title">
+                        <span><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h1m4 0h11M4 12h1m4 0h11M4 19h1m4 0h11"/></svg>Этапы работы</span>
+                        <button id="overview-worker-self-test-button" class="btn secondary">Проверить без отправки</button>
+                      </div>
+                      <div id="worker-lifecycle" class="lifecycle-list"></div>
+                    </article>
+                  </div>
 
-          <div class="content-grid">
-            <article class="panel">
-              <div class="panel-title">Сигналы</div>
-              <div id="health-signals" class="signal-list"></div>
-            </article>
-            <article class="panel">
-              <div class="panel-title">Что сделать</div>
-              <div id="recommendations" class="list-block"></div>
-            </article>
-          </div>
-          <div class="content-grid">
-            <article class="panel span-2">
-              <div class="panel-title row-title">
-                <span>Быстродействие</span>
-                <button class="btn secondary mini" data-open-log-source="app_shell_perf">Открыть лог</button>
-              </div>
-              <div id="performance-summary" class="performance-grid"></div>
-            </article>
-          </div>
+                  <div class="content-grid">
+                    <article class="panel">
+                      <div class="panel-title"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-9 4 18 3-9h4"/></svg>Сигналы</div>
+                      <div id="health-signals" class="signal-list"></div>
+                    </article>
+                    <article class="panel">
+                      <div class="panel-title"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6l2 2 4-4M13 6h7M4 16l2 2 4-4M13 16h7"/></svg>Что сделать</div>
+                      <div id="recommendations" class="list-block"></div>
+                    </article>
+                  </div>
+                  <div class="content-grid">
+                    <article class="panel span-2">
+                      <div class="panel-title row-title">
+                        <span><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18a10 10 0 1 1 18 0M12 14l5-5M4 18h16"/></svg>Быстродействие</span>
+                        <button class="btn secondary" data-open-log-source="app_shell_perf">Открыть лог</button>
+                      </div>
+                      <div id="performance-summary" class="performance-grid"></div>
+                    </article>
+                  </div>
+                </div>
+              </details>
             </div>
-          </details>
           <pre id="setup-report" class="visually-hidden"></pre>
           </div>
         </section>
@@ -674,54 +803,50 @@
               </select>
               <input id="feed-search" type="search" class="input" placeholder="Поиск по ленте" aria-label="Поиск по ленте" maxlength="220">
             </div>
+            <div class="journal-stats summary-counts" id="feed-stats" role="group" aria-label="События в выборке"></div>
             <div class="run-info"><span id="feed-info" class="hint" role="status"></span>
               <button class="home-link" id="feed-reset" hidden>Сбросить фильтры</button></div>
             <div id="feed-list"></div>
           </article>
           <article id="run-archive" class="panel" hidden>
             <div class="run-filters">
-              <label>Профиль<select id="runs-profile" class="select"></select></label>
-              <label>Дата<input type="date" id="runs-date" class="input"></label>
-              <label>Результат<select id="runs-filter" class="select">
+              <select id="runs-profile" class="select" aria-label="Профиль запусков"></select>
+              <input type="date" id="runs-date" class="input" aria-label="Дата запуска">
+              <select id="runs-filter" class="select" aria-label="Результат запуска">
                 <option value="">Все запуски</option>
                 <option value="accepted">Приняты</option>
                 <option value="problem">Требуют проверки</option>
                 <option value="skipped">Пропущены</option>
                 <option value="stopped">Остановлены</option>
                 <option value="check">Тестовые</option>
-              </select></label>
-              <label>Адресат<input type="search" class="input" id="runs-target" placeholder="Поиск по имени"></label>
+              </select>
+              <input type="search" class="input" id="runs-target" placeholder="Поиск по адресату" aria-label="Адресат">
             </div>
+            <div class="journal-stats summary-counts" id="runs-stats" role="group" aria-label="Запуски в выборке"></div>
             <div class="run-info"><span id="runs-info" class="hint" role="status"></span>
               <button class="home-link" id="runs-reset" hidden>Сбросить фильтры</button></div>
             <div id="run-list"></div>
           </article>
           <article id="log-events" hidden class="panel" aria-labelledby="log-title">
-            <div class="event-sources">
-              <h2 class="visually-hidden" id="log-title">События приложения</h2>
-              <select id="log-profile" aria-label="Профиль журнала" class="select"></select>
-              <select id="log-source" class="select" aria-label="Источник событий">
-                  <optgroup label="Профиль">
-                  <option value="log" data-profile="true">Сводка отправки</option>
-                  <option value="worker_stdout" data-profile="true">Технические</option>
-                  <option value="auth_debug" data-profile="true">Вход в TikTok</option>
-                  </optgroup>
-                  <optgroup label="Общие">
-                  <option value="worker_scheduler">Планировщик Windows</option>
-                  <option value="worker_queue">Очередь</option>
-                  <option value="launcher_log">Приложение</option>
-                  <option value="installation">Установка</option>
-                  <option value="telegram_log">Бот Telegram</option>
-                  <option value="app_shell_perf">Быстродействие</option>
-                  </optgroup>
-                </select>
-            </div>
+            <h2 class="visually-hidden" id="log-title">События приложения</h2>
             <div class="event-viewer">
               <div class="event-tools">
-                <label class="event-search">
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/></svg>
-                  <input id="log-search" aria-keyshortcuts="Control+L" type="search" class="input" placeholder="Поиск по записям" aria-label="Поиск по журналу" maxlength="220">
-                </label>
+                <select id="log-profile" aria-label="Профиль журнала" class="select"></select>
+                <select id="log-source" class="select" size="1" aria-label="Источник событий">
+                  <optgroup label="Профиль">
+                    <option value="log" data-profile="true">Сводка отправки</option>
+                    <option value="worker_stdout" data-profile="true">Технические</option>
+                    <option value="auth_debug" data-profile="true">Вход в TikTok</option>
+                  </optgroup>
+                  <optgroup label="Общие">
+                    <option value="worker_scheduler">Планировщик Windows</option>
+                    <option value="worker_queue">Очередь</option>
+                    <option value="launcher_log">Приложение</option>
+                    <option value="installation">Установка</option>
+                    <option value="telegram_log">Бот Telegram</option>
+                    <option value="app_shell_perf">Быстродействие</option>
+                  </optgroup>
+                </select>
                 <select id="log-filter" aria-label="Фильтр событий" class="select">
                   <option value="all">Все события</option>
                   <option value="problems">Ошибки и предупреждения</option>
@@ -730,6 +855,10 @@
                   <option value="success">Успешные</option>
                   <option value="important">Важные</option>
                 </select>
+                <label class="event-search">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/></svg>
+                  <input id="log-search" aria-keyshortcuts="Control+L" type="search" class="input" placeholder="Поиск по записям" aria-label="Поиск по журналу" maxlength="220">
+                </label>
                 <button id="log-pause" type="button" class="event-tool" aria-pressed="false" aria-label="Приостановить просмотр" title="Приостановить просмотр. Запись продолжится">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path class="pause-icon" d="M8 5v14M16 5v14"/><path class="resume-icon" d="m7 4 12 8-12 8z"/></svg>
                   <span>Пауза</span>
@@ -740,7 +869,10 @@
               </div>
               <div class="event-status">
                 <span id="event-mode" role="status"></span>
-                <button id="log-problems" type="button" class="home-link" hidden></button>
+                <div class="event-shortcuts">
+                  <button id="log-problems" type="button" class="home-link" hidden></button>
+                  <button id="log-success" type="button" class="home-link" hidden>Успешные <span></span></button>
+                </div>
                 <button id="log-jump" class="home-link" hidden>К новым</button>
                 <button id="log-reset" class="home-link" hidden>Сбросить фильтры</button>
                 <div class="event-format">
@@ -750,9 +882,9 @@
               </div>
               <div id="event-notice" role="status" hidden></div>
               <pre id="logs" class="log-block" tabindex="0" aria-label="Новые записи сверху"></pre>
-              <div id="logs-meta" class="hint" role="status">Загрузка…</div>
-              <button id="log-extend" class="home-link" hidden>Загрузить ещё</button>
               <div class="log-footer">
+                <div id="logs-meta" class="hint" role="status">Загрузка…</div>
+                <button id="log-extend" class="home-link" hidden>Загрузить ещё</button>
                 <label class="log-limit">Загружать по<input id="log-lines" class="mini-input" type="number" min="40" max="900" step="20" value="160" title="За один раз загружается от 40 до 900 строк" aria-label="Сколько строк загружать за раз" /></label>
                 <div class="log-files">
                   <button class="home-link" data-open-current-log disabled>
@@ -772,10 +904,34 @@
     </div>
 
     <div id="toast" class="toast" role="status" aria-atomic="true"></div>
+    <dialog id="profile-editor" class="confirm-dialog" aria-labelledby="profile-edit-title">
+      <form class="confirm-card" novalidate>
+        <div class="confirm-heading">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#pencil-icon"/></svg>
+          <h2 id="profile-edit-title">Изменить профиль</h2>
+        </div>
+        <div class="profile-edit-fields">
+          <label for="profile-edit-name" class="field-label">Имя в приложении</label>
+          <input id="profile-edit-name" class="input" autocomplete="off" maxlength="96" required autofocus aria-describedby="profile-edit-hint profile-edit-status">
+          <p id="profile-edit-hint">Код профиля <strong id="profile-edit-key"></strong> и вход в TikTok сохранятся.</p>
+          <p id="profile-edit-status" role="status"></p>
+        </div>
+        <div class="confirm-actions">
+          <button type="button" class="btn ghost" id="profile-delete">Удалить</button>
+          <button type="button" class="btn secondary" id="profile-edit-cancel">Отмена</button>
+          <button type="submit" class="btn primary" id="profile-edit-save">Сохранить</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
       <form method="dialog" class="confirm-card">
-        <div class="confirm-kicker">Требуется подтверждение</div>
-        <h2 id="confirm-title">Подтвердить действие</h2>
+        <div class="confirm-heading">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path class="confirm-alert" d="M10.3 4a2 2 0 0 1 3.4 0l8 14a2 2 0 0 1-1.7 3H4a2 2 0 0 1-1.7-3zM12 9v4m0 4h.01"/>
+            <path class="confirm-question" d="M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M9 9a3 3 0 1 1 4.5 2.6C12.5 12.2 12 12.5 12 14m0 3h.01"/>
+          </svg>
+          <h2 id="confirm-title">Подтвердить действие</h2>
+        </div>
         <p id="confirm-message"></p>
         <div class="confirm-actions">
           <button class="btn secondary" value="cancel" autofocus>Отмена</button>
@@ -795,6 +951,7 @@
     <script src="/messages.js"></script>
     <script src="/queue.js"></script>
     <script src="/home.js"></script>
+    <script src="/profile_editor.js"></script>
     <script src="/app.js"></script>
   </body>
 </html>

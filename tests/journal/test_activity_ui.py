@@ -43,7 +43,7 @@ def test_overview_to_archive(desktop, theme, width):
     assert p.locator('.prior-run').count() == 3
     assert 'alpha stopped' in p.inner_text('#home-earlier')
     assert 'Пропущено' not in p.inner_text('#home-earlier')
-    assert p.locator('.availability-row span').all_text_contents() == [
+    assert p.locator('.availability-row strong').all_text_contents() == [
         'alpha проверить', 'alpha готов', 'alpha <рано>']
     assert p.evaluate('document.documentElement.scrollWidth <= innerWidth')
     p.click('#home-all-runs')
@@ -92,6 +92,38 @@ def test_prior_run_opens_its_details_and_survives_refresh(desktop):
     assert entry.get_attribute('data-run') == 'alpha0'
 
 
+@pytest.mark.parametrize('action', ['focus', 'search', 'filter', 'leave'])
+def test_slow_run_shortcut_yields_to_user_input(desktop, action):
+    p = desktop
+    p.route('**/api/profile-overview?*', _overview)
+    p.route('**/api/run-activity?*', _history)
+    p.evaluate('loadHomeProfile()')
+    link = p.locator('.prior-run[data-run="alpha2"]')
+    link.wait_for()
+    pending = []
+    p.route('**/api/run-activity?*', lambda route: pending.append(route))
+    with p.expect_request('**/api/run-activity?*'):
+        link.click()
+    if action == 'leave':
+        p.click('[data-view="messages"]')
+        p.fill('#message-editor', 'Local draft')
+    elif action == 'filter':
+        p.select_option('#runs-filter', 'check')
+    elif action == 'focus':
+        p.focus('#runs-target')
+    else:
+        p.fill('#runs-target', 'имя 2')
+    with p.expect_request_finished(lambda request: request == pending[0].request):
+        _history(pending[0])
+    if action == 'leave':
+        p.evaluate('() => new Promise(requestAnimationFrame)')
+    else:
+        p.wait_for_selector('.run-entry[data-run="alpha2"]')
+    if action != 'filter':
+        assert p.evaluate('document.activeElement.id') == ('message-editor' if action == 'leave' else 'runs-target')
+    assert not p.locator('#run-list details[open]').count()
+
+
 def test_late_home_response_cannot_replace_profile(desktop):
     p = desktop
     pending = []
@@ -125,7 +157,8 @@ def test_updates_need_explicit_confirmation(desktop, action):
             'message': 'Перезапустите приложение' if endpoint == action else 'Готово'}})
 
     page.route('**/api/updates/*', respond)
-    page.evaluate('applyUiMode("advanced");activateView("services")')
+    page.evaluate('activateView("services")')
+    page.click('#source-updates > summary')
     assert not received
     first = 'check' if action == 'install' else 'status'
     page.click('#update-' + first)
@@ -182,7 +215,8 @@ def test_failed_update_request_clears_previous_actions(desktop, action, http_sta
         route.fulfill(json={'ok': True, 'data': {'current_version': '2.3.1', 'rollback_token': ''}})
 
     page.route('**/api/updates/*', respond)
-    page.evaluate('applyUiMode("advanced");activateView("services")')
+    page.evaluate('activateView("services")')
+    page.click('#source-updates > summary')
     page.click('#update-check')
     page.wait_for_selector('#update-install')
     page.click('#update-' + action)

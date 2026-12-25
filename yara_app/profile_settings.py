@@ -11,6 +11,18 @@ from urllib.parse import unquote, urlparse
 RECOVERY_NOTICE = 'Прежние настройки не найдены. Проверьте профиль расписания и режим перед снятием паузы.'
 
 
+def is_archived(record) -> bool:
+    return isinstance(record, dict) and bool(record.get('archived'))
+
+
+def first_profile_key(profiles, default='') -> str:
+    if isinstance(profiles, list):
+        profiles = legacy_profile_mapping(profiles)
+    if not isinstance(profiles, dict):
+        return default
+    return next((key for key, raw in profiles.items() if not is_archived(raw)), default)
+
+
 def recovery_defaults(profiles) -> dict:
     """Never infer permission to send from an old recipient list alone."""
     if isinstance(profiles, list):
@@ -18,9 +30,11 @@ def recovery_defaults(profiles) -> dict:
     if not isinstance(profiles, dict):
         raise ValueError('Не удалось прочитать список профилей.')
     for record in profiles.values():
+        if is_archived(record):
+            continue
         targets = record.get('targets') if isinstance(record, dict) else record
         if targets:
-            return {'active_profile': next(iter(profiles)), 'dry_run': True, 'paused': True, 'settings_recovered_at': time.time()}
+            return {'active_profile': first_profile_key(profiles), 'dry_run': True, 'paused': True, 'settings_recovered_at': time.time()}
     return {}
 
 
@@ -66,7 +80,7 @@ def profile_record(payload, key: str, *, update: bool = False) -> dict:
             raw = {'targets': raw}
             if update:
                 payload[key] = raw
-        if isinstance(raw, dict):
+        if isinstance(raw, dict) and not is_archived(raw):
             return raw
     raise ValueError('Профиль не найден. Обновите список профилей.')
 

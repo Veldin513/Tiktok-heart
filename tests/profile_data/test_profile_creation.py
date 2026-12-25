@@ -3,6 +3,8 @@ import json
 import pytest
 
 from app_shell.server import AppShellHandler
+from tests.support.project import write_json, write_text
+from yara_app.native_login import LOGIN_PENDING
 from yara_app.project_adapter import ProjectAdapter, WorkerBusyError, WorkerStatus
 from yara_app.ttbot import models
 
@@ -122,15 +124,20 @@ def test_saved_duplicate_blocks_only_that_profile_until_corrected(tmp_path, monk
     assert adapter.queue_snapshot('one')['ready_count'] == 1
 
 
-def test_profile_and_target_api_save_only_selected_profile(tmp_path, monkeypatch):
-    adapter = make_adapter(tmp_path, monkeypatch)
-    before = json.loads(adapter.profiles_path.read_text())
+def local_commands(adapter):
     handler = object.__new__(AppShellHandler)
     handler.adapter = adapter
     results = []
     handler._send_json = results.append
-    handler._dispatch_command("/api/profile-action", {'action': 'create', 'profile_key': 'second'})
-    handler._dispatch_command("/api/target-action", {
+    return handler._dispatch_command, results
+
+
+def test_profile_and_target_api_save_only_selected_profile(tmp_path, monkeypatch):
+    adapter = make_adapter(tmp_path, monkeypatch)
+    before = json.loads(adapter.profiles_path.read_text())
+    dispatch, results = local_commands(adapter)
+    dispatch("/api/profile-action", {'action': 'create', 'profile_key': 'second'})
+    dispatch("/api/target-action", {
         'action': 'add', 'profile_key': 'second', 'target_name': 'Friend', 'profile_url': '@example_test',
     })
     saved = json.loads(adapter.profiles_path.read_text())
@@ -142,6 +149,99 @@ def test_profile_and_target_api_save_only_selected_profile(tmp_path, monkeypatch
         adapter.create_profile('SECOND')
     with pytest.raises(ValueError, match='уже'):
         adapter.add_target('second', 'Other name', '@example_test')
+
+
+@pytest.fixture
+def profile_adapter(tmp_path, monkeypatch):
+    adapter = make_adapter(tmp_path, monkeypatch)
+    monkeypatch.setattr('yara_app.profile_management.chrome_profile_running', lambda path: False)
+    write_json(adapter.control_state_path, {'active_profile': 'main'})
+    write_json(adapter.profiles_path, {'main': [], 'second': {
+        'name': 'Old', 'telegram_owner_id': 31415, 'enabled': True,
+        'targets': [{'name': 'Friend', 'url': 'https://www.tiktok.com/@demo'}],
+        'message_settings': {'source': 'personal', 'messages': ['Hi']},
+    }})
+    return adapter
+
+
+def test_profile_rename_archive_restore_api_preserves_data(tmp_path, profile_adapter, monkeypatch):
+    adapter = profile_adapter
+    monkeypatch.setattr(adapter, 'get_telegram_bot_status', lambda: WorkerStatus(False, None))
+    monkeypatch.setattr(adapter, 'list_google_chrome_profiles', list)
+    monkeypatch.setattr(adapter, 'browser_profile_summary', lambda key: {})
+    monkeypatch.setattr(adapter, 'get_worker_schedule_status_cached', lambda: {'installed': False})
+    monkeypatch.setattr(adapter, 'dependency_report', lambda: {'modules': []})
+    monkeypatch.setattr(adapter, 'runtime_preflight', lambda deps: {})
+    folder = tmp_path / 'profiles/second'
+    files = [folder / 'logs/tiktok_bot.log', folder / 'browser/user_data/Default/Preferences']
+    for path in files:
+        write_text(path, 'original')
+    dispatch, results = local_commands(adapter)
+
+    def edit(action, entry, **fields):
+        dispatch('/api/profile-action', {
+            'action': action, 'profile_key': entry['key'], 'revision': entry['edit_revision'], **fields,
+        })
+
+    original_targets = adapter.get_profiles()[1].raw['targets']
+    original = adapter.diagnostics()['profiles']['items'][1]
+    edit('rename', original, name='Рабочий')
+    renamed = adapter.diagnostics()['profiles']['items'][1]
+    assert (renamed['key'], renamed['label']) == ('second', 'Рабочий')
+    with pytest.raises(ValueError):
+        edit('rename', original, name='Устарело')
+    with pytest.raises(ValueError):
+        edit('archive', original)
+    edit('archive', renamed)
+    profiles = adapter.diagnostics()['profiles']
+    assert profiles['total'] == 1 and [item['key'] for item in profiles['items']] == ['main']
+    archived, = adapter.get_archived_profiles()
+    assert archived.raw['source']['archived'] is True and not archived.enabled
+    assert profiles['archived'] == [{
+        'key': 'second', 'label': 'Рабочий',
+        'edit_revision': adapter.profile_edit_revision(archived.key, archived.raw['source']),
+    }]
+    assert all(path.is_file() for path in files)
+    with pytest.raises(ValueError):
+        adapter.create_profile('SECOND')
+    with pytest.raises(ValueError):
+        edit('restore', renamed)
+    edit('restore', profiles['archived'][0])
+    with pytest.raises(ValueError):
+        edit('archive', renamed)  # A previous confirmation must expire even when all visible data matches.
+    assert results == [{'ok': True, 'data': {'key': 'second', 'label': 'Рабочий'}}] * 3
+    profiles = adapter.diagnostics()['profiles']
+    assert not profiles['archived'] and profiles['total'] == 2
+    assert profiles['items'][1]['edit_revision'] != renamed['edit_revision']
+    main, restored = adapter.get_profiles()
+    assert main.active and restored.enabled
+    assert (restored.key, restored.label) == ('second', 'Рабочий')
+    assert restored.raw['source']['telegram_owner_id'] == 31415
+    assert restored.raw['targets'] == original_targets
+    assert adapter.get_profile_messages('second')['text'] == 'Hi'
+    assert all(path.read_text(encoding='utf-8').startswith('original') for path in files)
+
+
+@pytest.mark.parametrize('reason', ['schedule', 'worker', 'waiting', 'awaiting_login', 'current', 'login'])
+def test_archive_refuses_scheduled_or_busy_profile(profile_adapter, monkeypatch, reason):
+    adapter = profile_adapter
+    main, second = adapter.get_profiles()
+    entry = main if reason == 'schedule' else second
+    if reason == 'worker':
+        monkeypatch.setattr(adapter, 'get_worker_status', lambda: WorkerStatus(True, 123))
+        monkeypatch.setattr(adapter, '_running_worker_profile', lambda status: second.key)
+    elif reason == 'login':
+        write_json(adapter.base_dir / 'profiles/second/browser' / LOGIN_PENDING, {})
+    elif reason != 'schedule':
+        job = dict(id='test', profile=second.key, fingerprint='', ignore_cooldown=False, boot_force=False, dry_run=True)
+        queue = {'waiting': [], 'history': []}
+        queue[reason] = job if reason == 'current' else [job]
+        write_json(adapter.worker_queue().path, queue)
+    before = adapter.profiles_path.read_bytes()
+    revision = adapter.profile_edit_revision(entry.key, entry.raw['source'])
+    with pytest.raises(ValueError if reason == 'schedule' else WorkerBusyError):
+        adapter.archive_profile(entry.key, revision)
+    assert adapter.profiles_path.read_bytes() == before
 
 
 @pytest.mark.parametrize('key', ['../escape', 'CON', 'LPT1', 'bad/name', '', 'a' * 49])

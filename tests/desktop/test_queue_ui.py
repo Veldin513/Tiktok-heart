@@ -65,7 +65,10 @@ def test_search_keeps_profile_and_draft_until_selection(queue_page, width, theme
     assert page.input_value('#new-target-name') == ''
     search.fill('нет совпадений')
     assert page.inner_text('#profile-search-summary') == 'Профили не найдены'
+    assert page.is_visible('#profile-search-help') and page.is_hidden('.profile-guide')
+    assert page.inner_text('#target-profile-caption') == 'Рабочий'
     page.click('#profile-search-clear')
+    assert page.is_hidden('#profile-search-help')
     assert page.locator('.profile-item:visible').count() == 3
     assert search.evaluate('el => document.activeElement === el')
     search.fill('beta')
@@ -199,8 +202,11 @@ def test_streak_draft_survives_countdown_but_never_moves_to_another_target(queue
     assert field.input_value() == '19'
     assert page.locator('.streak-draft').is_visible()
     assert field.evaluate('el => document.activeElement === el')
+    copy = page.locator('#targets-list [data-copy-text]').first
+    copy.focus()
     target['state']['ready'] = True
     page.evaluate('refresh({full:true})')
+    assert copy.evaluate('el => document.activeElement === el')
     assert field.input_value() == '19'
     assert page.locator('[data-target-action="reset_cooldown"]').is_hidden()
     target['url'] = '@other'

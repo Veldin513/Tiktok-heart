@@ -29,12 +29,12 @@ def test_diagnostics_follow_the_profile_being_edited(desktop, view, selector):
     assert page.input_value('#launch-profile') == 'alpha'
 
 
-@pytest.mark.parametrize('mode', ['simple', 'advanced'])
-def test_summary_fits_minimum_desktop_window(desktop, mode):
+@pytest.mark.parametrize('theme', ['light', 'dark'])
+def test_summary_fits_minimum_desktop_window(desktop, theme):
     page, diag = desktop
     diag['app']['version'] = '2.2.0'
     page.set_viewport_size({'width': 980, 'height': 680})
-    page.evaluate('mode => applyUiMode(mode)', mode)
+    page.evaluate('theme => applyTheme(theme)', theme)
     page.evaluate('refresh({full:true})')
     assert page.locator('.home-system-summary').evaluate(
         'el => el.getBoundingClientRect().bottom <= innerHeight && el.scrollWidth <= el.clientWidth')
@@ -44,8 +44,9 @@ def test_summary_fits_minimum_desktop_window(desktop, mode):
 def test_navigation_resets_scroll_and_home_sections_open_the_expected_view(desktop):
     page, _ = desktop
     page.set_viewport_size({'width': 990, 'height': 530})
-    page.click('#mode-toggle')
+    assert page.locator('[data-view="logs"]').is_visible()
     page.click('[data-view="services"]')
+    assert page.locator('#service-dispatch > summary').is_visible()
     page.evaluate('window.scrollTo(0,document.documentElement.scrollHeight)')
     assert page.evaluate('scrollY') > 0
     page.click('[data-view="profiles"]')
@@ -305,8 +306,8 @@ def test_restart_prompts_for_scheduled_profile_and_mode(desktop, action, dry_run
     diag['profiles']['items'][0]['launch_revision'] = 'rev-alpha'
     page.evaluate('state.autoRefresh = false; refresh({full:true})')
     page.select_option('#launch-profile', 'beta')
-    page.evaluate('applyUiMode("advanced")')
     page.click('[data-view="services"]')
+    page.click('#service-dispatch > summary')
     writes = []
 
     def restart(route):
@@ -390,8 +391,9 @@ def test_dialog_keeps_original_worker_and_jobs_during_refresh(desktop, action):
     diag['worker_queue'].update(current={'pid': 42, 'started_at': 95.25, 'profile': 'alpha'},
                                 waiting=[{'profile': 'beta', 'position': 1}], cancel_token='old-all',
                                 resume_token='old-waiting')
-    page.evaluate('state.autoRefresh = false; applyUiMode("advanced"); refresh({full:true})')
+    page.evaluate('state.autoRefresh = false; refresh({full:true})')
     page.click('[data-view="services"]')
+    page.click('#service-dispatch > summary')
     writes = []
 
     def reject(route):
@@ -445,7 +447,7 @@ def test_controls_read_back_state_after_lost_reply_without_resending(desktop, ou
     queue = diag['worker_queue']
     queue.update(waiting=[{'profile': 'beta', 'position': 1}], resume_token='waiting',
                  paused=outcome == 'resume', current=job if stop else None)
-    page.evaluate('state.autoRefresh = false; applyUiMode("advanced"); refresh({full:true})')
+    page.evaluate('state.autoRefresh = false; refresh({full:true})')
     writes = []
 
     def lose_reply(route):
@@ -464,6 +466,7 @@ def test_controls_read_back_state_after_lost_reply_without_resending(desktop, ou
     page.route('**/api/action', lose_reply)
     if stop:
         page.click('[data-view="services"]')
+        page.click('#service-dispatch > summary')
         page.click('[data-action="stop_worker"]')
         page.click('#confirm-accept')
     else:

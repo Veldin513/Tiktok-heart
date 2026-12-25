@@ -4,7 +4,21 @@ const journal = (() => {
   let subscription = null;
   let page = null;
   let names = new Map();
-  let rendered = "";
+
+  function emptyState(title, detail = "", kind = "empty") {
+    const icon = {
+      empty: "M3 13l3-9h12l3 9v7H3zM3 13h5l2 3h4l2-3h5",
+      search: "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 6 6",
+      warning: "M12 3 2 20h20ZM12 9v5m0 3h.01",
+    }[kind];
+    return '<span class="journal-empty" data-kind="' + kind + '" role="status">' +
+      '<svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="' + icon + '"/></svg>' +
+      '<strong>' + escapeHtml(title) + '</strong>' + (detail ? '<span>' + escapeHtml(detail) + '</span>' : "") + '</span>';
+  }
+
+  function noMatches() {
+    return emptyState("Совпадений нет", "Измените запрос или сбросьте фильтры.", "search");
+  }
 
   function clearIssue() {
     $("#log-live").hidden = true;
@@ -78,21 +92,23 @@ const journal = (() => {
     const source = run ? (run.check ? "Проверка" : "Запуск") :
       Array.from($("#log-source").options).find(o => o.value === entry.source)?.text || "Приложение";
     const title = run ? activity.runLabel(run) : entry.message;
-    const status = run?.outcome.kind || ({error: "bad", success: "ok", warning: "warn"})[entry.kind] || "info";
+    const status = run ? activity.resultKind(run) : ({error: "bad", success: "ok", warning: "warn"})[entry.kind] || "info";
     const details = run ? [run.reason, ...(run.targets || []).flatMap(t => [t.name, t.label]),
       ...(run.steps || []).map(s => s.label)] : [];
     const search = [profile, source, title, ...details].join(" ").toLowerCase();
-    return {entry, profile, source, title, status, search};
+    return {entry, profile, source, title, status, search, details};
   }
 
-  function row({entry, profile, source, title, status}) {
+  function row({entry, profile, source, title, status, details}, query) {
     const run = entry.run;
     const time = entry.at ? new Date(entry.at * 1000).toLocaleTimeString("ru-RU") : "—";
     const meta = [source, profile, entry.count > 1 && "× " + entry.count].filter(Boolean).join(" · ");
-    const note = run?.reason && run.reason !== title ? run.reason : "";
-    const body = '<time>' + time + '</time><span class="feed-dot result-' + escapeHtml(status) +
+    const match = query && ![meta, title].some(text => text?.toLowerCase().includes(query)) &&
+      details.find(text => text?.toLowerCase().includes(query));
+    const note = match || (run?.reason !== title && run?.reason);
+    const body = '<time>' + time + '</time><span class="feed-icon result-' + escapeHtml(status) +
       '" aria-hidden="true"></span><span class="feed-text"><small>' + escapeHtml(meta) + '</small>' +
-      '<span class="feed-title' + (run || status === "bad" ? ' result-' + escapeHtml(status) : '') + '">' +
+      '<span class="feed-title">' +
       escapeHtml(title) + '</span>' + (note ? '<small>' + escapeHtml(note) + '</small>' : '') + '</span>';
     if (!run) return '<div class="feed-row">' + body + '</div>';
     const id = run.run_id && JSON.stringify([entry.profile_key, run.run_id]);
@@ -106,8 +122,13 @@ const journal = (() => {
     if (!page) return;
     const matches = page.items.filter(item => (!filter || (filter === "problem"
       ? ["bad", "warn"].includes(item.status) : topic(item.entry) === filter)) && item.search.includes(query));
+    activity.showStats("#feed-stats", matches, [
+      ["Успешные", "ok", item => item.status === "ok"],
+      ["Замечания", "warn", item => item.status === "warn"],
+      ["Ошибки", "bad", item => item.status === "bad"],
+    ]);
     const hints = [page.limited ? "Показаны последние события" : "",
-      page.unavailable ? "Не все источники доступны" : "",
+      page.unavailable && page.items.length ? "Не все источники доступны" : "",
       (filter || query) && "Найдено " + matches.length + " из " + page.items.length].filter(Boolean);
     $("#feed-info").textContent = hints.join(" · ");
     const today = activity.dayOf(Date.now() / 1000);
@@ -122,25 +143,44 @@ const journal = (() => {
         html += '<h3 class="feed-day">' + escapeHtml(caption) + '</h3>';
         previous = day;
       }
-      html += row(item);
+      html += row(item, query);
     }
-    if (!html) html = '<p class="hint">' + (page.items.length ? "Совпадений нет." :
-      "Пока нет записей. Здесь появятся запуски и действия приложения.") + '</p>';
-    if (html === rendered) return;
-    const list = $("#feed-list");
-    const opened = new Set([...list.querySelectorAll("details[open]")].map(el => el.dataset.run).filter(Boolean));
-    const focused = document.activeElement?.closest("#feed-list details")?.dataset.run;
-    list.innerHTML = rendered = html;
-    for (const record of list.querySelectorAll("details")) {
-      if (opened.has(record.dataset.run)) record.open = true;
-      if (focused && focused === record.dataset.run) record.querySelector("summary").focus({preventScroll: true});
+    if (!html) html = page.items.length ? noMatches() : page.unavailable
+      ? emptyState("Не все источники доступны", "Обновите ленту позже.", "warning")
+      : emptyState("Пока нет записей", "Здесь появятся запуски и действия приложения.");
+    renderRows($("#feed-list"), html, query);
+  }
+
+  function renderRows(list, html, query = "") {
+    let anchor, top;
+    if (list._markup !== html) {
+      const opened = new Set([...list.querySelectorAll("details[open]")].map(el => el.dataset.run).filter(Boolean));
+      const focused = list.contains(document.activeElement) && document.activeElement.closest("details")?.dataset.run;
+      if (focused && window.scrollY) top = document.activeElement.getBoundingClientRect().top;
+      updateMarkup(list, html);
+      for (const record of list.querySelectorAll("details")) {
+        if (opened.has(record.dataset.run)) record.open = true;
+        if (focused && focused === record.dataset.run) anchor = record.querySelector("summary");
+      }
+      list._query = "";
+    }
+    if (query !== list._query) {
+      const fields = list.id === "run-list" ? "summary small, .run-target strong" :
+        ".feed-text > *, .run-body p, .run-target > *, .run-steps li > span:first-of-type";
+      highlightMatches(list.querySelectorAll(fields), query);
+      list._query = query;
+    }
+    if (anchor) {
+      anchor.focus({preventScroll: true});
+      // Newer entries and search highlights can move the row being read.
+      if (top >= 0 && top < innerHeight) window.scrollBy({top: anchor.getBoundingClientRect().top - top, behavior: "instant"});
     }
   }
 
   function clear() {
     page = null;
-    rendered = "";
-    $("#feed-list").replaceChildren();
+    updateMarkup($("#feed-stats"), "");
+    renderRows($("#feed-list"), "");
   }
 
   async function loadFeed(request) {
@@ -161,10 +201,12 @@ const journal = (() => {
     if (page?.key !== key) {
       clearIssue();
       clear();
+      render();
     }
     const info = $("#feed-info");
     if (key && !names.has(key)) {
-      info.textContent = "Выберите доступный профиль.";
+      info.textContent = "";
+      renderRows($("#feed-list"), emptyState("Выберите доступный профиль", "Можно также открыть ленту всех профилей."));
       return;
     }
     if (!page) info.textContent = "Загружаем события…";
@@ -178,11 +220,21 @@ const journal = (() => {
     } catch (error) {
       if (request !== state.logRequest || readFailed(error, page)) return;
       clear();
-      info.textContent = "Не удалось открыть ленту. " + error.message;
+      info.textContent = "";
+      renderRows($("#feed-list"), emptyState("Не удалось открыть ленту", error.message, "warning"));
     }
   }
 
   function bind() {
+    // A changed pinned filter should reveal the count and first match. Background reads leave scrolling alone.
+    for (const bar of document.querySelectorAll(".feed-filters, .run-filters")) {
+      bar.addEventListener("input", () => {
+        const panel = bar.parentElement;
+        if (panel.getBoundingClientRect().top < parseFloat(getComputedStyle(bar).top)) {
+          panel.scrollIntoView({block: "start", behavior: "instant"});
+        }
+      });
+    }
     $("#journal-retry").onclick = async event => {
       const button = event.currentTarget;
       const focused = document.activeElement === button;
@@ -209,8 +261,9 @@ const journal = (() => {
     };
     $("#feed-reset").onclick = () => {
       for (const selector of ["#feed-profile", "#feed-filter", "#feed-search"]) $(selector).value = "";
+      $("#feed-search").focus({preventScroll: true});
       loadLogs();
     };
   }
-  return {bind, loadFeed, watch, stopWatch, clearIssue, readSucceeded, readFailed};
+  return {bind, loadFeed, watch, stopWatch, clearIssue, readSucceeded, readFailed, emptyState, noMatches, renderRows};
 })();
