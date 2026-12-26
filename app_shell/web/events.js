@@ -5,24 +5,6 @@ let eventSnapshot = null;
 let switchedPosition = null;
 const rawSources = new Set();
 
-function updateJumpButton() {
-  const box = $("#logs");
-  const bottom = state.logSource === "worker_stdout";
-  const distance = bottom ? box.scrollHeight - box.clientHeight - box.scrollTop : box.scrollTop;
-  const jump = $("#log-jump");
-  const history = eventScroll.browsing();
-  jump.hidden = !eventPage || (!history && distance < 50);
-  if (!jump.hidden) jump.textContent = history ? "К последним" : bottom ? "Вниз" : "Наверх";
-}
-
-function setRawMode(raw, mirrors = false) {
-  const button = $("#log-raw");
-  button.setAttribute("aria-pressed", String(raw));
-  button.textContent = mirrors && state.logSource === "worker_stdout"
-    ? (raw ? "Скрыть копии" : "Показать копии")
-    : (raw ? "К таблице" : "Исходный текст");
-}
-
 function readingEventHistory() {
   return !$("#log-events").hidden && (eventViewPaused() || eventScroll.browsing());
 }
@@ -51,7 +33,6 @@ function updateEventMode() {
 function updateEventCount() {
   if (!eventPage) return;
   const {count, total, copies, modified} = eventPage;
-  updateJumpButton();
   const grouped = Number($("#logs").dataset.grouped) || 0;
   $("#logs-meta").textContent = [
     "Показано " + (count - grouped) + " из " + total + (eventPage.partial ? " загруженных" : ""),
@@ -73,27 +54,15 @@ function chooseLogSource(name) {
 function showLogMessage(markup) {
   eventSnapshot = null;
   eventPage = null;
-  $("#log-jump").hidden = true;
   $("#event-notice").hidden = true;
   $("#log-raw").hidden = true;
-  $("#log-problems").hidden = true;
   $("#log-copy").disabled = true;
   $("#logs").dataset.grouped = "0";
   updateMarkup($("#logs"), markup);
   $("#logs").classList.add("log-empty");
   eventScroll.clear();
-  state.currentLogPath = "";
-  const technical = state.logSource === "worker_stdout";
-  $("#log-events h2").textContent = technical ? "Технические подробности" : "События приложения";
-  const alternate = $("#log-alternate");
-  alternate.hidden = !technical;
-  alternate.dataset.source = "log";
-  alternate.textContent = "К сводке";
-  alternate.classList.remove("has-error");
+  updateLogSource();
   updateLogCounts();
-  $("[data-open-current-log]").disabled = true;
-  $("#log-folder").disabled = true;
-  delete $("#log-folder").dataset.openPath;
 }
 
 function updateLogCounts(counts = {}) {
@@ -169,6 +138,7 @@ function logEmptyState(data, total, copies) {
 // Search the loaded window locally. Filtering never reads a
 // changing file under a paused view, or sends the search term to the server.
 function filterEventPage(keepPosition = false) {
+  clearTimeout(state.logSearchTimer);
   const page = eventSnapshot;
   if ($("#log-events").hidden || state.activeView !== "logs") return;
   const filter = $("#log-filter").value;
@@ -183,7 +153,10 @@ function filterEventPage(keepPosition = false) {
   const counts = {all: 0, errors: 0, warnings: 0, important: 0, success: 0};
   const severity = {error: ["errors", "important"], warning: ["warnings", "important"], success: ["success", "important"]};
   const lines = [];
+  let copies = 0;
   for (const [index, original] of source.entries()) {
+    // Hidden copies must not inflate the error badge or a filter with no visible rows.
+    if (technical && !search && original.mirrored) { copies++; continue; }
     const row = technical ? workerEvent(original) : original;
     if (search && !row.text.toLowerCase().includes(search)) continue;
     counts.all++;
@@ -194,10 +167,10 @@ function filterEventPage(keepPosition = false) {
       lines.push(raw ? {...row, raw_index: index} : row);
     }
   }
-  renderLogsPayload({...page, lines, filter, counts, shown: lines.length, total: source.length}, keepPosition);
+  renderLogsPayload({...page, lines, filter, counts, copies, shown: lines.length, total: source.length - copies}, keepPosition);
 }
 
-function renderLogsPayload(data, keepPosition) {
+function updateLogSource(data = {}) {
   const source = $("#log-source");
   const options = JSON.stringify(data.options || []);
   if (data.options?.length && source.dataset.options !== options) {
@@ -214,38 +187,52 @@ function renderLogsPayload(data, keepPosition) {
     }
     source.replaceChildren(...groups.filter(group => group.children.length));
   }
-  const technical = data.name === "worker_stdout";
-  source.value = data.name;
+  const technical = state.logSource === "worker_stdout";
+  source.value = state.logSource;
   $("#log-events h2").textContent = technical ? "Технические подробности" : "События приложения";
-  updateLogCounts(data.counts);
   state.currentLogPath = data.path || "";
   $("[data-open-current-log]").disabled = !data.path || !data.exists;
-  $("#log-folder").dataset.openPath = state.currentLogPath;
-  $("#log-folder").disabled = !data.path;
-  if (document.activeElement !== $("#log-lines")) $("#log-lines").value = data.line_limit || 160;
-  const lines = data.lines || [];
+  const folder = $("#log-folder");
+  folder.disabled = !data.path;
+  if (data.path) folder.dataset.openPath = data.path;
+  else delete folder.dataset.openPath;
+  if (data.name && document.activeElement !== $("#log-lines")) $("#log-lines").value = data.line_limit || 160;
+  $("#logs").setAttribute("aria-label", technical ? "Технические строки, новые внизу" : "События, новые вверху");
+  const alternate = $("#log-alternate");
+  alternate.hidden = !technical && data.alternate !== "worker_stdout";
+  alternate.dataset.source = technical ? "log" : "worker_stdout";
+  alternate.textContent = technical ? "К сводке"
+    : data.process_error_at ? "Посмотреть ошибку" : "Технические подробности";
+  alternate.classList.toggle("has-error", Boolean(data.process_error_at));
+}
+
+function renderLogsPayload(data, keepPosition) {
+  const technical = data.name === "worker_stdout";
+  updateLogCounts(data.counts);
+  const {lines = [], copies = 0} = data;
   const loaded = eventSnapshot.lines || [];
   const mirrors = technical && loaded.some(line => line.mirrored);
-  setRawMode(rawSources.has(data.name), mirrors && !data.raw_lines);
-  const summary = $("#log-raw").getAttribute("aria-pressed") !== "true" && !$("#log-search").value.trim();
-  const visible = summary && data.name === "worker_stdout" ? lines.filter(line => !line.mirrored) : lines;
-  const copies = lines.length - visible.length;
-  const count = (data.shown ?? lines.length) - copies;
+  const raw = rawSources.has(data.name);
+  const button = $("#log-raw");
+  button.setAttribute("aria-pressed", String(raw));
+  button.textContent = mirrors && !data.raw_lines ? (raw ? "Скрыть копии" : "Показать копии")
+    : (raw ? "К таблице" : "Исходный текст");
+  const count = data.shown ?? lines.length;
   const total = data.total ?? lines.length;
-  $("#log-raw").hidden = !data.raw_lines && (!loaded.length ||
+  button.hidden = !data.raw_lines && (!loaded.length ||
     (technical && !mirrors && !loaded.some(line => line.converted || /\[\w+\]\s+#[\da-f]{8} · /i.test(line.text))));
-  $("#logs").classList.toggle("log-empty", !visible.length);
-  if (visible.length) {
+  $("#logs").classList.toggle("log-empty", !lines.length);
+  if (lines.length) {
     $("#logs")._markup = null;
     $("#logs > .journal-empty")?.remove();
-    renderLogLines(visible, technical, keepPosition);
+    renderLogLines(lines, technical, keepPosition);
   } else {
-    updateMarkup($("#logs"), logEmptyState(data, total, copies));
+    updateMarkup($("#logs"), logEmptyState(data, total, total ? 0 : copies));
     $("#logs").dataset.grouped = "0";
   }
-  $("#log-copy").disabled = !visible.length;
-  $("#logs").setAttribute("aria-label", technical ? "Технические строки, новые внизу" : "События, новые вверху");
-  eventPage = {count, total, copies, modified: data.modified_at, partial: data.older || eventScroll.browsing()};
+  $("#log-copy").disabled = !lines.length;
+  eventPage = {count, total, copies, modified: data.modified_at, partial: data.older || eventScroll.browsing(),
+    search: $("#log-search").value};
   updateEventCount();
   updateEventMode();
   const notice = $("#event-notice");
@@ -256,12 +243,6 @@ function renderLogsPayload(data, keepPosition) {
     data.truncated && "Строка длиннее 2 МБ пропущена.",
   ].filter(Boolean).join(" ");
   notice.hidden = !notice.textContent;
-  const alternate = $("#log-alternate");
-  alternate.hidden = !technical && data.alternate !== "worker_stdout";
-  alternate.dataset.source = technical ? "log" : "worker_stdout";
-  alternate.textContent = technical ? "К сводке"
-    : data.process_error_at ? "Посмотреть ошибку" : "Технические подробности";
-  alternate.classList.toggle("has-error", Boolean(data.process_error_at));
   eventScroll.sync();
 }
 
@@ -271,13 +252,13 @@ function eventReadFailed(error) {
   showLogMessage(journal.emptyState("Не удалось прочитать журнал", error.message, "warning"));
 }
 
-async function loadLogs() {
+async function loadLogs({resumeTab = false} = {}) {
   if (state.activeView !== "logs") return;
   clearTimeout(state.logSearchTimer);
   journal.stopWatch();
   const request = ++state.logRequest;
   if (!$("#journal-feed").hidden) return journal.loadFeed(request);
-  if (activity.showingRuns()) return activity.loadArchive(request);
+  if (!$("#run-archive").hidden) return activity.loadArchive(request);
   const profile = $("#log-profile");
   const source = $("#log-source");
   const profiles = state.diagnostics?.profiles?.items || [];
@@ -306,6 +287,13 @@ async function loadLogs() {
   });
   if (local) params.set("profile_key", key);
   const query = params.toString();
+  // A paused view survives tab changes only for the same source, profile and page size.
+  if (resumeTab && eventViewPaused() && eventPage && query === state.logQuery) {
+    // A redraw loses the exact return position in the other representation.
+    // Only reapply a search that was still waiting for its debounce timer.
+    if (eventPage.search !== $("#log-search").value) return filterEventPage(true);
+    return eventScroll.sync();
+  }
   if (query !== state.logQuery) {
     journal.clearIssue();
     $("#logs-meta").textContent = "Читаем журнал…";
@@ -319,11 +307,7 @@ async function loadLogs() {
       throw new Error("Источник или фильтр изменился. Обновите журнал.");
     }
     if (local && data.profile_key !== key) throw new Error("Не удалось подтвердить профиль журнала.");
-    eventScroll.begin(query, data);
-    eventSnapshot = data;
-    filterEventPage();
-    journal.readSucceeded(data);
-    if (data.revision && !eventViewPaused()) journal.watch(request, data);
+    eventScroll.begin(query, data, request);
   } catch (error) {
     if (request === state.logRequest) eventReadFailed(error);
   }
@@ -366,9 +350,13 @@ function bindEventViewer() {
       }
       resetEventFilters();
       $("#logs").scrollTop = 0;
-      if (button.id === "log-reset") $("#log-search").focus({preventScroll: true});
-      if (button.id === "log-reset" && eventSnapshot && (eventSnapshot.raw_lines || eventViewPaused() || eventScroll.browsing())) filterEventPage();
-      else loadLogs().catch(showError);
+      if (button.id === "log-reset") {
+        $("#log-search").focus({preventScroll: true});
+        // A live summary can gain a technical log before its own file changes.
+        if (eventSnapshot && (state.logSource !== "log" || eventSnapshot.alternate ||
+            eventSnapshot.raw_lines || readingEventHistory())) return filterEventPage();
+      }
+      loadLogs().catch(showError);
     });
   }
   $("#log-source").addEventListener("change", event => {
@@ -394,7 +382,6 @@ function bindEventViewer() {
   });
   $("#log-raw").addEventListener("click", event => {
     if (!eventSnapshot) return;
-    clearTimeout(state.logSearchTimer);
     const box = $("#logs");
     const top = box.scrollTop;
     const anchor = firstVisibleLogRow(box, box.children);
@@ -412,7 +399,7 @@ function bindEventViewer() {
       let closest;
       let distance = Infinity;
       for (const node of box.children) {
-        const delta = Math.abs(node.logItem.raw_index - index);
+        const delta = Math.abs(node.logItem?.raw_index - index);
         if (delta < distance) { closest = node; distance = delta; }
         if (!distance) break;
       }
@@ -426,7 +413,6 @@ function bindEventViewer() {
     }
     switchedPosition = {before: top, after: box.scrollTop};
     eventScroll.sync();
-    updateJumpButton();
   });
   $("#log-search").addEventListener("input", () => {
     clearTimeout(state.logSearchTimer);

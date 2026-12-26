@@ -264,7 +264,7 @@ def test_own_profile_operations_keep_exact_profile_key(bot, monkeypatch, operati
         pending = show_pending_login(bot, key, mode='active')
         command = button_data(bot, f':{operation}:')
     elif operation == 'stop':
-        monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=456, started_at=2))
+        monkeypatch.setattr(bot.adapter, 'worker_status_from_state', lambda _state: WorkerStatus(running=True, pid=456, started_at=2))
         monkeypatch.setattr(bot.adapter, '_running_worker_profile', lambda _status: key)
         bot.process_update(callback(200, 'nav:main'))
         command = button_data(bot, ':stop:')
@@ -334,7 +334,7 @@ def test_profile_worker_does_not_switch_global_profile_or_stop_other_worker(bot,
     adapter.start_profile_worker(key)
     assert calls[0]['extra_args'] == [key]
     assert adapter.get_control_state()['active_profile'] == active
-    monkeypatch.setattr(adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=456))
+    monkeypatch.setattr(adapter, 'worker_status_from_state', lambda _state: WorkerStatus(running=True, pid=456))
     monkeypatch.setattr(adapter, '_running_worker_profile', lambda _s: bob)
     monkeypatch.setattr(adapter, 'stop_worker', lambda: pytest.fail('foreign worker stopped'))
     with pytest.raises(RuntimeError):
@@ -350,7 +350,7 @@ def test_queue_menu_hides_other_profiles_and_scopes_cancel(bot, monkeypatch):
     alice = add_recipient(bot, 200, 'alice_target')
     bob = add_recipient(bot, 300, 'bob_target')
     monkeypatch.setattr('yara_app.worker_queue.WorkerQueue.kick', lambda _self: True)
-    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=456))
+    monkeypatch.setattr(bot.adapter, 'worker_status_from_state', lambda _state: WorkerStatus(running=True, pid=456))
     monkeypatch.setattr(bot.adapter, '_running_worker_profile', lambda _s: 'default')
     monkeypatch.setattr(bot.adapter, 'profile_login_confirmed', lambda _key: True)
     for user, profile in [(200, alice), (300, bob)]:
@@ -416,7 +416,7 @@ def test_login_wait_menu_hides_other_users_and_cancels_only_own_job(bot, monkeyp
     bob = add_recipient(bot, 300, 'bob_target')
     adapter = bot.adapter
     adapter.update_control_state({'paused': False, 'stop_requested': False})
-    monkeypatch.setattr(adapter, 'get_worker_status', lambda: WorkerStatus(False, None))
+    monkeypatch.setattr(adapter, 'worker_status_from_state', lambda _state: WorkerStatus(False, None))
     monkeypatch.setattr(WorkerQueue, 'kick', lambda _self: True)
     monkeypatch.setattr(WorkerQueue, '_report_failed', lambda *_args: None)
     for user, key in [(200, alice), (300, bob)]:
@@ -740,7 +740,7 @@ def test_admin_refresh_keeps_section_and_explicit_stop_never_starts(bot, monkeyp
         bot.process_update(callback(100, route))
         callbacks = [b['callback_data'] for b in buttons(bot)]
         assert callbacks.count('nav:main') == 1 and route in callbacks
-    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: WorkerStatus(running=False, pid=None))
+    monkeypatch.setattr(bot.adapter, 'worker_status_from_state', lambda _state: WorkerStatus(running=False, pid=None))
     monkeypatch.setattr(bot.adapter, 'start_profile_worker', lambda *a, **k: pytest.fail('stop started a run'))
     bot.process_update(callback(100, 'act:worker:toggle'))
     bot.process_update(callback(100, 'act:worker:stop'))
@@ -804,7 +804,7 @@ def test_resume_button_checks_exact_waiting_jobs(bot, monkeypatch):
     assert len(current.encode()) <= 64
     bot.process_update(callback(100, current))
     assert calls == [True]
-    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=456))
+    monkeypatch.setattr(bot.adapter, 'worker_status_from_state', lambda _state: WorkerStatus(running=True, pid=456))
     monkeypatch.setattr(bot.adapter, '_running_worker_profile', lambda _worker: 'default')
     bot.process_update(callback(100, current))
     assert calls == [True]
@@ -814,7 +814,7 @@ def test_admin_cannot_restart_with_broken_queue_but_can_stop(bot, monkeypatch):
     adapter = bot.adapter
     key = add_recipient(bot, 200, 'recipient')
     adapter.set_active_profile_key(key)
-    monkeypatch.setattr(adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=456, started_at=2))
+    monkeypatch.setattr(adapter, 'worker_status_from_state', lambda _state: WorkerStatus(running=True, pid=456, started_at=2))
     monkeypatch.setattr(adapter, 'stop_worker', lambda: pytest.fail('stopped before checking queue'))
     bot.process_update(callback(100, 'nav:control'))
     old = button_data(bot, 'act:worker:restart:')
@@ -829,7 +829,7 @@ def test_admin_restart_does_not_launch_during_incomplete_stop(bot, monkeypatch):
     adapter = bot.adapter
     adapter.set_active_profile_key(add_recipient(bot, 200, 'recipient'))
     worker = WorkerStatus(running=True, pid=456, started_at=2)
-    monkeypatch.setattr(adapter, 'get_worker_status', lambda: worker)
+    monkeypatch.setattr(adapter, 'worker_status_from_state', lambda _state: worker)
     monkeypatch.setattr(adapter, 'stop_worker', lambda: worker)
     monkeypatch.setattr(adapter, 'start_profile_worker', lambda *a, **kw: pytest.fail('previous launch still active'))
     bot.process_update(callback(100, 'nav:control'))
@@ -848,7 +848,7 @@ def test_dry_run_is_named_in_control_and_personal_profile(bot, monkeypatch):
     assert any('Запустить проверку' in b['text'] for b in buttons(bot))
     bot.process_update(callback(200, start_data(bot, 200, key)))
     assert 'Проверка запущена' in bot.api.messages[-1][1]
-    monkeypatch.setattr(adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=456, started_at=2))
+    monkeypatch.setattr(adapter, 'worker_status_from_state', lambda _state: WorkerStatus(running=True, pid=456, started_at=2))
     monkeypatch.setattr(adapter, '_running_worker_profile', lambda _s: key)
     for user, route in [(200, 'nav:main'), (100, 'nav:control')]:
         bot.process_update(callback(user, route))
@@ -916,7 +916,7 @@ def test_cancel_queue_button_cannot_stop_a_job_that_started(bot, monkeypatch):
 
 def test_current_profile_can_stop_even_if_message_list_is_unreadable(bot, monkeypatch):
     key = owned_key(bot, 200)
-    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=456, started_at=2))
+    monkeypatch.setattr(bot.adapter, 'worker_status_from_state', lambda _state: WorkerStatus(running=True, pid=456, started_at=2))
     monkeypatch.setattr(bot.adapter, '_running_worker_profile', lambda _status: key)
 
     def broken(_key):
@@ -1506,7 +1506,7 @@ def test_admin_global_telegram_launch_also_bypasses_cooldown(bot, monkeypatch, o
     key = add_recipient(bot, 200, 'recipient')
     bot.adapter.set_active_profile_key(key)
     calls = []
-    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: WorkerStatus(running=False, pid=None))
+    monkeypatch.setattr(bot.adapter, 'worker_status_from_state', lambda _state: WorkerStatus(running=False, pid=None))
     monkeypatch.setattr(bot.adapter, 'stop_worker', lambda: WorkerStatus(running=False, pid=None))
     monkeypatch.setattr(bot.adapter, 'start_profile_worker', lambda key, **kw: calls.append((key, kw)) or WorkerStatus(running=True, pid=123))
     bot.process_update(callback(100, 'nav:control'))
@@ -1523,7 +1523,7 @@ def test_admin_stale_worker_button_does_not_change_any_run(bot, monkeypatch, ope
     other = add_recipient(bot, 300, 'another')
     bot.adapter.set_active_profile_key(key)
     worker = WorkerStatus(running=operation != 'start', pid=123, started_at=1)
-    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: worker)
+    monkeypatch.setattr(bot.adapter, 'worker_status_from_state', lambda _state: worker)
     monkeypatch.setattr(bot.adapter, '_running_worker_profile', lambda _status: other)
     monkeypatch.setattr(bot.adapter, 'stop_worker', lambda: pytest.fail('stale stop'))
     monkeypatch.setattr(bot.adapter, 'start_profile_worker', lambda *a, **k: pytest.fail('stale launch'))
@@ -1551,7 +1551,7 @@ def test_stop_rechecks_actor_rights_after_wait_for_worker(bot, monkeypatch, admi
     setup = TelegramSetup(bot.adapter)
     if admin:
         setup.change_access(100, 200, 'admin')
-    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: worker)
+    monkeypatch.setattr(bot.adapter, 'worker_status_from_state', lambda _state: worker)
     monkeypatch.setattr(bot.adapter, '_running_worker_profile', lambda _status: key)
     bot.process_update(callback(200, 'nav:control' if admin else 'nav:main'))
     command = button_data(bot, ':stop:')
@@ -1597,7 +1597,7 @@ def test_long_validation_does_not_show_panel_to_former_owner(bot, monkeypatch, c
 def test_old_profile_stop_cannot_cancel_later_run_or_queue_entry(bot, monkeypatch):
     key = owned_key(bot, 200)
     worker = WorkerStatus(running=True, pid=456, started_at=1)
-    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: worker)
+    monkeypatch.setattr(bot.adapter, 'worker_status_from_state', lambda _state: worker)
     monkeypatch.setattr(bot.adapter, '_running_worker_profile', lambda _status: key)
     monkeypatch.setattr(bot.adapter, 'stop_profile_worker', lambda *_a: pytest.fail('stale stop'))
     bot.process_update(callback(200, 'nav:main'))
@@ -1605,7 +1605,7 @@ def test_old_profile_stop_cannot_cancel_later_run_or_queue_entry(bot, monkeypatc
     worker.started_at = 2
     bot.process_update(callback(200, command))
     assert 'устарела' in bot.api.messages[-1][1]
-    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: WorkerStatus(running=False, pid=None))
+    monkeypatch.setattr(bot.adapter, 'worker_status_from_state', lambda _state: WorkerStatus(running=False, pid=None))
     bot.process_update(callback(200, command))
     assert 'устарела' in bot.api.messages[-1][1]
 
@@ -1615,7 +1615,7 @@ def test_admin_only_current_button_can_stop_running_worker(bot, monkeypatch, ope
     key = add_recipient(bot, 200, 'recipient')
     bot.adapter.set_active_profile_key(key)
     calls = []
-    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: WorkerStatus(running=True, pid=456, started_at=2))
+    monkeypatch.setattr(bot.adapter, 'worker_status_from_state', lambda _state: WorkerStatus(running=True, pid=456, started_at=2))
     monkeypatch.setattr(bot.adapter, 'stop_worker', lambda: calls.append('stop'))
     monkeypatch.setattr(bot.adapter, 'start_profile_worker', lambda profile, **kw: calls.append(profile))
     if operation == 'stop':
@@ -1676,7 +1676,7 @@ def test_stop_button_after_quick_exit_only_edits_current_authorized_menu(bot, mo
     adapter.set_active_profile_key(key)
     monkeypatch.setattr(adapter, 'profile_login_confirmed', lambda _key: True)
     worker = WorkerStatus(running=False, pid=None)
-    monkeypatch.setattr(adapter, 'get_worker_status', lambda: worker)
+    monkeypatch.setattr(adapter, 'worker_status_from_state', lambda _state: worker)
     monkeypatch.setattr(adapter, '_running_worker_profile', lambda _status: key)
 
     def launch(*args, **kwargs):
@@ -2012,7 +2012,7 @@ def test_stop_rejects_reused_pid_without_launch_time(bot, monkeypatch, admin):
     key = add_recipient(bot, 200, 'recipient')
     bot.adapter.set_active_profile_key(key)
     worker = WorkerStatus(running=True, pid=456, started_at=None)
-    monkeypatch.setattr(bot.adapter, 'get_worker_status', lambda: worker)
+    monkeypatch.setattr(bot.adapter, 'worker_status_from_state', lambda _state: worker)
     monkeypatch.setattr(bot.adapter, '_running_worker_profile', lambda _status: key)
     calls = []
     monkeypatch.setattr(bot.adapter, 'stop_worker', lambda: calls.append('all') or worker)

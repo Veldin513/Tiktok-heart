@@ -300,14 +300,6 @@ class RuntimeProcesses:
             return False
         return False
 
-    def _get_process_status(self, *, pid_key: str, started_key: str, script_path: Path) -> WorkerStatus:
-        state = self.get_control_state()
-        pid = state.get(pid_key)
-        started_at = state.get(started_key)
-        if not isinstance(pid, int) or not self._pid_matches_script(pid, script_path, started_at=started_at):
-            return WorkerStatus(running=False, pid=None, started_at=started_at)
-        return WorkerStatus(running=True, pid=pid, started_at=started_at, command=[sys.executable, str(script_path)])
-
     def _launch_python_process(
         self,
         *,
@@ -405,7 +397,17 @@ class RuntimeProcesses:
         return stopped()
 
     def get_worker_status(self) -> WorkerStatus:
-        return self._get_process_status(pid_key="last_run_pid", started_key="last_run_started_at", script_path=self.main_script_path)
+        return self.worker_status_from_state(self.get_control_state())
+
+    def worker_status_from_state(self, state) -> WorkerStatus:
+        return self._tracked_status(state, "last_run", self.main_script_path)
+
+    def _tracked_status(self, state, prefix, script) -> WorkerStatus:
+        pid = state.get(prefix + "_pid")
+        started_at = state.get(prefix + "_started_at")
+        if not isinstance(pid, int) or not self._pid_matches_script(pid, script, started_at=started_at):
+            return WorkerStatus(running=False, pid=None, started_at=started_at)
+        return WorkerStatus(running=True, pid=pid, started_at=started_at, command=[sys.executable, str(script)])
 
     def wait_for_worker_exit(self, pid: int, started_at: float | None) -> bool:
         """Wait for the displayed worker only. Never hold a launch lock while waiting."""
@@ -420,17 +422,22 @@ class RuntimeProcesses:
             return False
         return True
 
+    def _tracked_bot(self, state) -> WorkerStatus | None:
+        status = self._tracked_status(state, "telegram_bot", self.telegram_script_path)
+        if status.running or (not isinstance(state.get("telegram_bot_pid"), int) and not self.telegram_lock_path.exists()):
+            return status
+        return None
+
+    def telegram_status_from_state(self, state) -> WorkerStatus:
+        # Re-read before repairing a stale PID. The displayed state may be older.
+        return self._tracked_bot(state) or self.get_telegram_bot_status()
+
     def get_telegram_bot_status(self) -> WorkerStatus:
         state = self.get_control_state()
+        if (status := self._tracked_bot(state)) is not None:
+            return status
         tracked_pid = state.get("telegram_bot_pid")
         started_at = state.get("telegram_bot_started_at")
-        lock_exists = self.telegram_lock_path.exists()
-        if not isinstance(tracked_pid, int) and not lock_exists:
-            return WorkerStatus(running=False, pid=None, started_at=started_at)
-        if isinstance(tracked_pid, int) and self._pid_matches_script(
-                tracked_pid, self.telegram_script_path, started_at=started_at):
-            return WorkerStatus(running=True, pid=tracked_pid, started_at=started_at,
-                                command=[sys.executable, str(self.telegram_script_path)])
         live_pid = self._discover_running_script_pid(self.telegram_script_path, self.telegram_lock_path)
         if live_pid is None:
             if tracked_pid is not None:

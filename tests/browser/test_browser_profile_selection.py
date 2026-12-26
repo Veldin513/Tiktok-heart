@@ -78,6 +78,23 @@ def test_failed_browser_read_retries_only_on_return_and_once_from_diagnostics(br
     assert page.evaluate('reads') == 3
 
 
+def test_missing_chrome_source_never_defaults_to_another_profile(browser_page):
+    page, calls, diag = browser_page
+    diag['chrome_profiles'] = {'items': [{'id': 'Default'}, {'id': 'Profile 1'}]}
+    page.evaluate('refresh({full:true})')
+    page.select_option('#chrome-profile', 'Profile 1', force=True)
+    page.locator('#import-button').evaluate('button => button.click()')
+    page.locator('#confirm-dialog').wait_for()
+    diag['chrome_profiles']['items'].pop()
+    page.evaluate('refresh({full:true})')
+    page.click('#confirm-accept')
+    page.wait_for_function("!document.querySelector('#confirm-dialog').dataset.confirming")
+    page.evaluate('refresh({full:true})')
+    assert not any(path == '/api/import-chrome' for _, path, _ in calls)
+    assert page.input_value('#chrome-profile') == ''
+    assert page.is_disabled('#chrome-profile option:checked')
+
+
 def test_deleted_browser_profile_cannot_change_target_of_pending_action(browser_page):
     page, calls, diag = browser_page
     page.select_option('#bot-profile', 'beta')

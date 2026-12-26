@@ -263,10 +263,10 @@ def test_live_attempt_has_no_premature_interruption_and_never_uses_another_run(a
     path = _write(adapter, {'event': 'run_started'}, {'event': 'run_finished', 'status': 'success',
                   'confirmed_count': 2, 'run_id': B})
     path.with_name('run_state.json').write_text(json.dumps({'run_id': A, 'status': 'running'}), encoding='utf8')
-    monkeypatch.setattr(adapter, 'get_profile_worker_status', lambda key: WorkerStatus(running=True, pid=9999))
+    monkeypatch.setattr(adapter, 'get_profile_worker_status', lambda key, **kw: WorkerStatus(running=True, pid=9999))
     assert adapter.get_profile_overview('alpha', compact=True)['run']['outcome']['code'] == 'running'
     assert [r['run_id'] for r in profile_activity(adapter, 'alpha')['runs']] == [B]
-    monkeypatch.setattr(adapter, 'get_profile_worker_status', lambda key: WorkerStatus(running=False, pid=None))
+    monkeypatch.setattr(adapter, 'get_profile_worker_status', lambda key, **kw: WorkerStatus(running=False, pid=None))
     run = adapter.get_profile_overview('alpha', compact=True)['run']
     assert run['outcome']['code'] == 'unknown' and not run['outcome']['confirmed_count']
 
@@ -456,7 +456,7 @@ def test_journal_only_never_substitutes_previous_delivery_for_an_unknown_run(ada
     original = adapter.get_profile_overview('alpha', compact=True)['run']
     assert original['run_id'] == A and original['outcome']['confirmed_count'] == 1
     if newer == 'live':
-        monkeypatch.setattr(adapter, 'get_profile_worker_status', lambda _: WorkerStatus(True, 222))
+        monkeypatch.setattr(adapter, 'get_profile_worker_status', lambda _, **kw: WorkerStatus(True, 222))
     elif newer == 'broken':
         path.with_name('run_state.json').write_text('{')
     else:

@@ -103,23 +103,89 @@ def test_desktop_report_reads_shared_inputs_once_per_refresh(tmp_path, monkeypat
             return method(*args, **kwargs)
         return count
 
-    for name in ('_safe_json_check', 'tail_file', 'get_current_run_snapshot'):
+    queue = adapter.worker_queue()
+    monkeypatch.setattr(adapter, 'worker_queue', lambda: queue)
+    monkeypatch.setattr(queue, 'read', tracked('queue', queue.read))
+    write_json(adapter.telegram_config_path, {'token': 'only-test', 'allowed_chat_ids': [1]})
+    monkeypatch.setattr(Path, 'open', tracked('open', Path.open))
+    for name in ('tail_file', 'get_current_run_snapshot', 'get_run_history_snapshot'):
         monkeypatch.setattr(adapter, name, tracked(name, getattr(adapter, name)))
     old = '[ERROR] previous failure'
     start = '01.01.2026 10:00:00 [INFO] #abf00021 · Старт процесса · PID 1'
     adapter.worker_stdout_path.write_text(old + '\n' + start + '\n', encoding='utf8')
+    history = tmp_path / 'profiles/alpha/artifacts/run_history.jsonl'
+    history.parent.mkdir(exist_ok=True)
+    # A missing state file invokes a separate recovery scan for a complete terminal record.
+    write_json(history.with_name('run_state.json'), {'run_id': 'a' * 32, 'status': 'skipped', 'reason': 'cooldown'})
+    state_path = history.with_name('run_state.json')
+    summary_path = history.with_name('run_summary.json')
+    write_json(summary_path, {'run_id': 'a' * 32, 'skipped_count': 1})
+    write_json(tmp_path / 'BUILD_INFO.json', {'version': '2.6.1'})
+    write_json(tmp_path / 'package.json', {'version': '2.6.0'})
+    calls.clear()
+    phase = json.dumps({'event': 'phase_timing', 'elapsed_ms': 6000})
+    history.write_text((phase + '\n') * 50 + 'broken\n' + (phase + '\n') * 40, encoding='utf8')
     report = adapter.diagnostics()
+    assert calls['queue', None] == 1
+    assert report['telegram_ready'] and 'only-test' not in str(report)
+    assert calls['get_run_history_snapshot', 'alpha'] == 1
+    assert len(report['run_history']) == 40 and report['run_history_state']['status'] == 'ok'
+    assert report['worker_lifecycle']['slow_count'] == 12
+    assert report['performance']['worker']['warning_count'] == 90
     assert report['health']['log_summary']['worker']['errors'] == 0
     assert report['recent_worker_stdout'] == [old, start]
-    assert calls['get_current_run_snapshot', None] == 1
-    for path in (adapter.profiles_path, adapter.control_state_path, adapter.telegram_config_path):
-        assert calls['_safe_json_check', path] == 1
+    assert calls['get_current_run_snapshot', 'alpha'] == 1
+    assert sum(count for (name, _), count in calls.items() if name == 'get_current_run_snapshot') == 1
+    for item in report['file_details']:
+        kind = item.get('file_kind', item['kind'])
+        if not kind.startswith('run_'):
+            assert report['files'][kind] == item['exists']
+    assert 'installation' in report['files'] and 'run_state' not in report['files']
+    for path in (adapter.profiles_path, adapter.control_state_path, adapter.telegram_config_path,
+                 state_path, summary_path, tmp_path / 'BUILD_INFO.json'):
+        assert calls['open', path] == 1
+    assert calls['open', tmp_path / 'package.json'] == 0
+    assert report['app']['version'] == '2.6.1'
+    assert report['run']['skipped_count'] == 1
     for path in (adapter.worker_stdout_path, adapter.launcher_log_path, adapter.telegram_log_path):
         assert calls['tail_file', path] == 1
     adapter.worker_stdout_path.write_text('[ERROR] new error', encoding='utf8')
+    write_json(summary_path, {'run_id': 'a' * 32, 'skipped_count': 2})
     current = adapter.diagnostics()
+    assert current['run']['skipped_count'] == 2
     assert current['recent_worker_stdout'] == ['[ERROR] new error']
     assert current['health']['log_summary']['worker']['errors'] == 1
+
+
+def test_report_never_reopens_a_rejected_run_file(tmp_path, monkeypatch):
+    from yara_app import run_overview
+
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'local'))
+    write_json(tmp_path / 'control/profiles.json', {'alpha': []})
+    state = tmp_path / 'profiles/alpha/artifacts/run_state.json'
+    write_json(state, {'status': 'success'})
+    adapter = ProjectAdapter(tmp_path)
+    monkeypatch.setattr(adapter, 'get_worker_schedule_status_cached', lambda: {})
+    monkeypatch.setattr(adapter, 'list_google_chrome_profiles', lambda: [])
+    original = run_overview.run_file_stat
+
+    def reject(path):
+        if path == state:
+            raise PermissionError
+        return original(path)
+
+    monkeypatch.setattr(run_overview, 'run_file_stat', reject)
+    opened = Path.open
+
+    def checked_open(path, *args, **kwargs):
+        assert path != state
+        return opened(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', checked_open)
+    report = adapter.diagnostics()
+    assert report['run']['reason'] == 'run_unreadable'
+    details = {row.get('file_kind'): row for row in report['file_details']}
+    assert not details['run_state']['valid'] and not details['run_summary']['exists']
 
 
 def test_log_tail_reads_only_needed_suffix_on_utf8_boundary(tmp_path, monkeypatch):

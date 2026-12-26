@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from yara_app.log_events import LOG_PAGE_BYTES, diagnostic_worker_lines, log_line_details, visible_worker_lines
+from yara_app.performance import PHASE_HISTORY_LIMIT
 from yara_app.profile_settings import RECOVERY_NOTICE
 from yara_app.run_activity import attempt_rows, display_run
 from yara_app.scheduler import schedule_enabled
@@ -40,19 +41,57 @@ def profile_summary(profile: ProfileEntry) -> dict[str, Any]:
     }
 
 
+def _desktop_profiles(adapter: ProjectAdapter, profiles: list[ProfileEntry], state: dict[str, Any],
+                      targets: dict[str, list] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build the list revision and its cards from the same launch settings."""
+    contexts = adapter._desktop_launch_contexts(profiles, state)
+    active = adapter.active_message_stats(profiles, state, contexts=contexts)
+    summary = {
+        "revision": adapter._profile_list_revision(profiles, contexts),
+        "total": len(profiles),
+        "enabled": sum(1 for profile in profiles if profile.enabled),
+        "active": sum(1 for profile in profiles if profile.active),
+    }
+    if targets is not None:
+        cards = []
+        for index, profile in enumerate(profiles):
+            revision, version = contexts[profile.key]
+            messages = (active if profile.key == state.get("active_profile")
+                        else adapter._desktop_message_summary(profile, version))
+            cards.append({
+                "index": index,
+                **profile_summary(profile),
+                "edit_revision": adapter.profile_edit_revision(profile.key, profile.raw["source"]),
+                "launch_revision": revision,
+                "messages_ready": bool(messages["count"]),
+                "duplicate_targets": profile.raw.get("duplicate_targets", False),
+                "supports_enabled": bool(profile.raw.get("supports_enabled")),
+                "targets": targets[profile.key],
+            })
+        summary["items"] = cards
+    return summary, active
+
+
 def desktop_status(adapter: ProjectAdapter, profiles: list[ProfileEntry], state: dict[str, Any],
-                   *, run_profile: str | None = None) -> dict[str, Any]:
-    """Fields shared by live refreshes and full diagnostics, without scanning recipient state."""
-    worker = adapter.get_worker_status()
-    telegram = adapter.get_telegram_bot_status()
-    telegram_ready, telegram_reason = adapter.telegram_bot_ready()
-    message_pool = adapter.active_message_stats(profiles, state)
-    run = adapter.get_current_run_snapshot()
+                   *, targets: dict[str, list] | None = None, telegram_check=None, run_files=None) -> tuple[dict, list]:
+    """Build live and full status for one schedule profile using this refresh's readings."""
+    key = str(state.get("active_profile") or "").strip() or adapter._active_profile_name() or "default"
+    current = next((p for p in profiles if p.key == key), None)
+    worker = adapter.worker_status_from_state(state)
+    telegram = adapter.telegram_status_from_state(state)
+    telegram_ready, telegram_reason = telegram_check or adapter.telegram_bot_ready()
+    profile_status, message_pool = _desktop_profiles(adapter, profiles, state, targets)
+    logins = {profile.key: adapter.profile_login_confirmed(profile.key) for profile in profiles}
+    queue, interruptions = adapter.worker_queue().desktop_snapshot(
+        key, profiles=profiles, state=state, worker=worker, logins=logins)
+    run = adapter.get_current_run_snapshot(key, interruptions=interruptions, file_checks=run_files)
     if run["is_active"] or run.get("reason") == "queue_interrupted" or not run["run_id"]:
-        running = adapter._running_worker_profile(worker) == (run_profile or run["profile_name"])
+        running = adapter._running_worker_profile(worker) == key
         run = display_run(adapter, run, running)
     return {
         "app": adapter.app_metadata(),
+        "queue": adapter._recipient_queue(key, current, state, rows=targets.get(key) if targets else None),
+        "worker_queue": queue,
         "base_dir": str(adapter.base_dir),
         "telegram_ready": telegram_ready,
         "telegram_ready_reason": telegram_reason,
@@ -61,22 +100,17 @@ def desktop_status(adapter: ProjectAdapter, profiles: list[ProfileEntry], state:
             "issue": polling_issue(adapter, telegram.pid if telegram.running else None),
             **process_summary(telegram),
         },
-        "profile_login_confirmed": {profile.key: adapter.profile_login_confirmed(profile.key) for profile in profiles},
-        "profiles": {
-            "revision": adapter._profile_list_revision(profiles, state),
-            "total": len(profiles),
-            "enabled": sum(1 for profile in profiles if profile.enabled),
-            "active": sum(1 for profile in profiles if profile.active),
-        },
+        "profile_login_confirmed": logins,
+        "profiles": profile_status,
         "message_pool": message_pool,
         "message_pool_details": message_pool,  # alias used by UI
         "state": state,
         "run": run,
-    }
+    }, interruptions
 
 
-def read_log_tail(path: Path, lines: int) -> list[str]:
-    """Read only the suffix needed for the requested number of complete lines."""
+def read_log_tail(path: Path, lines: int = 30, *, byte_limit: int | None = None, strict: bool = False) -> list[str]:
+    """Read complete lines from the bounded suffix. A diagnostic check must report I/O errors."""
     if lines <= 0:
         return []
     parts = []
@@ -85,7 +119,7 @@ def read_log_tail(path: Path, lines: int) -> list[str]:
         with path.open('rb') as stream:
             offset = stream.seek(0, 2)
             # One extra byte distinguishes an exact line boundary from a truncated record.
-            floor = max(0, offset - LOG_PAGE_BYTES - 1)
+            floor = max(0, offset - (LOG_PAGE_BYTES if byte_limit is None else byte_limit) - 1)
             while offset > floor and remaining > 0:
                 size = min(offset - floor, 16384)
                 offset -= size
@@ -94,6 +128,8 @@ def read_log_tail(path: Path, lines: int) -> list[str]:
                 remaining -= chunk.count(b'\n')
                 parts.append(chunk)
     except OSError:
+        if strict:
+            raise
         return []
     raw = b''.join(reversed(parts))
     if offset:
@@ -101,22 +137,37 @@ def read_log_tail(path: Path, lines: int) -> list[str]:
     return raw.decode('utf-8', errors='replace').splitlines()[-lines:]
 
 
-def safe_json_check(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {"path": str(path), "exists": False, "valid": False, "label": "Файл не найден", "explanation": "Файл отсутствует, приложение не может прочитать настройки из этого JSON."}
+def _valid_json(path: Path, kind: str) -> dict[str, Any]:
+    return {
+        "path": str(path),
+        "exists": True,
+        "valid": True,
+        "label": "JSON корректен",
+        "kind": kind,
+        "explanation": "Структура файла корректна. Значения полей проверяются отдельно.",
+    }
+
+
+def _missing_json(path: Path) -> dict:
+    return {"path": str(path), "exists": False, "valid": False, "label": "Файл не найден",
+            "explanation": "Файл отсутствует."}
+
+
+def _run_file_check(path: Path, info, readable: bool) -> dict:
+    if not readable:
+        return {"valid": False, "label": "Данные недоступны",
+                "explanation": "Не удалось прочитать данные запуска для этого профиля."}
+    return _valid_json(path, "dict") if info else _missing_json(path)
+
+
+def _read_checked_json(path: Path) -> tuple[Any, dict]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8-sig"))
-        kind = type(payload).__name__
-        return {
-            "path": str(path),
-            "exists": True,
-            "valid": True,
-            "label": "JSON корректен",
-            "kind": kind,
-            "explanation": "Структура файла корректна. Значения полей проверяются отдельно.",
-        }
-    except Exception as exc:
-        return {
+        return payload, _valid_json(path, type(payload).__name__)
+    except FileNotFoundError:
+        return None, _missing_json(path)
+    except (OSError, ValueError, RecursionError) as exc:
+        return None, {
             "path": str(path),
             "exists": True,
             "valid": False,
@@ -165,8 +216,32 @@ class ProjectDiagnostics:
     fresh DesktopDiagnostics instance so file reads never leak across refreshes.
     """
 
+    def telegram_bot_ready(self) -> tuple[bool, str]:
+        return self._telegram_check(self._read_json(self.telegram_config_path, None))[:2]
+
+    def _telegram_check(self, config) -> tuple[bool, str, str]:
+        # Only file and token issues belong in installation checks.
+        if config is None and not self.telegram_config_path.exists():
+            return False, f"Не найден config Telegram: {self.telegram_config_path}", "warning"
+        if not isinstance(config, dict):
+            return False, f"Некорректный JSON конфига Telegram: {self.telegram_config_path}", "critical"
+        token = str(config.get("token") or "").strip()
+        if not token or token == "PUT_YOUR_TELEGRAM_BOT_TOKEN_HERE":
+            return False, "Не заполнен token в control/telegram_bot_v2.json", "warning"
+        from yara_app.telegram_setup import parse_chat_ids
+        try:
+            if not parse_chat_ids(config.get('allowed_chat_ids', [])):
+                return False, 'Не указан ни один разрешённый Telegram ID', ""
+        except ValueError as exc:
+            return False, str(exc), ""
+        return True, "ok", ""
+
     def validate_project(self) -> dict[str, Any]:
         self.ensure_runtime_files()
+        return self._validate_installation(self._telegram_check(self._read_json(self.telegram_config_path, None)))
+
+    def _validate_installation(self, telegram) -> dict[str, Any]:
+        # Both callers have already validated profiles and control state under their file locks.
         critical_errors: list[str] = []
         warnings: list[str] = []
 
@@ -176,24 +251,9 @@ class ProjectDiagnostics:
         if not self.telegram_script_path.exists():
             warnings.append(f"Не найден скрипт Telegram-бота: {self.telegram_script_path}")
 
-        profiles_raw = self._read_json(self.profiles_path, None)
-        if not isinstance(profiles_raw, (dict, list)):
-            critical_errors.append(f"Некорректный profiles.json: {self.profiles_path}")
-
-        state_raw = self._read_json(self.control_state_path, None)
-        if not isinstance(state_raw, dict):
-            critical_errors.append(f"Некорректный control_state.json: {self.control_state_path}")
-
-        if self.telegram_config_path.exists():
-            config = self._read_json(self.telegram_config_path, None)
-            if not isinstance(config, dict):
-                critical_errors.append(f"Некорректный JSON конфига Telegram: {self.telegram_config_path}")
-            else:
-                token = str(config.get("token") or "").strip()
-                if not token or token == "PUT_YOUR_TELEGRAM_BOT_TOKEN_HERE":
-                    warnings.append("Не заполнен token в control/telegram_bot_v2.json")
-        else:
-            warnings.append("Не найден control/telegram_bot_v2.json")
+        _, reason, severity = telegram
+        if severity:
+            (critical_errors if severity == 'critical' else warnings).append(reason)
 
         return {
             "ok": not critical_errors,
@@ -241,32 +301,28 @@ class ProjectDiagnostics:
             add_issue("info", "Не найдена папка profiles", "Если профили браузера хранятся отдельно, проверь путь к ним.")
         return {"ok": not any(item["level"] == "critical" for item in issues), "issues": issues}
 
-    def tail_file(self, path: Path, lines: int = 30) -> list[str]:
-        return read_log_tail(path, lines)
-
-    _safe_json_check = staticmethod(safe_json_check)
+    tail_file = staticmethod(read_log_tail)
 
     def app_metadata(self) -> dict[str, Any]:
         build_info = self._read_json(self.base_dir / "BUILD_INFO.json", {})
-        package_info = self._read_json(self.base_dir / "package.json", {})
-        version = "2.3.0"
-        if isinstance(package_info, dict):
-            version = str(package_info.get("version") or version)
-        # A compatible source update leaves the native shell package untouched.
-        if isinstance(build_info, dict) and isinstance(build_info.get("version"), str):
-            version = build_info["version"].strip() or version
+        # Compatible source updates can leave the shell package on an older version.
+        if not isinstance(build_info, dict):
+            build_info = {}
+        version = build_info.get("version")
+        version = version.strip() if isinstance(version, str) else ""
+        if not version:
+            package = self._read_json(self.base_dir / "package.json", {})
+            version = str(package.get("version") or "") if isinstance(package, dict) else ""
         return {
             "name": "TikTok Heart",
-            "version": version,
-            "build": build_info.get("build") if isinstance(build_info, dict) else "",
-            "notes": build_info.get("notes", []) if isinstance(build_info, dict) else [],
+            "version": version or "2.3.0",
+            "build": build_info.get("build"),
+            "notes": build_info.get("notes", []),
         }
 
     def live_status(self, *, defer_schedule: bool = False) -> dict[str, Any]:
-        state = self.get_control_state()
-        active_profile = str(state.get("active_profile") or "") or None
-        profiles = self.get_profiles()
-        status = desktop_status(self, profiles, state)
+        profiles, _, state = self._profile_snapshot()
+        status, _ = desktop_status(self, profiles, state)
         if defer_schedule:
             # Populate the launch picker right away. Later live updates must
             # preserve the detailed profile list from the full diagnostics.
@@ -274,13 +330,11 @@ class ProjectDiagnostics:
         return {
             **status,
             "mode": "live",
-            "worker_queue": self.worker_queue().snapshot(),
             "updated_at": time.time(),
-            "browser_profile": self.browser_profile_live_status(active_profile),
+            "browser_profile": self.browser_profile_live_status(status["queue"]["profile_key"]),
             # Startup immediately follows this snapshot with full diagnostics.
             "worker_schedule": ({"state": "pending"} if defer_schedule
                                 else self.get_worker_schedule_status_cached(max_age_seconds=180.0)),
-            "queue": self.queue_snapshot(active_profile),
         }
 
     def diagnostics(self) -> dict[str, Any]:
@@ -294,11 +348,7 @@ class DesktopDiagnostics:
         self.adapter = adapter
         self._checks: dict[Path, dict[str, Any]] = {}
         self._logs: dict[Path, list[str]] = {}
-
-    def _check(self, path: Path) -> dict[str, Any]:
-        if path not in self._checks:
-            self._checks[path] = self.adapter._safe_json_check(path)
-        return self._checks[path]
+        self._run_files = {}
 
     def _tail(self, path: Path) -> list[str]:
         if path not in self._logs:
@@ -326,9 +376,11 @@ class DesktopDiagnostics:
         issues: list[dict[str, Any]] = []
         recommendations: list[str] = []
         signals: list[dict[str, Any]] = []
+        first_issue: dict[str, str] = {}
 
         def add_issue(severity: str, title: str, details: str, recommendation: str | None = None) -> None:
             issues.append({"severity": severity, "title": title, "details": details})
+            first_issue.setdefault(severity, title)
             if recommendation and recommendation not in recommendations:
                 recommendations.append(recommendation)
 
@@ -347,13 +399,14 @@ class DesktopDiagnostics:
 
         # Scores are normalized per category. Optional services should not make
         # the app look broken when the core worker/profile path is healthy.
-        runtime_score = 100
-        config_score = 100
-        content_score = 100
-        control_score = 100
+        runtime_score = config_score = content_score = control_score = 100
 
         session_invalid = bool(browser_profile.get('session_import_required')) or (browser_profile.get('session_validation') or {}).get('valid') is False
-        if session_invalid and not worker_running:
+        if state.get("stop_requested"):
+            add_signal("worker", "Отправка", "Остановка", "warning", "Дождитесь завершения задания.")
+        elif state.get("paused") and not worker_running:
+            add_signal("worker", "Отправка", "На паузе", "warning", "Новые запуски приостановлены.")
+        elif session_invalid and not worker_running:
             add_signal("worker", "Отправка", "Нужен вход", "warning", "Запуски остановлены до подтверждения новой сессии.")
         elif worker_running:
             add_signal("worker", "Отправка", "Запущен", "ok", "Задание выполняется.")
@@ -551,26 +604,19 @@ class DesktopDiagnostics:
         else:
             add_signal("logs", "Логи", "Нет данных", "info", "Свежих успешных событий пока нет.")
 
-        runtime_score = max(0, min(100, runtime_score))
-        config_score = max(0, min(100, config_score))
-        content_score = max(0, min(100, content_score))
-        control_score = max(0, min(100, control_score))
-        total = round((runtime_score + config_score + content_score + control_score) / 4)
-
-        has_critical = any(item.get("severity") == "critical" for item in issues)
-        has_warning = any(item.get("severity") == "warning" for item in issues)
-        if has_critical:
+        scores = {"runtime": runtime_score, "config": config_score, "content": content_score, "control": control_score}
+        breakdown = {name: max(0, min(100, score)) for name, score in scores.items()}
+        total = round(sum(breakdown.values()) / len(breakdown))
+        if "critical" in first_issue:
             total = min(total, 64)
-        if has_critical or total < 65:
+        if total < 65:
             status = "critical"
             label = "Есть блокер"
-            first = next((item for item in issues if item.get("severity") == "critical"), None)
-            summary = (first.get("title") if first else "Нужно проверить критичные сигналы.")
-        elif has_warning or total < 85:
+            summary = first_issue.get("critical", "Нужно проверить критичные сигналы.")
+        elif "warning" in first_issue or total < 85:
             status = "warning"
             label = "Нужно внимание"
-            first = next((item for item in issues if item.get("severity") == "warning"), None)
-            summary = (first.get("title") if first else "Есть предупреждения, но блокеров не найдено.")
+            summary = first_issue.get("warning", "Есть предупреждения, но блокеров не найдено.")
         else:
             status = "ok"
             label = "Готово к работе"
@@ -586,12 +632,7 @@ class DesktopDiagnostics:
             "signals": signals,
             "recent_success": recent_success,
             "recent_error": recent_error,
-            "breakdown": {
-                "runtime": runtime_score,
-                "config":  config_score,
-                "content": content_score,
-                "control": control_score,
-            },
+            "breakdown": breakdown,
             "log_summary": {
                 "worker":   log_summary_worker,
                 "telegram": log_summary_telegram,
@@ -620,10 +661,14 @@ class DesktopDiagnostics:
         result = []
         json_kinds = {"control_state", "profiles", "telegram_config", "run_state", "run_summary"}
         for kind, file_path in entries:
-            try:
-                stat = file_path.stat()
-            except OSError:
-                stat = None
+            if file_path in self._run_files:
+                stat, readable = self._run_files[file_path]
+                self._checks[file_path] = _run_file_check(file_path, stat, readable)
+            else:
+                try:
+                    stat = file_path.stat()
+                except OSError:
+                    stat = None
             exists = stat is not None
             item = {
                 "kind":        kind,
@@ -633,7 +678,7 @@ class DesktopDiagnostics:
                 "modified_at": stat.st_mtime if stat else None,
             }
             if kind in json_kinds:
-                check = self._check(file_path)
+                check = self._checks[file_path]
                 item.update({
                     "kind": "json",
                     "file_kind": kind,
@@ -652,17 +697,24 @@ class DesktopDiagnostics:
 
     def collect(self) -> dict[str, Any]:
         adapter = self.adapter
-        validation = adapter.validate_project()
-        profiles, archived = adapter.get_profiles_with_archived()
-        state = adapter.get_control_state()
-        key = str(state.get("active_profile") or "default")
-        status = desktop_status(adapter, profiles, state, run_profile=key)
+        payload, state = adapter.ensure_runtime_files()
+        profiles, archived = adapter._profile_groups(payload, str(state["active_profile"]))
+        self._checks[adapter.profiles_path] = _valid_json(adapter.profiles_path, type(payload).__name__)
+        self._checks[adapter.control_state_path] = _valid_json(adapter.control_state_path, "dict")
+        config, self._checks[adapter.telegram_config_path] = _read_checked_json(adapter.telegram_config_path)
+        telegram = adapter._telegram_check(config)
+        validation = adapter._validate_installation(telegram)
+        targets = {p.key: list(adapter._target_rows(p, state)) for p in profiles}
+        status, interruptions = desktop_status(
+            adapter, profiles, state, targets=targets, telegram_check=telegram[:2], run_files=self._run_files)
+        key = status["queue"]["profile_key"]
         run = status["run"]
-        history_snapshot = adapter.get_run_history_snapshot(key)
-        run_history = history_snapshot['items']
-        attempts = attempt_rows(run_history, adapter.worker_queue().interrupted_runs(key), current=run)
-        worker_lifecycle = adapter.worker_lifecycle_summary(key, limit=12)
-        queue = adapter.queue_snapshot(key)
+        # The three panels must see the same tail, even while the worker is appending.
+        history_snapshot = adapter.get_run_history_snapshot(key, limit=PHASE_HISTORY_LIMIT, status_limit=40)
+        history = history_snapshot['items']
+        run_history = history[-40:]
+        attempts = attempt_rows(run_history, interruptions, current=run)
+        worker_lifecycle = adapter.worker_lifecycle_summary(key, history=history)
         dependencies = adapter.dependency_report()
         preflight = adapter.runtime_preflight(dependencies)
         browser_profile = adapter.browser_profile_summary(key)
@@ -674,15 +726,13 @@ class DesktopDiagnostics:
         else:
             chrome_profiles_error = ""
         worker_schedule = adapter.get_worker_schedule_status_cached()
-        files = {
-            "main_script": adapter.main_script_path.exists(),
-            "telegram_script": adapter.telegram_script_path.exists(),
-            "message_pool": adapter.message_pool_path.exists(),
-            "control_state": adapter.control_state_path.exists(),
-            "profiles": adapter.profiles_path.exists(),
-            "telegram_config": adapter.telegram_config_path.exists(),
-            **{name: path.exists() for name, path in adapter.log_files().items()},
-        }
+        details = self.file_details(run)
+        files = {}
+        for item in details:
+            kind = item.get("file_kind", item["kind"])
+            if not kind.startswith("run_"):
+                files[kind] = item["exists"]
+        files.update({name: path.exists() for name, path in adapter._log_files_in(adapter.active_profile_logs_dir).items() if name not in files})
         health = self.build_health(
             telegram_issue=status["telegram_bot"]["issue"],
             worker_running=status["worker"]["running"],
@@ -702,9 +752,9 @@ class DesktopDiagnostics:
             "files": files,
             "locks": {"telegram_lock": adapter._read_pid_file(adapter.telegram_lock_path)},
             "json_checks": [
-                self._check(adapter.control_state_path),
-                self._check(adapter.profiles_path),
-                self._check(adapter.telegram_config_path),
+                self._checks[adapter.control_state_path],
+                self._checks[adapter.profiles_path],
+                self._checks[adapter.telegram_config_path],
             ],
             "dependencies": dependencies,
             "preflight": preflight,
@@ -715,7 +765,6 @@ class DesktopDiagnostics:
                 "error": chrome_profiles_error,
             },
             "worker_schedule": worker_schedule,
-            "worker_queue": adapter.worker_queue().snapshot(),
             "profiles": {
                 **status["profiles"],
                 "archived": [
@@ -726,37 +775,14 @@ class DesktopDiagnostics:
                     }
                     for item in archived
                 ],
-                "items": [
-                    {
-                        "index": index,
-                        **profile_summary(profile),
-                        "edit_revision": adapter.profile_edit_revision(profile.key, profile.raw["source"]),
-                        "launch_revision": adapter._desktop_launch_revision(profile, state),
-                        "duplicate_targets": profile.raw.get('duplicate_targets', False),
-                        "supports_enabled": bool(profile.raw.get("supports_enabled")),
-                        "targets": [
-                            {
-                                "name": str(target.get("name") or target.get("url") or ""),
-                                "url": target.get("url"),
-                                "state": adapter.get_target_state(
-                                    str(target.get("name") or target.get("url") or ""),
-                                    profile.key,
-                                ),
-                            }
-                            for target in list(profile.raw.get("targets") or [])
-                        ],
-                    }
-                    for index, profile in enumerate(profiles)
-                ],
             },
             "run_history": run_history,
             "recent_attempts": [{field: row[field] for field in ('at', 'duration', 'reason', 'outcome', 'total')}
                                 for row in attempts[:6]],
             "run_history_state": {key: value for key, value in history_snapshot.items() if key != 'items'},
             "worker_lifecycle": worker_lifecycle,
-            "queue": queue,
-            "performance": adapter.performance_summary(key),
-            "file_details": self.file_details(run),
+            "performance": adapter.performance_summary(key, history=history),
+            "file_details": details,
             "health": health,
             "health_score": health.get("score", 0),
             "issues": list(health.get("issues") or []),

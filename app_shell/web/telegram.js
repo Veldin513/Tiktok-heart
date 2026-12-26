@@ -10,7 +10,10 @@ function renderTelegramControls(diag = state.diagnostics || {}) {
   const toggle = $('#telegram-toggle');
   const form = $('#telegram-settings-form');
   const action = running ? 'stop_telegram' : 'start_telegram';
-  const pending = !running && state.telegramDirty;
+  const {telegramLoaded: loaded, telegramDirty: dirty, telegramBusy: busy} = state;
+  const pending = !running && dirty;
+  const unavailable = busy || !loaded;
+  const startBusy = !running && busy;
   if (configured && !pending) {
     delete home.dataset.goView;
     home.dataset.action = action;
@@ -18,35 +21,34 @@ function renderTelegramControls(diag = state.diagnostics || {}) {
     delete home.dataset.action;
     home.dataset.goView = 'services';
   }
-  home.disabled = (!running && state.telegramBusy) || home.hasAttribute('aria-busy');
+  home.disabled = startBusy || home.hasAttribute('aria-busy');
   home.textContent = running ? 'Выключить' : pending ? 'К настройкам' : configured ? 'Включить' : 'Настроить';
   home.setAttribute('aria-label', home.textContent + ' Telegram');
-  $('#home-bot-status').textContent = status;
+  setPlainText('#home-bot-status', status);
   toggle.hidden = !configured;
-  toggle.disabled = pending || (!running && state.telegramBusy) || toggle.hasAttribute('aria-busy');
+  toggle.disabled = pending || startBusy || toggle.hasAttribute('aria-busy');
   toggle.dataset.action = action;
   toggle.textContent = running ? 'Выключить бота' : 'Включить бота';
   toggle.className = running ? 'btn secondary' : 'btn primary';
-  $('#telegram-state').textContent = status;
+  setPlainText('#telegram-state', status);
   $('#telegram-state').className = issue ? 'badge warn' : running ? 'badge ok' : 'badge info';
-  const guide = $('#telegram-guide');
-  const header = $('.telegram-heading');
-  if (configured || issue) {
-    if (guide.parentElement !== header) header.append(guide);
-  } else if (guide.parentElement === header) $('.telegram-footer').prepend(guide);
+  function placeHint(selector, header, inHeader) {
+    const hint = $(selector);
+    const target = $(inHeader ? header : '.telegram-footer');
+    if (hint.parentElement === target) return;
+    if (inHeader) target.append(hint);
+    else target.prepend(hint);
+  }
+  placeHint('#telegram-guide', '.telegram-heading', configured || issue);
   setPlainText('#telegram-guide', pending
     ? 'Сохраните изменения перед включением бота.'
     : issue ? issue.detail || '' : running
     ? 'Кнопки в чате работают. Чтобы изменить настройки, выключите бота.'
     : configured ? 'Для команд из чата включите бота. Отчёты приходят и без него.'
     : 'Для работы бота оставьте компьютер включённым.');
-  form.querySelector('fieldset').disabled = running || state.telegramBusy || !state.telegramLoaded;
-  const compact = running && state.telegramLoaded && !state.telegramDirty;
-  const counts = $('#telegram-access-count');
-  const footer = $('.telegram-footer');
-  if (configured && !running && !pending && state.telegramLoaded) {
-    if (counts.parentElement !== footer) footer.prepend(counts);
-  } else if (counts.parentElement === footer) $('#telegram-access summary').append(counts);
+  form.querySelector('fieldset').disabled = running || unavailable;
+  const compact = running && loaded && !dirty;
+  placeHint('#telegram-access-count', '#telegram-access summary', !configured || running || pending || !loaded);
   if (form.classList.contains('tool-list') !== compact) {
     form.classList.toggle('tool-list', compact);
     $('#telegram-access summary').hidden = !compact;
@@ -55,12 +57,12 @@ function renderTelegramControls(diag = state.diagnostics || {}) {
   const save = form.querySelector('[type=submit]');
   save.hidden = running;
   save.className = pending || !configured ? 'btn primary' : 'btn secondary';
-  save.disabled = running || state.telegramBusy || !state.telegramLoaded;
+  save.disabled = running || unavailable;
   $('#telegram-send-test').hidden = !configured;
-  $('#telegram-send-test').disabled = state.telegramBusy || state.telegramDirty || !state.telegramLoaded;
-  $('#telegram-reload').disabled = state.telegramBusy;
+  $('#telegram-send-test').disabled = unavailable || dirty;
+  $('#telegram-reload').disabled = busy;
   // A background status change can disable the focused field or hide the disclosure.
-  if (!state.telegramBusy && (focused?.hidden || focused?.matches(':disabled'))) {
+  if (!busy && (focused?.hidden || focused?.matches(':disabled'))) {
     $(compact ? '#telegram-access summary' : '#telegram-state').focus();
   }
 }
@@ -68,12 +70,14 @@ function renderTelegramControls(diag = state.diagnostics || {}) {
 function applyTelegramSettings(data) {
   $('#telegram-admin').value = data.admin_name;
   $('#telegram-admin-ids').value = data.admin_chat_ids.join(', ');
-  const users = data.allowed_chat_ids.filter((id) => !data.admin_chat_ids.includes(id));
+  const admins = new Set(data.admin_chat_ids);
+  const users = data.allowed_chat_ids.filter((id) => !admins.has(id));
   $('#telegram-ids').value = users.join(', ');
   setPlainText('#telegram-access-count', 'Администраторов ' + data.admin_chat_ids.length + ' · Пользователей ' + users.length);
-  $('#telegram-token').value = '';
-  $('#telegram-token').placeholder = data.token_configured ? 'Новый токен для замены' : 'Вставьте токен';
-  $('#telegram-token').required = !data.token_configured;
+  const token = $('#telegram-token');
+  token.value = '';
+  token.placeholder = data.token_configured ? 'Новый токен для замены' : 'Вставьте токен';
+  token.required = !data.token_configured;
   $('#telegram-setup-help').textContent = data.token_configured
     ? 'Токен сохранён. Поле можно оставить пустым.'
     : 'Отправьте /newbot в BotFather.';
@@ -130,9 +134,20 @@ function bindTelegramSettings() {
   const choices = $('#telegram-chat-choices');
   const status = $('#telegram-settings-status');
   const token = $('#telegram-token');
-  const post = (action, data = {}) => postJson('/api/telegram/' + action, data, {
-    timeoutMs: action === 'test' ? Math.max(20000, 10000 + state.telegramRecipientCount * 12000) : 20000,
-  });
+  async function post(action, data = {}) {
+    const timeoutMs = action === 'test' ? Math.max(20000, 10000 + state.telegramRecipientCount * 12000) : 20000;
+    try {
+      return await postJson('/api/telegram/' + action, data, {timeoutMs});
+    } catch (error) {
+      if (error instanceof ConnectionError && action === 'settings') {
+        throw new Error('Сохранение не подтверждено. Черновик остался в форме. Проверьте сохранённые настройки перед повтором.');
+      }
+      if (error instanceof ConnectionError && action === 'test') {
+        throw new Error('Нет ответа приложения. Перед повтором проверьте итог теста в журнале.');
+      }
+      throw error;
+    }
+  }
   const changed = () => {
     state.telegramDirty = true;
     $('#telegram-reload').hidden = false;
@@ -164,20 +179,18 @@ function bindTelegramSettings() {
       message: `Все сохранённые получатели получат тестовое сообщение в Telegram. Чатов в списке: ${state.telegramRecipientCount}. TikTok не запустится.`,
       confirmLabel: 'Отправить тест', danger: false});
     if (confirmed && !state.telegramDirty) telegramTask(async () => {
-      let result;
-      try {
-        result = await post('test', {revision});
-      } catch (error) {
-        if (error instanceof ConnectionError) {
-          throw new Error('Нет ответа приложения. Перед повтором проверьте итог теста в журнале.');
-        }
-        throw error;
-      }
+      const result = await post('test', {revision});
       if (result.interrupted) {
-        const changed = result.interrupted === 'settings_changed';
+        const stale = result.interrupted === 'settings_changed';
+        if (stale) {
+          // Старый список больше не подходит для подтверждения теста или сохранения.
+          state.telegramLoaded = false;
+          state.telegramRevision = null;
+          state.telegramRecipientCount = 0;
+        }
         status.dataset.error = 'true';
-        $('#telegram-reload').hidden = !changed;
-        const reason = changed ? 'Настройки изменились. Загрузите их заново.' : 'Проверьте связь с Telegram.';
+        $('#telegram-reload').hidden = !stale;
+        const reason = stale ? 'Настройки изменились. Загрузите сохранённые настройки и проверьте список доступа.' : 'Проверьте связь с Telegram.';
         return `Доставка подтверждена для ${result.delivered_count} из ${result.total_count} чатов. ${reason} При повторе тест снова получат все.`;
       }
       return 'Тест доставлен в чаты Telegram: ' + result.delivered_count + '.';
@@ -186,6 +199,7 @@ function bindTelegramSettings() {
   $('#telegram-discover').addEventListener('click', () => telegramTask(async () => {
     choices.replaceChildren();
     const chats = await post('chats', {token: token.value.trim()});
+    const roles = [['#telegram-admin-ids', 'Администратор'], ['#telegram-ids', 'Пользователь']];
     chats.forEach((chat) => {
       const row = document.createElement('div');
       row.className = 'telegram-choice';
@@ -194,7 +208,6 @@ function bindTelegramSettings() {
       row.setAttribute('role', 'group');
       row.setAttribute('aria-label', name.textContent);
       row.append(name);
-      const roles = [['#telegram-admin-ids', 'Администратор'], ['#telegram-ids', 'Пользователь']];
       roles.forEach(([field, role]) => {
         const button = document.createElement('button');
         button.type = 'button';
@@ -224,7 +237,7 @@ function bindTelegramSettings() {
         admin_name: $('#telegram-admin').value.trim(), admin_chat_ids: $('#telegram-admin-ids').value,
         allowed_chat_ids: $('#telegram-ids').value});
       applyTelegramSettings(saved);
-      await refresh({ full: true });
+      if (!await syncSetup()) return 'Сохранено. Статус бота не обновлён. Нажмите «Обновить».';
       return 'Сохранено. Нажмите «Включить бота», затем «Начать» в чате.';
     });
   });

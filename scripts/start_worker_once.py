@@ -225,13 +225,13 @@ def claim_profile_boot_force(adapter, key, state) -> bool:
     return eligible and configure_boot_force_environment(adapter, force=True, profile_key=key, latest_send=latest_send)
 
 
-def wait_for_near_cooldown(adapter: ProjectAdapter, queue: dict, *, sleep=time.sleep, record=print_lifecycle) -> tuple[dict, bool]:
+def wait_for_near_cooldown(queue: dict, *, sleep=time.sleep, record=print_lifecycle) -> bool:
     if int(queue.get("target_count") or 0) <= 0 or int(queue.get("ready_count") or 0) > 0:
-        return queue, False
+        return False
     wait_seconds = int(queue.get("next_send_in_s") or 0)
     grace_seconds = cooldown_grace_seconds()
     if wait_seconds > grace_seconds:
-        return queue, False
+        return False
     delay = max(2, wait_seconds + 2)
     record(
         "wait_near_cooldown",
@@ -241,17 +241,8 @@ def wait_for_near_cooldown(adapter: ProjectAdapter, queue: dict, *, sleep=time.s
         delay_s=delay,
         grace_s=grace_seconds,
     )
-    # Ждём один раз и проверяем тот же профиль, даже если изменился выбор в окне.
     sleep(delay)
-    key = queue.get('profile_key')
-    refreshed = adapter.queue_snapshot(key) if key else adapter.queue_snapshot()
-    print_lifecycle(
-        "cooldown_recheck",
-        ready_count=refreshed.get("ready_count"),
-        cooldown_count=refreshed.get("cooldown_count"),
-        next_ready_in_s=refreshed.get("next_send_in_s"),
-    )
-    return refreshed, True
+    return True
 
 
 def run_self_test(adapter: ProjectAdapter, *, browser: bool = True) -> dict:
@@ -442,6 +433,9 @@ def start_scheduled(adapter, original, *, boot_request=False, can_wait=True, rec
         record('skip_auth_backoff', seconds_left=backoff_left)
         return report_blocked('auth_backoff')
     queue = adapter.queue_snapshot(key)
+    if not can_wait:
+        record('cooldown_recheck', ready_count=queue.get('ready_count'), cooldown_count=queue.get('cooldown_count'),
+               next_ready_in_s=queue.get('next_send_in_s'))
     if queue.get('duplicate_targets'):
         record('skip_duplicate_targets')
         return report_blocked('duplicate_targets')
@@ -469,11 +463,9 @@ def start_scheduled(adapter, original, *, boot_request=False, can_wait=True, rec
             record('skip_session_key')
             report_blocked('session_unavailable')
             return 3
-    if not boot_request and can_wait:
-        _, waited = wait_for_near_cooldown(adapter, queue, record=record)
-        if waited:
-            # Пока таймер ждал, могли остановить всё, выйти из TikTok или сменить профиль.
-            return start_scheduled(adapter, original, can_wait=False, record=record, tick_started_at=tick_started_at)
+    if not boot_request and can_wait and wait_for_near_cooldown(queue, record=record):
+        # После ожидания сначала проверим отмену и профиль, затем перечитаем адресатов.
+        return start_scheduled(adapter, original, can_wait=False, record=record, tick_started_at=tick_started_at)
     if not boot_request and int(queue.get("ready_count") or 0) == 0:
         wait_seconds = int(queue.get("next_send_in_s") or 0)
         if int(queue.get('cooldown_count') or 0) < target_count:

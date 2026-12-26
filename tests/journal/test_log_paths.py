@@ -61,3 +61,25 @@ def test_legacy_root_logs_are_migrated_to_runtime_log_folders(tmp_path: Path) ->
     assert not legacy_launcher.exists()
     assert (tmp_path / 'profiles' / 'alpha' / 'logs' / 'tiktok_worker.out.log').read_text(encoding='utf-8') == 'worker legacy\n'
     assert (tmp_path / 'logs' / 'launcher.log').read_text(encoding='utf-8') == 'launcher legacy\n'
+
+
+def test_locked_cleanup_cannot_append_legacy_log_on_every_refresh(tmp_path, monkeypatch):
+    adapter = setup_project(tmp_path)
+    adapter.ensure_runtime_files()
+    dst = adapter.worker_stdout_path
+    dst.write_bytes(b'current\r\n')
+    src = tmp_path / dst.name
+    src.write_bytes(b'old\r\n')
+    unlink = Path.unlink
+
+    def busy(path, *args, **kwargs):
+        if path in (src, dst.with_name(dst.name + '.legacy')):
+            raise PermissionError
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'unlink', busy)
+    for _ in range(3):
+        adapter.get_profiles()
+    assert dst.read_bytes() == b'current\r\nold\r\n'
+    assert not src.exists()
+    assert dst.with_name(dst.name + '.legacy').read_bytes() == b'old\r\n'

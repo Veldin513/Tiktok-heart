@@ -29,6 +29,9 @@
   --blue-soft: #eeecff;
   --blue-line: #bcb5fa;
   --green: #087858;
+  --tick: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M5 10 8.5 13.5 15.3 6.7' fill='none' stroke='%23087858' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  --tick-light: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M4.2 10 8.3 14.1 16 6.4' fill='none' stroke='white' stroke-width='2.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  --tick-text: "";
   --green-soft: #e5f7ee;
   --green-line: #b6e8d2;
   --amber: #b45309;
@@ -65,6 +68,7 @@
   --blue-soft: #2c294e;
   --blue-line: #5a548c;
   --green: #52d7aa;
+  --tick: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M5 10 8.5 13.5 15.3 6.7' fill='none' stroke='%2352d7aa' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   --green-soft: #163733;
   --green-line: #2b6156;
   --amber: #f6c26c;
@@ -214,6 +218,7 @@ select {
   pointer-events: none;
 }
 @media (forced-colors: active) {
+  :root, :root[data-theme="dark"] { --tick: none; --tick-light: none; --tick-text: "✓"; }
   .nav-item.active { outline: 2px solid Highlight; outline-offset: -2px; }
 }
 @media (min-width: 1041px) and (min-height: 651px) {
@@ -599,6 +604,8 @@ select {
 }
 #dry-run-button[data-check="true"] { color: var(--amber); border-color: var(--amber-line); background: var(--amber-soft); }
 #dry-run-button[data-check="true"]::before { background: var(--amber); box-shadow: 0 0 0 3px var(--amber-soft); }
+/* Во время запуска кнопка остаётся индикатором текущего режима. */
+#dry-run-button:disabled { opacity: 1; cursor: default; border-color: transparent; box-shadow: none; }
 #dry-run-button:enabled:hover { background: var(--surface-soft); }
 .refresh-tools {
   position: relative;
@@ -1748,7 +1755,7 @@ progress::-webkit-progress-value {
   transform: translateY(6px);
   transition: opacity 110ms ease-in, transform 110ms ease-in, visibility 110ms;
 }
-.toast[data-kind="ok"] { --tone: var(--green); --tint: var(--green-soft); --symbol: "✓"; }
+.toast[data-kind="ok"] { --tone: var(--green); --tint: var(--green-soft); --symbol: var(--tick-text); --mark: var(--tick); }
 .toast[data-kind="warn"] { --tone: var(--amber); --tint: var(--amber-soft); --symbol: "!"; }
 .toast[data-kind="error"] { --tone: var(--red); --tint: var(--red-soft); --symbol: "!"; }
 .toast::before {
@@ -1760,7 +1767,8 @@ progress::-webkit-progress-value {
   font-weight: 700;
   border-radius: 50%;
   color: var(--tone);
-  background: var(--tint);
+  background: var(--tint) var(--mark, none) center / contain no-repeat;
+  height: 26px;
 }
 .toast.above-editor {
   top: calc(var(--nav-inset, 0px) + 10px);
@@ -1984,7 +1992,7 @@ progress::-webkit-progress-value {
     .nav-item { padding-inline: 11px; }
     .nav { gap: 6px; }
   }
-  @media (min-width: 931px) {
+  @media (min-width: 840px) {
     .nav { flex-grow: 1; justify-content: center; }
   }
 
@@ -2012,7 +2020,7 @@ progress::-webkit-progress-value {
   }
 }
 
-@media (min-width: 400px) and (max-width: 930px) {
+@media (min-width: 400px) and (max-width: 839px) {
   .sidebar .nav {
     display: grid;
     grid-template-columns: repeat(4, auto);
@@ -2025,6 +2033,12 @@ progress::-webkit-progress-value {
     font-size: 13px;
     padding: 8px 4px;
   }
+}
+
+@media (min-width: 760px) and (max-width: 839px) {
+  .sidebar .nav { grid-template-columns: repeat(8, minmax(0, 1fr)); }
+  .sidebar .nav-item { grid-column: span 2; }
+  .sidebar .nav-item[data-view="services"] { grid-column: 2 / span 2; }
 }
 
 /* В узкой шапке длинные подписи соседних рядов не должны делить ширину столбцов. */
@@ -2153,10 +2167,12 @@ progress::-webkit-progress-value {
 #view-overview .panel { padding: 18px 20px; overflow-wrap: anywhere; }
 
 /* Сводка остаётся на виду, пока пользователь выбирает профиль. */
-@media (min-width: 800px) and (min-height: 601px) {
+@media (min-width: 680px) {
   #view-overview:not(.startup-error) .home-control {
     display: flex;
     flex-direction: column;
+    flex: 1 0 auto;
+    justify-content: space-between;
     padding-top: 0;
     overflow: hidden;
     --edge: 20px;
@@ -2178,6 +2194,9 @@ progress::-webkit-progress-value {
   }
   @media (max-width: 1180px) {
     #view-overview:not(.startup-error) .home-control { --edge: 17px; }
+  }
+  @media (max-width: 800px) {
+    #view-overview:not(.startup-error) .home-control { --edge: 14px; }
   }
 }
 
@@ -2257,8 +2276,9 @@ progress::-webkit-progress-value {
   text-align: center;
 }
 .home-steps li:has(~ [aria-current])::after {
-  content: "✓" / "";
-  background: var(--green-soft);
+  content: var(--tick-text) / "";
+  height: 23px;
+  background: var(--green-soft) var(--tick) center / contain no-repeat;
   color: var(--green);
 }
 .home-steps li[aria-current]::after { background: var(--accent); color: white; }
@@ -2295,9 +2315,9 @@ progress::-webkit-progress-value {
 .home-next[data-tone="wait"], .home-next[data-tone="info"] { color: var(--blue); }
 #view-overview .home-next > svg:first-child { width: 25px; height: 25px; }
 #view-overview .heart-pulse { display: none; }
-@media (min-width: 940px) and (min-height: 601px) {
+@media (min-width: 940px) {
   #view-overview:not(.startup-error) .home-next:not([data-tone="warn"]) {
-    --art-width: clamp(68px, 55cqi - 145px, 170px);
+    --art-width: clamp(68px, 55cqi - 145px, 75px + 6 * var(--home-gap));
     padding-right: calc(var(--art-width) + 6px);
     background-image: linear-gradient(108deg, transparent 46%, color-mix(in srgb, currentColor 12%, transparent));
   }
@@ -2433,6 +2453,20 @@ progress::-webkit-progress-value {
 }
 .home-service svg { margin-top: 2px; }
 .home-service .hint { margin-top: 3px; }
+/* Несколько состояний очереди выводим целиком под заголовком. */
+.home-service:has(#home-queue-status span + span) {
+  row-gap: 4px;
+  & > div { display: contents; }
+  & #home-queue-status {
+    order: 1;
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 14px;
+    margin-top: 0;
+  }
+  & #home-queue-status span { text-wrap: balance; }
+}
 .home-stop {
   display: flex;
   flex-wrap: wrap;
@@ -2595,7 +2629,7 @@ button.prior-run:is(:hover, :focus-visible) strong > span,
 #home-earlier .prior-run:last-of-type { padding-bottom: 0; }
 :where(.home-latest, .prior-run strong, .feed-icon, #run-list summary strong) { --symbol: "i"; --tone: var(--blue); }
 .home-latest:has(.result-skipped), .result-skipped { --symbol: "–"; --tone: var(--muted); }
-.home-latest:has(.result-ok), .result-ok { --symbol: "✓"; --tone: var(--green); }
+.home-latest:has(.result-ok), .result-ok { --symbol: var(--tick-text); --tone: var(--green); --mark: var(--tick); }
 .home-latest:has(.result-bad), .result-bad { --symbol: "×"; --tone: var(--red); }
 .home-latest:has(.result-warn), .result-warn { --symbol: "!"; --tone: var(--amber); }
 .home-latest::before, .prior-run strong::before,
@@ -2605,7 +2639,7 @@ button.prior-run:is(:hover, :focus-visible) strong > span,
   place-items: center;
   font: 700 12px/1 "Segoe UI", sans-serif;
   color: var(--tone);
-  background: color-mix(in srgb, var(--tone) 13%, transparent);
+  background: color-mix(in srgb, var(--tone) 13%, transparent) var(--mark, none) center / contain no-repeat;
   border-radius: 50%;
 }
 .home-latest::before {
@@ -2742,7 +2776,7 @@ button.home-system-item::after {
   .home-system-item strong { font-size: 14px; }
   #view-overview .home-system-item > svg { width: 32px; height: 32px; padding: 6px; }
 }
-@media (max-width: 719px) {
+@media (max-width: 679px) {
   .home-system-summary { grid-template-columns: 1fr; }
   .home-system-item + .home-system-item { border-left: 0; border-top: 1px solid var(--line); }
 }
@@ -2810,7 +2844,7 @@ button.home-system-item::after {
   .home-next { margin-top: 14px; padding: 13px; min-height: 80px; }
 }
 /* В невысоком окне отступы меняются вместе с доступной высотой под меню. */
-@media (min-width: 800px) {
+@media (min-width: 680px) {
   #view-overview { --home-gap: clamp(7px, (100dvh - var(--nav-inset, 0px) - 490px) / 20, 16px); }
   #view-overview .panel { padding-block: calc(var(--home-gap) + 2px); }
   .home-main, .home-side { gap: min(var(--home-gap), 14px); }
@@ -2830,32 +2864,34 @@ button.home-system-item::after {
   .home-system-summary { margin-top: min(14px, var(--home-gap)); }
   .home-system-item { padding-block: calc(var(--home-gap) - 4px); }
 }
-@media (min-width: 800px) and (max-height: 780px) {
+@media (min-width: 680px) and (max-height: 780px) {
   #view-overview .home-side:has(.home-availability:not([hidden])) .panel { padding-block: 9px; }
   .home-schedule-owner { padding-top: 5px; border: 0; }
   #view-overview .home-service:first-child { margin-bottom: 7px; }
   #view-overview .home-service + .home-service { padding-top: 7px; }
   #queue-value { font-size: 18px; }
 }
-@media (min-width: 800px) and (max-height: 705px) {
+@media (min-width: 680px) and (max-height: 705px) {
   #view-overview .home-system-item > svg { width: 26px; height: 26px; padding: 4px; background: transparent; }
   .home-system-item > span { gap: 1px; }
   .home-system-item small { font-size: 12px; }
   .home-stop .btn { padding-block: 6px; }
-  .workspace .topbar { margin-bottom: 12px; }
   #view-overview .home-schedule-owner { margin-top: 1px; }
 }
+@media (min-width: 800px) and (max-height: 705px) {
+  .workspace .topbar { margin-bottom: 12px; }
+}
 @media (min-width: 680px) and (max-width: 800px) {
-  .home-layout { grid-template-columns: minmax(0, 1.35fr) minmax(254px, 1fr); gap: 10px; }
-  #view-overview .panel { padding: 14px; }
-  .home-main, .home-side { gap: 10px; }
-  .home-heading { margin-bottom: 11px; }
+  .home-layout, .home-system-summary { grid-template-columns: minmax(0, 1.35fr) minmax(254px, 1fr); }
+  .home-layout { gap: 10px; }
+  #view-overview .panel { padding-inline: 14px; }
+  .home-history .history-heading { column-gap: 4px; }
   .home-layout .home-heading .hint { font-size: 12px; }
+  .home-picker { min-width: min(174px, 100%); }
   .home-launch .btn { flex-basis: 110px; font-size: 14px; }
   .home-service { grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
   .home-service svg, .home-editors svg { display: none; }
   .home-editors strong { font-size: 13px; }
-  .home-system-summary { margin-top: 14px; }
 }
 @media (max-width: 679px) {
   .home-layout { grid-template-columns: minmax(0, 1fr); }

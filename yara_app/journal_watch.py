@@ -112,11 +112,9 @@ def _wait_windows(path, revision, connection):
 
 
 def wait_for_change(adapter, name, profile_key, revision, connection) -> dict[str, bool]:
-    from yara_app.journal_reader import LOG_LABELS, PROFILE_LOGS
+    from yara_app.journal_reader import journal_paths
 
-    if name not in LOG_LABELS:
-        raise ValueError('Выберите доступный источник журнала.')
-    path = adapter.log_files(profile_key if name in PROFILE_LOGS else None)[name]
+    path = journal_paths(adapter, name, profile_key)[name]
     changed = None
     if os.name == 'nt' and connection is not None:
         with suppress(OSError):

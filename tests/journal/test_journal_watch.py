@@ -17,11 +17,14 @@ windows = pytest.mark.skipif(os.name != 'nt', reason='Windows change notificatio
 @pytest.fixture
 def journal(tmp_path, monkeypatch):
     class Adapter:
+        def common_log_files(self):
+            return {'worker_queue': tmp_path / 'common' / 'queue.log'}
+
         def log_files(self, key):
-            if key not in ('alpha', 'beta', None):
+            assert key is not None
+            if key not in ('alpha', 'beta'):
                 raise ValueError('Профиль для просмотра журнала не найден.')
-            return {'log': tmp_path / (key or 'alpha') / 'бот.log',
-                    'worker_queue': tmp_path / 'common' / 'queue.log'}
+            return {'log': tmp_path / key / 'бот.log'}
 
     for folder in ('alpha', 'beta', 'common'):
         (tmp_path / folder).mkdir()
@@ -118,7 +121,7 @@ def test_real_windows_notifications_and_browser_cancellation(journal, monkeypatc
 def test_idle_wait_does_not_poll_the_file_or_leave_handles(journal, monkeypatch):
     import psutil
 
-    path = journal.log_files(None)['worker_queue']
+    path = journal.common_log_files()['worker_queue']
     revision = watch.revision_for(path)
     snapshots = []
     monkeypatch.setattr(watch, '_TIMEOUT_SECONDS', 0.08)

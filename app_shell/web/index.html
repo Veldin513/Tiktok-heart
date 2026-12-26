@@ -325,7 +325,7 @@
                 <button id="worker-queue-clear" class="btn secondary" hidden>Отменить ожидающие</button>
               </div>
             </div>
-            <div id="worker-queue-list" class="list-block worker-queue-list"></div>
+            <div id="worker-queue-list" class="list-block worker-queue-list" role="region" aria-labelledby="queue-heading"></div>
             <p class="hint queue-help" hidden></p>
           </article>
           <div class="profile-layout">
@@ -366,12 +366,42 @@
                 <h2 class="editor-title"><span id="targets-heading">Адресаты</span><span class="list-count" id="targets-count" hidden></span></h2>
                 <p id="target-profile-caption" class="hint profile-item-caption" aria-live="polite"></p>
                 <button id="profile-import-shortcut" class="btn secondary" hidden><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#login-icon"/></svg>Войти в TikTok</button>
-              </div>
-              <div class="list-search" hidden>
-                <input id="target-search" class="input" type="search" placeholder="Имя или @username" aria-label="Поиск по адресатам" autocomplete="off" aria-controls="targets-list">
-                <button id="target-search-clear" type="button" aria-label="Сбросить поиск по адресатам" hidden>×</button>
+                <div class="list-search" hidden>
+                  <input id="target-search" class="input" type="search" placeholder="Имя или @username" aria-label="Поиск по адресатам" autocomplete="off" aria-controls="targets-list">
+                  <button id="target-search-clear" type="button" aria-label="Сбросить поиск по адресатам" hidden>×</button>
+                </div>
               </div>
               <div id="target-search-summary" role="status"></div>
+              <template id="recipient-template">
+                <div class="target-item" role="group">
+                  <div class="target-top">
+                    <div>
+                      <div class="target-name"></div>
+                      <div class="target-meta">
+                        <span class="target-handle" hidden></span>
+                        <span class="badge ok" hidden>без паузы</span>
+                      </div>
+                    </div>
+                    <div class="target-links">
+                      <button class="btn ghost" data-copy-text="" data-copy-label="Ссылка на адресата" title="Скопировать ссылку" aria-label="Скопировать ссылку"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#copy-icon"/></svg></button>
+                      <button class="btn ghost" data-remove-target="" title="Удалить адресата" aria-label="Удалить адресата"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3m-9 0 1 14h10l1-14M10 10v6m4-6v6"/></svg></button>
+                    </div>
+                  </div>
+                  <div class="target-status"></div>
+                  <progress class="target-cooldown" max="100" aria-label="Прошедшая часть паузы" hidden></progress>
+                  <div class="target-meta streak-error" hidden>Не удалось прочитать серию. Проверьте доступ к файлу или укажите число дней вручную.</div>
+                  <div class="target-actions">
+                    <label class="streak-editor">
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#streak-fire"/></svg>
+                      <input class="mini-input" aria-label="Серия в днях" type="number" min="0" max="1000000" step="1" data-streak-input required />
+                      <span aria-hidden="true">дн.</span>
+                    </label>
+                    <small class="streak-draft" role="status" hidden>Не сохранено</small>
+                    <button class="btn secondary" data-target-action="set_streak" aria-label="Сохранить серию">Сохранить<span> серию</span></button>
+                    <button class="btn ghost" data-target-action="reset_cooldown" hidden>Сбросить паузу</button>
+                  </div>
+                </div>
+              </template>
               <div id="targets-list" class="target-list" role="region" aria-labelledby="targets-heading target-profile-caption"></div>
               <ol class="profile-guide" hidden>
                 <li><strong>Добавьте адресата</strong>Укажите имя в чате TikTok и ссылку или @username.</li>
@@ -666,7 +696,7 @@
                 <div class="diagnostic-outcome">
                   <svg class="check-mark" viewBox="0 0 24 24" aria-hidden="true">
                     <path d="M3 12h4l3-9 4 18 3-9h4"/>
-                    <path d="m5 12 5 5 9-10"/>
+                    <path d="M4.6 12 9.7 17.1 19.8 7"/>
                     <path d="M12 5v9m0 4v.5"/>
                   </svg>
                   <div>

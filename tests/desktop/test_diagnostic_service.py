@@ -104,9 +104,35 @@ def test_queue_and_cooldown_explain_skip_without_starting(diagnostic_app, monkey
     assert beta['timing']['reason'] == 'cooldown'
     assert not beta['timing']['blocking']
     assert checks(service.collect('alpha'))['queue']['status'] == 'ok'
+    for flag in ('paused', 'stop_requested'):
+        adapter.update_control_state({flag: True})
+        held = checks(service.collect('beta'))
+        assert held['controls']['blocking']
+        assert held['queue']['state'] == 'Заявка приостановлена'
+        assert held['queue']['status'] == 'info'
+        adapter.update_control_state({flag: False})
+    monkeypatch.setattr(adapter, 'get_target_state', lambda *_a, **_kw: {'delivery_unconfirmed': True})
+    assert checks(service.collect('beta'))['queue']['state'] == 'Заявка приостановлена'
+    monkeypatch.setattr(adapter, 'get_target_state', lambda *_a, **_kw: {'ready': True})
+    assert 'продолжить' in checks(service.collect('beta'))['queue']['state']
+    assert path.read_bytes() == before
+    adapter.update_control_state({'dry_run': True})
+    entry['dry_run'] = True
+    atomic_write_text(path, json.dumps({'waiting': [], 'history': [], 'awaiting_login': [entry]}))
+    assert 'продолжить' in checks(service.collect('beta'))['queue']['state']
+    before = path.read_bytes()
     monkeypatch.setattr(adapter, 'profile_login_confirmed', lambda _key: False)
     assert checks(service.collect('beta'))['queue']['action'] == 'browser'
     assert path.read_bytes() == before
+
+
+def test_disabled_profile_diagnostic_identifies_profile_instead_of_missing_targets(diagnostic_app):
+    adapter = diagnostic_app
+    data = read_json(adapter.profiles_path)
+    data['beta'] = {'enabled': False, 'targets': data['beta']}
+    atomic_write_text(adapter.profiles_path, json.dumps(data))
+    recipients = checks(DiagnosticService(adapter).collect('beta'))['recipients']
+    assert recipients['blocking'] and recipients['reason'] == 'profile_disabled'
 
 
 @pytest.mark.parametrize(('field', 'value', 'description'), [
@@ -470,9 +496,10 @@ def test_diagnostics_and_desktop_count_visible_steps_of_last_run(diagnostic_app,
                  info + '[phase:target_open_chat] start target=error' + run,
                  info + '[phase:target_open_chat] finish 15ms ok=False' + run,
                  info + '[lifecycle] worker_skip_no_targets' + run]
-    if format_name == 'legacy':
-        # Earlier files recorded this reason only as a lifecycle entry.
-        visible.append(info + 'Пропуск · нет адресатов')
+        # A phase can carry the name on start only. It must not change
+        # severity. There is no separate total to explain this skip.
+        visible[1] = stamp + '[WARNING] ' + prefix + 'error · Переход в чат · 15 мс · этап прерван'
+        visible.append(info + prefix + 'Пропуск · нет адресатов')
     adapter.worker_stdout_path.write_text('\n'.join([previous, *lines]), encoding='utf8')
     item = checks(DiagnosticService(adapter).collect('alpha'))['logs']
     assert (item['source'], item['errors'], item['warnings']) == ('worker_stdout', 0, 1)

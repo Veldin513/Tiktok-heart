@@ -259,12 +259,17 @@ def test_disabled_task_does_not_report_active_trigger_or_next_run(tmp_path, disa
     assert status["next_run_time"] == (repeat["next_run_time"] if repeat["enabled"] else None)
 
 
-def test_incomplete_fast_query_checks_both_tasks_with_fallback(tmp_path, monkeypatch):
+@pytest.mark.parametrize("missing", ["repeat", "startup"])
+def test_incomplete_fast_query_checks_both_tasks_with_fallback(tmp_path, monkeypatch, missing):
     service = WorkerScheduleService(FakeAdapter(tmp_path))
     repeat = {"installed": True, "enabled": True, "every_12_hours": True}
     startup = {"installed": True, "enabled": True, "at_logon": True}
     monkeypatch.setattr("yara_app.scheduler.os.name", "nt")
-    monkeypatch.setattr(service, "_query_schtasks_task", lambda name: repeat if name == service.task_name else None)
+    queries = []
+    def query(name):
+        queries.append(name)
+        return repeat if name == service.task_name and missing == "startup" else None
+    monkeypatch.setattr(service, "_query_schtasks_task", query)
 
     def powershell(command):
         assert service.startup_task_name in command
@@ -274,5 +279,6 @@ def test_incomplete_fast_query_checks_both_tasks_with_fallback(tmp_path, monkeyp
     monkeypatch.setattr(service.adapter, "_run_powershell_command", powershell, raising=False)
     status = service.status()
 
+    assert queries == ([service.task_name] if missing == "repeat" else [service.task_name, service.startup_task_name])
     assert status["at_logon"] is True
     assert status["every_12_hours"] is True

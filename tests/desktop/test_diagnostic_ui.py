@@ -7,6 +7,88 @@ from tests.support.desktop import desktop_page
 pytestmark = pytest.mark.usefixtures('local_browser')
 
 
+def test_removed_profile_drops_pending_preview_and_keeps_other_profiles_available():
+    with desktop_page() as (page, calls, diag):
+        page.set_default_timeout(3000)
+        page.click('#open-checks')
+        page.locator('[data-check-action="messages"]').wait_for()
+        pending = []
+        page.route('**/api/checks?profile_key=beta**', lambda route: pending.append(route))
+        with page.expect_request('**/api/checks?profile_key=beta**'):
+            page.select_option('#diagnostic-profile', 'beta')
+        stale = {'profile_key': 'beta', 'profiles': list(diag['profiles']['items']), 'summary': 'Прежний результат'}
+        diag['profiles']['items'].pop()
+        page.evaluate('refresh({full:true})')
+        with page.expect_request_finished(lambda r: r == pending[0].request):
+            pending[0].fulfill(json={'ok': True, 'data': stale})
+        page.evaluate('new Promise(done => requestAnimationFrame(done))')
+        assert page.input_value('#diagnostic-profile') == ''
+        assert 'недоступен' in page.inner_text('#diagnostic-summary')
+        assert page.is_disabled('#diagnostic-copy')
+        assert page.is_disabled('#diagnostic-run')
+        assert page.is_disabled('#diagnostic-self-test')
+        diag['profiles']['items'].append(stale['profiles'][-1])
+        page.evaluate('refresh({full:true})')
+        assert page.input_value('#diagnostic-profile') == 'beta'
+        assert 'снова доступен' in page.inner_text('#diagnostic-summary')
+        assert page.is_enabled('#diagnostic-run') and page.is_disabled('#diagnostic-copy')
+        page.select_option('#diagnostic-profile', 'alpha')
+        page.locator('[data-check-action="messages"]').wait_for()
+        assert page.is_enabled('#diagnostic-run')
+        assert page.is_enabled('#diagnostic-copy')
+        assert not any(method == 'POST' for method, *_ in calls)
+
+
+def test_checks_use_full_width_before_first_saved_report():
+    with desktop_page() as (page, _, diag):
+        page.set_viewport_size({'width': 1280, 'height': 820})
+        report = {'profile_key': 'alpha', 'profiles': diag['profiles']['items'],
+                  'checks': [{'key': 'login', 'title': 'Вход', 'status': 'ok', 'state': 'Подтверждён'}]}
+        page.route('**/api/checks/history**', lambda r: r.fulfill(json={'ok': True, 'data': []}))
+        page.route('**/api/checks?**', lambda r: r.fulfill(json={'ok': True, 'data': report}))
+        page.click('#open-checks')
+        page.locator('#diagnostic-history .history-empty').wait_for(timeout=3000)
+        check = page.locator('.diagnostic-item summary').first
+        check.wait_for(timeout=3000)
+        assert page.locator('#diagnostic-checks').evaluate("""el =>
+            el.offsetWidth === document.querySelector('.diagnostic-toolbar').offsetWidth""")
+        assert check.evaluate("""el => getComputedStyle(el, '::before').backgroundImage.startsWith('url(')""")
+        page.emulate_media(forced_colors='active')
+        assert check.evaluate("""el => getComputedStyle(el, '::before').content.includes('✓')""")
+
+
+def test_background_refresh_keeps_focus_on_unchanged_file_action():
+    with desktop_page() as (page, _, diag):
+        page.set_default_timeout(3000)
+        diag['file_details'] = [{'path': 'demo.txt', 'status': 'OK'}]
+        page.evaluate('refresh({full:true})')
+        page.click('#open-checks')
+        action = page.locator('#file-list [data-copy-path]')
+        action.evaluate("button => { button.closest('details').open = true; button.focus(); }")
+        page.evaluate('refresh({full:true})')
+        assert action.evaluate('button => button === document.activeElement')
+
+
+def test_recipient_diagnostic_opens_the_affected_panel():
+    with desktop_page() as (page, calls, diag):
+        page.set_default_timeout(3000)
+        diag['profiles']['items'][1].update(enabled=False, supports_enabled=True)
+        page.evaluate('refresh({full:true})')
+        check = {'key': 'recipients', 'status': 'warning', 'blocking': True, 'action': 'profiles'}
+        report = {'profile_key': 'beta', 'profiles': diag['profiles']['items'], 'checks': [check]}
+        page.route('**/api/checks?**', lambda route: route.fulfill(json={'ok': True, 'data': report}))
+        page.select_option('#launch-profile', 'beta')
+        for reason, label, focus in [('profile_disabled', 'Открыть профиль', '[data-profile-select="beta"]'),
+                                     ('', 'К адресатам', '#profile-targets')]:
+            check['reason'] = reason
+            page.click('[data-view="diagnostics"]')
+            link = page.locator('[data-check-key="recipients"] button')
+            assert link.inner_text() == label
+            link.click()
+            assert page.locator(focus).evaluate('el => document.activeElement === el')
+        assert not any(method == 'POST' for method, *_ in calls)
+
+
 def test_previous_attempt_is_visible_after_current_blockers_without_replaying_old_actions():
     with desktop_page() as (page, calls, diag):
         report = {'profile_key': 'alpha', 'profiles': diag['profiles']['items'],

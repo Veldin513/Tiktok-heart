@@ -7,21 +7,41 @@ const eventScroll = (() => {
   let stream = null;
   let top = 0;
   let position = null;
-  const box = () => $("#logs");
+  const el = document.getElementById("logs");
   const browsing = () => Boolean(stream && (stream.loading || stream.index || stream.parts.length > 1));
   const active = () => state.activeView === "logs" && !$("#log-events").hidden;
 
-  function begin(query, data) {
-    box().removeAttribute("aria-busy");
+  function begin(query, data, request) {
+    el.removeAttribute("aria-busy");
     stream = {query, head: data, parts: [data], index: 0, cursors: [""], loading: false};
+    eventSnapshot = data;
+    updateLogSource(data);
+    filterEventPage();
+    if (request != null) {
+      journal.readSucceeded(data);
+      journal.watch(request, data);
+    }
+  }
+
+  const distanceToEdge = bottom => bottom ? el.scrollHeight - el.clientHeight - el.scrollTop : el.scrollTop;
+
+  function updateJumpButton() {
+    const bottom = state.logSource === "worker_stdout";
+    const jump = $("#log-jump");
+    const history = browsing();
+    jump.hidden = !stream || (!history && distanceToEdge(bottom) < 50);
+    if (!jump.hidden) jump.textContent = history ? "К последним" : bottom ? "Вниз" : "Наверх";
   }
 
   function sync() {
-    remember(box());
-    updateFallback();
+    remember();
+    updateJumpButton();
+    const fallback = $("#log-extend");
+    fallback.hidden = !stream || !stream.parts.at(-1).older || el.scrollHeight > el.clientHeight + 1;
+    fallback.disabled = Boolean(stream?.loading);
   }
 
-  function remember(el) {
+  function remember() {
     top = el.scrollTop;
     const row = firstVisibleLogRow(el, el.children);
     position = null;
@@ -29,12 +49,12 @@ const eventScroll = (() => {
     const rect = row.getBoundingClientRect();
     position = {
       row, width: el.clientWidth, height: el.clientHeight,
-      bottom: top > 0 && el.scrollHeight - el.clientHeight - top < 2,
+      bottom: top > 0 && distanceToEdge(true) < 2,
       fraction: Math.max(0, el.getBoundingClientRect().top - rect.top) / rect.height,
     };
   }
 
-  function reflow(el) {
+  function reflow() {
     if (!active() || !stream) return;
     if (position?.row.parentElement === el) {
       const {row, fraction, bottom} = position;
@@ -44,13 +64,6 @@ const eventScroll = (() => {
     }
     // The resulting scroll event is a layout adjustment, not a page request.
     sync();
-    updateJumpButton();
-  }
-
-  function updateFallback() {
-    const fallback = $("#log-extend");
-    fallback.hidden = !stream || !stream.parts.at(-1).older || box().scrollHeight > box().clientHeight + 1;
-    fallback.disabled = Boolean(stream?.loading);
   }
 
   function combined(s) {
@@ -80,12 +93,12 @@ const eventScroll = (() => {
     const cursor = older ? s.parts.at(-1).older : s.cursors[s.index - 1];
     if (older ? !cursor : !s.index) return;
     const towardsBottom = older === (state.logSource !== "worker_stdout");
-    const start = box().scrollTop;
+    const start = el.scrollTop;
     s.loading = true;
     journal.stopWatch();
     const request = ++state.logRequest;
     const accepted = () => active() && stream === s && request === state.logRequest;
-    box().setAttribute("aria-busy", "true");
+    el.setAttribute("aria-busy", "true");
     $("#log-extend").disabled = true;
     try {
       const data = cursor ? await api("/api/logs?" + s.query + "&before=" + encodeURIComponent(cursor)) : s.head;
@@ -95,16 +108,12 @@ const eventScroll = (() => {
       }
       journal.clearIssue();
       if (data.reset) {
-        begin(s.query, data);
-        eventSnapshot = data;
-        journal.readSucceeded(data);
-        filterEventPage();
+        begin(s.query, data, request);
         toEdge();
-        if (data.revision && !eventViewPaused()) journal.watch(request, data);
         return;
       }
       // A slow read must not evict the rows the reader has returned to.
-      if ((box().scrollTop - start) * (towardsBottom ? 1 : -1) < -threshold) return;
+      if ((el.scrollTop - start) * (towardsBottom ? 1 : -1) < -threshold) return;
       if (older) {
         if (data.older === cursor) throw new Error("Не удалось прочитать предыдущие записи.");
         s.cursors[s.index + s.parts.length] = cursor;
@@ -128,30 +137,24 @@ const eventScroll = (() => {
     } finally {
       s.loading = false;
       if (stream === s) {
-        box().removeAttribute("aria-busy");
+        el.removeAttribute("aria-busy");
         sync();
         updateEventMode();
-        updateJumpButton();
-        if (accepted() && !browsing() && s.head.revision && !eventViewPaused()) {
-          journal.watch(request, s.head);
-        }
+        if (accepted() && !browsing()) journal.watch(request, s.head);
       }
     }
   }
 
   function toEdge() {
-    const el = box();
     el.scrollTop = state.logSource === "worker_stdout" ? el.scrollHeight : 0;
     sync();
-    updateJumpButton();
   }
 
   function latest(explicit = false) {
     if (!stream) return;
     const {head, query} = stream;
     begin(query, head);
-    eventSnapshot = head;
-    filterEventPage();
+
     toEdge();
     // Returning by scrolling or by shortcut also catches lines appended
     // while the snapshot was being read. Respect an explicit pause.
@@ -161,28 +164,25 @@ const eventScroll = (() => {
   function approach(direction) {
     const s = stream;
     if (!s || s.loading || !active() || !direction) return;
-    const el = box();
     const normal = state.logSource !== "worker_stdout";
     const older = normal === (direction > 0);
-    const bottom = el.scrollHeight - el.clientHeight - el.scrollTop;
-    const remaining = direction > 0 ? bottom : el.scrollTop;
+    const remaining = distanceToEdge(direction > 0);
     if (remaining > threshold) return;
     if (!older && !s.index) {
       if (browsing() && remaining <= 1) latest();
-    } else if (older ? s.parts.at(-1).older : s.index) {
+    } else if (!older || s.parts.at(-1).older) {
       extend(older);
       return true;
     }
   }
 
   function bind() {
-    const el = box();
-    el.addEventListener("log-reflow", () => reflow(el));
+    el.addEventListener("log-reflow", reflow);
     el.addEventListener("scroll", () => {
       // A smaller scroll range can clamp scrollTop before ResizeObserver runs.
       if (position && (position.width !== el.clientWidth || position.height !== el.clientHeight)) return;
       const delta = el.scrollTop - top;
-      if (delta) remember(el);
+      if (delta) remember();
       updateJumpButton();
       approach(delta);
     }, {passive: true});
@@ -190,8 +190,7 @@ const eventScroll = (() => {
     // there may be no scrollbar. Wheel and keyboard still work at the edge.
     el.addEventListener("wheel", event => {
       if (event.ctrlKey || !event.deltaY) return;
-      const edge = event.deltaY < 0 ? el.scrollTop : el.scrollHeight - el.clientHeight - el.scrollTop;
-      if (edge <= 1 && approach(event.deltaY)) event.preventDefault();
+      if (distanceToEdge(event.deltaY > 0) <= 1 && approach(event.deltaY)) event.preventDefault();
     }, {passive: false});
     el.addEventListener("keydown", event => {
       if (event.target !== el || event.ctrlKey || event.altKey || event.metaKey) return;
@@ -208,8 +207,9 @@ const eventScroll = (() => {
   function clear() {
     stream = null;
     position = null;
-    box().removeAttribute("aria-busy");
+    el.removeAttribute("aria-busy");
     $("#log-extend").hidden = true;
+    $("#log-jump").hidden = true;
   }
   return {begin, clear, bind, sync, browsing};
 })();

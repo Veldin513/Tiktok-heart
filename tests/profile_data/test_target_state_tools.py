@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -75,6 +76,16 @@ def test_set_target_streak_updates_only_active_stats_file_and_preserves_date(tmp
     assert written == (1, str(stable))
     assert stable.read_text(encoding='utf-8') == f'7|{existing_date}'
     assert legacy.read_text(encoding='utf-8') == '2|2026-03-01'
+
+
+def test_repeated_streak_edit_checks_conflict_and_reuses_same_paths(tmp_path):
+    adapter = ProjectAdapter(tmp_path)
+    _, path = adapter.set_target_streak('Friend', 12, 'one')
+    with pytest.raises(ValueError, match='Серия уже изменилась'):
+        adapter.set_target_streak('Friend', 12, 'one', expected_count=11)
+    with patch.object(adapter, '_iter_target_state_paths', wraps=adapter._iter_target_state_paths) as paths:
+        assert adapter.set_target_streak('Friend', 12, 'one', expected_count=12) == (0, path)
+    paths.assert_called_once_with('Friend', 'one')
 
 
 def test_set_target_streak_creates_runtime_files_when_missing(tmp_path: Path) -> None:

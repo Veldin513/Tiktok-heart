@@ -8,9 +8,74 @@ import pytest
 
 from tests import ROOT
 from yara_app.log_events import classify_log_line, display_worker_line, latest_worker_lines, log_worker_detail
+from yara_app.run_results import SAVE_WARNINGS
 from yara_app.runtime_paths import worker_detail_logger
 
 STAMP = '20.12.2026 10:11:12'
+
+
+@pytest.mark.parametrize(('transport', 'label'), [('http', 'HTTP'), ('websocket', 'WebSocket'), ('private-key', '')])
+def test_server_ack_includes_only_known_transport_and_local_warning(tmp_path, monkeypatch, transport, label):
+    monkeypatch.delenv('YARA_WORKER_CAPTURED', raising=False)
+    path = tmp_path / 'detail.log'
+    logger = worker_detail_logger(path)
+    data = dict(confirmation='server_ack', target='demo', transport=transport,
+                server_message_id='private-id', message='private-text', url='https://private-url')
+    log_worker_detail(logger, '1234abcd', 'target_result', {**data, 'reason': 'private-reason'})
+    log_worker_detail(logger, '1234abcd', 'target_result', {**data, 'reason': 'guard_write_failed'})
+    regular, warning = path.read_text('utf8').splitlines()
+    expected = 'Подтверждение получено от сервера TikTok' + (' · ' + label if label else '')
+    assert regular.endswith(expected) and '[INFO]' in regular
+    assert warning.endswith(expected + ' · ' + SAVE_WARNINGS['guard_write_failed']) and '[WARNING]' in warning
+    assert 'private-' not in regular + warning
+
+
+def test_unfinished_step_and_missing_total_are_not_hidden_by_another_attempt(journal):
+    adapter, read = journal
+    path = adapter.log_files('alpha')['worker_stdout']
+    lines = [STAMP + ' [INFO] ' + body for body in [
+        '[phase:target_open_chat] start target=first method=list run=1234abcd',
+        '[phase:target_open_chat] start target=second method=profile run=1234abce',
+        '[phase:target_open_chat] finish 12ms ok=True run=1234abce',
+        '#1234abce · Готово · 1 с · принято 1 · пропусков 0 · ошибок 0',
+        '[lifecycle] worker_finish status=idle duration_seconds=1 success=1 run=1234abce',
+        '[lifecycle] worker_finish status=failed duration_seconds=2 failed=1 run=1234abcd',
+    ]]
+    path.write_text('\n'.join(lines), encoding='utf8')
+    page = read('name=worker_stdout&profile_key=alpha&include_filters=1')
+    assert [r['text'] for r in page['raw_lines']] == lines
+    assert [r['raw_index'] for r in page['lines']] == [0, 2, 3, 5]
+    assert 'first · Переход в чат из списка · начало этапа' in page['lines'][0]['text']
+    assert 'second · Переход в чат из профиля · 12 мс' in page['lines'][1]['text']
+    assert page['lines'][-1]['kind'] == 'error' and 'ошибок 1' in page['lines'][-1]['text']
+
+
+def test_only_adjacent_identical_records_of_one_attempt_collapse_in_the_table(journal):
+    adapter, read = journal
+    path = adapter.log_files('alpha')['worker_stdout']
+    finish = STAMP + ' [INFO] [phase:target_open_chat] finish 12ms ok=True target=demo run=1234abcd'
+    retry = STAMP + ' [INFO] [phase:target_open_chat] start target=demo run=1234abcd'
+    translated = STAMP + ' [INFO] #1234abcd · demo · Переход в чат · 12 мс'
+    other = translated.replace('#1234abcd', '#1234abce')
+    lines = [finish, finish, retry, finish, translated, other, other, 'unscoped', 'unscoped']
+    path.write_text('\n'.join(lines), encoding='utf8')
+    page = read('name=worker_stdout&profile_key=alpha&include_filters=1')
+    assert [r['text'] for r in page['raw_lines']] == lines
+    assert [r['raw_index'] for r in page['lines']] == [0, 3, 5, 7, 8]
+    assert [r['text'] for r in page['lines']] == [translated, translated, other, 'unscoped', 'unscoped']
+
+
+def test_legacy_step_does_not_inherit_recipient_across_process_start(journal):
+    adapter, read = journal
+    lines = [STAMP + ' [INFO] ' + body for body in [
+        '[phase:target_open_chat] start target=first method=list',
+        '#1234abcd · Старт процесса · PID 1 · профиль alpha',
+        '[phase:target_open_chat] finish 12ms ok=True',
+    ]]
+    adapter.log_files('alpha')['worker_stdout'].write_text('\n'.join(lines), encoding='utf8')
+    records = read('name=worker_stdout&profile_key=alpha')['lines']
+    assert len(records) == 3 and 'first' in records[0]['text']
+    assert records[-1]['text'].endswith('[INFO] Переход в чат · 12 мс')
 
 
 @pytest.mark.parametrize('captured', [False, True])

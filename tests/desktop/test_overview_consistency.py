@@ -22,6 +22,14 @@ def test_health_and_export_agree_on_inactive_tasks(tmp_path, extra, label, expor
     assert 'enabled: ' + export in report and 'next run: —' in report
 
 
+def test_worker_health_prioritizes_stop_and_pause_over_schedule(tmp_path):
+    diagnostics = DesktopDiagnostics(ProjectAdapter(tmp_path))
+    for state, expected in [({'stop_requested': True, 'paused': True}, 'Остановка'), ({'paused': True}, 'На паузе')]:
+        health = diagnostics.build_health(False, False, False, {}, [], state, {}, worker_schedule={'installed': True})
+        worker = next(signal for signal in health['signals'] if signal['key'] == 'worker')
+        assert worker['state'] == expected
+
+
 def test_next_run_shows_local_time_and_clears_the_date_when_unavailable(window):
     page, calls, diag = window
     schedule = diag['worker_schedule']

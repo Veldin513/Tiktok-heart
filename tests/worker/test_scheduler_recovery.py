@@ -320,7 +320,7 @@ finally {
 ])
 def test_scheduled_wait_is_cancelled_by_user_changes(runtime, monkeypatch, change):
     adapter, starts, updates = runtime
-    def during_wait(_, queue, *, record):
+    def during_wait(queue, *, record):
         if change == 'stop_all':
             monkeypatch.setattr(adapter, 'stop_worker', lambda: WorkerStatus(False, None))
             monkeypatch.setattr(adapter, 'stop_telegram_bot', lambda: WorkerStatus(False, None))
@@ -340,12 +340,12 @@ def test_scheduled_wait_is_cancelled_by_user_changes(runtime, monkeypatch, chang
         else:
             field = 'paused' if change == 'pause' else 'dry_run'
             adapter.update_control_state({field: not adapter.get_control_state().get(field)})
-        return queue, True
+        return True
     monkeypatch.setattr(starter, 'wait_for_near_cooldown', during_wait)
     assert starter.main() == 0
     assert starts == [] and updates == []
     if change in ('stop_all', 'profile_back'):
-        monkeypatch.setattr(starter, 'wait_for_near_cooldown', lambda _a, q, **_: (q, False))
+        monkeypatch.setattr(starter, 'wait_for_near_cooldown', lambda q, **_: False)
         assert starter.main() == 0
         assert starts == [True]
 
@@ -353,9 +353,9 @@ def test_scheduled_wait_is_cancelled_by_user_changes(runtime, monkeypatch, chang
 def test_reselecting_same_profile_keeps_scheduled_wait(runtime, monkeypatch):
     adapter, starts, _updates = runtime
 
-    def during_wait(_, queue, *, record):
+    def during_wait(queue, *, record):
         adapter.set_active_profile_key('alpha')
-        return queue, True
+        return True
 
     monkeypatch.setattr(starter, 'wait_for_near_cooldown', during_wait)
     assert starter.main() == 0
@@ -653,15 +653,35 @@ def test_launcher_keeps_raw_output_out_of_journal(tmp_path, exit_code, option, e
     assert len(log.splitlines()) == 1 and expected in log and 'private' not in log
 
 
+def test_scheduled_wait_reads_once_after_sleep_and_rechecks_at_launch(runtime, monkeypatch):
+    adapter, starts, _ = runtime
+    reads = []
+    slept = []
+    wait = starter.wait_for_near_cooldown
+
+    def snapshot(key):
+        reads.append((key, bool(slept)))
+        return {'target_count': 1, 'ready_count': int(bool(slept)), 'next_send_in_s': 5 if not slept else 0}
+
+    monkeypatch.setenv('WORKER_COOLDOWN_GRACE_SECONDS', '10')
+    monkeypatch.setattr(adapter, 'queue_snapshot', snapshot)
+    monkeypatch.setattr(starter, 'wait_for_near_cooldown', lambda *a, **k: wait(*a, **k, sleep=slept.append))
+    assert starter.main() == 0
+    assert starts == [True] and slept == [7]
+    assert reads == [('alpha', False), ('alpha', True), ('alpha', True)]
+
+
 def test_scheduler_journal_wait_is_live_and_cancel_keeps_original_context(runtime, monkeypatch):
     adapter, starts, _ = runtime
     adapter.update_control_state({'dry_run': True})
     path = adapter.common_logs_dir / 'worker_scheduler.log'
     wait = starter.wait_for_near_cooldown
     monkeypatch.setenv('WORKER_COOLDOWN_GRACE_SECONDS', '60')
-    monkeypatch.setattr(adapter, 'queue_snapshot', lambda *_: {
-        'target_count': 1, 'ready_count': 0, 'cooldown_count': 1, 'next_send_in_s': 21, 'next_target': 'private',
-    })
+    reads = []
+    def snapshot(*_):
+        reads.append(True)
+        return {'target_count': 1, 'ready_count': 0, 'cooldown_count': 1, 'next_send_in_s': 21, 'next_target': 'private'}
+    monkeypatch.setattr(adapter, 'queue_snapshot', snapshot)
 
     def pause(seconds):
         log = path.read_text('utf-8')
@@ -673,6 +693,7 @@ def test_scheduler_journal_wait_is_live_and_cancel_keeps_original_context(runtim
     lines = path.read_text('utf-8').splitlines()
     assert len(lines) == 2 and 'Настройки запуска изменились' in lines[-1]
     assert all('alpha · Проверка без отправки' in line for line in lines)
+    assert len(reads) == 1
     assert not starts
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -37,7 +38,10 @@ def test_profile_text_reaches_worker_without_changing_other_profiles(adapter, mo
     original_pool = adapter.message_pool_path.read_bytes()
     beta = read_json(adapter.profiles_path)['beta']
     current = adapter.get_profile_messages('alpha')
-    adapter.save_profile_messages('alpha', 'Personal\nPersonal\nSecond', expected_revision=current['revision'])
+    monkeypatch.setattr(adapter, 'get_profile_worker_status', lambda key: SimpleNamespace(running=False))
+    with patch.object(adapter, '_read_json', wraps=adapter._read_json) as reads:
+        adapter.save_profile_messages('alpha', 'Personal\nPersonal\nSecond', expected_revision=current['revision'])
+    assert sum(call.args[0] == adapter.profiles_path for call in reads.call_args_list) == 1
     assert adapter.get_profile_messages('alpha')['text'] == 'Personal\nSecond'
     assert adapter.get_profile_messages('beta')['text'] == 'Shared one\nShared two'
     assert adapter.message_pool_path.read_bytes() == original_pool
@@ -186,11 +190,14 @@ def test_switch_to_shared_rechecks_both_texts_before_writing(adapter):
     assert result['text'] == 'Replacement' and result['source'] == 'shared'
 
 
-def test_unchanged_shared_save_preserves_timestamp_and_avoids_backup(adapter):
+@pytest.mark.parametrize('versioned', [False, True])
+def test_unchanged_shared_save_preserves_timestamp_and_avoids_backup(adapter, versioned):
     snapshot = adapter.get_message_pool_snapshot()
     before = adapter.message_pool_path.stat().st_mtime_ns
-    result = adapter.save_message_pool_text_raw(snapshot['text'].rstrip('\n'), expected_revision=snapshot['revision'],
-                                               backup=True)
+    options = {'expected_revision': snapshot['revision'], 'backup': True} if versioned else {}
+    with patch('yara_app.profile_management.atomic_write_text') as write:
+        result = adapter.save_message_pool_text_raw(snapshot['text'].rstrip('\n'), **options)
+    write.assert_not_called()
     assert result['revision'] == snapshot['revision']
     assert adapter.message_pool_path.stat().st_mtime_ns == before
     assert not list((adapter.base_dir / 'backups/message_pool').glob('*.txt'))

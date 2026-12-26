@@ -1,6 +1,6 @@
 "use strict";
 
-// Главная страница. Подключение обработчиков и запуск часов остаются в app.js.
+// Главная страница и отсчёт паузы выбранного профиля.
 
 function renderHomeEnvironment(dependencies) {
   const required = (dependencies?.modules || []).filter(item => item.required);
@@ -42,7 +42,6 @@ function renderProfileSelectors(diag) {
   $(".home-stop").classList.toggle("has-queue", Boolean(diag.worker_queue?.waiting?.length || diag.worker_queue?.awaiting_login?.length));
   $(".home-picker").hidden = !profiles.length;
   setText("#home-profile-count", `Профилей: ${diag.profiles?.total ?? profiles.length}`);
-  renderQueueStatus(diag);
   if (!profiles.length) {
     ++state.homeRequest;
     state.launchProfileKey = null;
@@ -70,6 +69,7 @@ function renderProfileSelectors(diag) {
   const scheduledName = scheduled ? launch.options[profiles.indexOf(scheduled)].text : "Профиль не выбран";
   setText("#home-schedule-profile", scheduledName);
   $("#home-schedule-profile").title = scheduledName;
+  if (state.homeQueue) renderHomeLaunch(diag);
 }
 
 // «Остановить всё» относится к работающему процессу, даже если выбран другой профиль.
@@ -80,28 +80,20 @@ function renderHomeWorkerState(diag, runningProfile = "", dryRun = diag.state?.d
   const suffix = name ? ` · ${name}` : "";
   $("#home-current-state").title = name || "";
   $("#home-current-state").dataset.running = String(active);
-  setPlainText("#home-current-state", diag.state?.stop_requested ? `Останавливаем работу${suffix}`
-    : active ? (dryRun ? "Идёт проверка" : "Идёт отправка") + suffix
-    : queue.error ? "Состояние очереди неизвестно"
-    : diag.state?.paused || queue.paused ? "Новые запуски на паузе"
-    : "Сейчас отправка не выполняется.");
+  const status = workerStatus(diag, active, dryRun);
+  setPlainText("#home-current-state", status ? status.label + suffix : "Сейчас отправка не выполняется.");
   return active;
 }
 
-function renderQueueStatus(diag) {
-  const queue = diag.worker_queue || {};
-  const {waitingCount, changed, needsLogin, resumable} = queueCounts(queue);
-  const counts = [
-    waitingCount && `Ожидают запуска: ${waitingCount}`,
-    changed && `${changedAccessLabel}: ${changed}`,
-    needsLogin && `Ждут входа: ${needsLogin}`,
-    resumable && `Можно продолжить: ${resumable}`,
-  ].filter(Boolean);
-  if (diag.state?.paused || queue.paused) counts.unshift("Очередь на паузе");
-  const updateStatus = state.homePresented ? setText : setPlainText;
-  updateStatus("#home-queue-status", diag.state?.stop_requested ? "Остановка ещё не завершена"
-    : queue.error ? "Проверьте очередь в диагностике"
-    : counts.join(" · ") || "Нет ожидающих запусков");
+function renderQueueStatus({counts, paused, stopping, error}) {
+  const summary = paused ? ["Очередь на паузе", ...counts] : counts;
+  const labels = error ? ["Проверьте очередь в диагностике"]
+    : stopping ? ["Остановка ещё не завершена"]
+    : summary.length ? summary : ["Нет ожидающих запусков"];
+  const status = $("#home-queue-status");
+  if (status.textContent === labels.join(" ")) return;
+  status.innerHTML = labels.map(label => `<span>${escapeHtml(label)}</span>`).join(" ");
+  if (state.homePresented) flashChange(status);
 }
 
 function clearHomeProfile(error = "") {
@@ -110,7 +102,8 @@ function clearHomeProfile(error = "") {
   state.homeReadiness = error ? {key: state.launchProfileKey, kind: "warn", label: "Не удалось проверить"} : null;
   setPlainText("#home-last-result", error ? "Нет данных о запуске" : "Загрузка…");
   $("#home-last-result").className = "";
-  for (const id of ["home-last-meta", "home-notification", "home-current-state"]) setPlainText("#" + id, "");
+  setPlainText("#home-last-meta", "");
+  setPlainText("#home-notification", "");
   const launch = $("#launch-selected");
   launch.disabled = true;
   launch.removeAttribute("aria-busy");
@@ -119,8 +112,13 @@ function clearHomeProfile(error = "") {
   setPlainText("#home-targets-info", "");
   setPlainText("#home-messages-info", "");
   showHomeAction(error ? "retry" : null, "Повторить");
-  delete $("#home-current-state").dataset.running;
-  $("#home-current-state").removeAttribute("title");
+  if (displayedWorker(state.diagnostics) || state.diagnostics?.state?.stop_requested) {
+    renderHomeWorkerState(state.diagnostics);
+  } else {
+    setPlainText("#home-current-state", "");
+    delete $("#home-current-state").dataset.running;
+    $("#home-current-state").removeAttribute("title");
+  }
   launch.textContent = "Запустить";
   delete launch.dataset.launchRevision;
   setPlainText("#launch-readiness", error || "Загрузка…");
@@ -222,7 +220,6 @@ function renderHomeReadiness(data, { queue, paused, stopping, dryRun, waiting, h
   const caption = { browser: "Войти в TikTok", profiles: addTarget ? "Добавить адресата" : "Открыть профиль",
     messages: "К сообщениям", queue: "К очереди", diagnostics: "Диагностика" }[action];
   showHomeAction(action, caption, setup);
-  renderHomeEditors(data);
 }
 
 async function openHomeDestination(destination, key = state.launchProfileKey) {
@@ -261,9 +258,44 @@ function markPendingLaunch(button) {
   button.textContent = button.dataset.dryRun === "true" ? "Запускаем проверку…" : "Запускаем…";
 }
 
+function renderHomeLaunch(diag, data) {
+  const key = state.launchProfileKey;
+  const queue = diag.worker_queue || {};
+  const stopping = Boolean(diag.state?.stop_requested);
+  const paused = queuePaused(diag);
+  const dryRun = Boolean(data?.dry_run ?? diag.state?.dry_run);
+  const waiting = (queue.waiting || []).find(p => p.profile === key);
+  const held = (queue.awaiting_login || []).find(p => p.profile === key);
+  const running = Boolean(data?.worker_running || queue.current?.profile === key);
+  const blocked = held && !canResumeAfterLogin(held);
+  const locked = Boolean(stopping || paused || queue.error || waiting || running || blocked);
+  // Состояние очереди может запретить запуск сразу. Разрешить его может только ответ по профилю.
+  if (!data && !locked) return;
+  const button = $("#launch-selected");
+  if (data) {
+    if (state.activeView === "overview" && !state.modeChange) renderMode(diag, dryRun);
+    button.dataset.launchRevision = data.launch_revision || "";
+    button.dataset.dryRun = String(dryRun);
+  }
+  const activeName = running ? $("#launch-profile").title || data?.label || key : "";
+  const workerActive = renderHomeWorkerState(diag, activeName, dryRun);
+  const profile = data || {readiness: {}, queue: state.homeQueue, scheduled: diag.state?.active_profile === key};
+  renderHomeReadiness({...profile, worker_running: running}, {queue, paused, stopping, dryRun, waiting, held});
+  button.removeAttribute("aria-busy");
+  button.classList.toggle("is-running", running || stopping);
+  button.disabled = locked || Boolean(state.modeChange) || profile.readiness.kind !== "ok";
+  button.textContent = stopping ? "Остановка…" : running ? (dryRun ? "Проверка…" : "Отправляется…")
+    : (waiting || held)?.access_changed ? "Запуск недоступен" : waiting ? `В очереди · №${waiting.position}`
+    : blocked ? "Нужен вход" : held ? "Продолжить" : workerActive || queue.waiting?.length ? "В очередь"
+    : dryRun ? "Запустить проверку" : "Запустить";
+  if (profileActionPending("start", key) && !stopping) markPendingLaunch(button);
+  renderHomeQueue();
+}
+
 async function loadHomeProfile() {
   const key = state.launchProfileKey;
   if (!key) return;
+  stopHomeClock();
   // При быстром переключении профилей старый ответ может прийти последним.
   // Номер запроса нужен и при возврате к тому же профилю.
   const request = ++state.homeRequest;
@@ -277,55 +309,13 @@ async function loadHomeProfile() {
     const previous = state.homeReadiness;
     const previousResult = $("#home-last-result").textContent;
     const previousQueue = state.homeQueue;
-    const queue = state.diagnostics?.worker_queue || {};
-    const stopping = Boolean(state.diagnostics?.state?.stop_requested);
-    const paused = Boolean(state.diagnostics?.state?.paused || queue.paused);
-    const dryRun = Boolean(data.dry_run ?? state.diagnostics?.state?.dry_run);
-    // The profile response can be newer than the global snapshot.
-    if (state.activeView === "overview" && !state.modeChange) renderMode(state.diagnostics || {}, dryRun);
-    $("#launch-selected").dataset.launchRevision = data.launch_revision || "";
-    $("#launch-selected").dataset.dryRun = String(dryRun);
-    const waiting = (queue.waiting || []).find(p => p.profile === key);
-    const held = (queue.awaiting_login || []).find(p => p.profile === key);
-    const running = Boolean(data.worker_running || queue.current?.profile === key);
-    const activeName = running ? $("#launch-profile").title || data.label || key : "";
-    const workerActive = renderHomeWorkerState(state.diagnostics || {}, activeName, dryRun);
-    const blocked = held && !canResumeAfterLogin(held);
-    renderHomeReadiness({ ...data, worker_running: running }, { queue, paused, stopping, dryRun, waiting, held });
-    $("#launch-selected").removeAttribute("aria-busy");
-    $("#launch-selected").classList.toggle("is-running", running || stopping);
-    $("#launch-selected").disabled = Boolean(state.modeChange) || data.readiness.kind !== "ok" || stopping || paused || Boolean(queue.error || waiting || running || blocked);
-    $("#launch-selected").textContent = stopping ? "Остановка…" : running ? (dryRun ? "Проверка…" : "Отправляется…")
-      : (waiting || held)?.access_changed ? "Запуск недоступен" : waiting ? `В очереди · №${waiting.position}`
-      : blocked ? "Нужен вход" : held ? "Продолжить" : workerActive || queue.waiting?.length ? "В очередь"
-      : dryRun ? "Запустить проверку" : "Запустить";
-    if (profileActionPending("start", key) && !stopping) markPendingLaunch($("#launch-selected"));
     const next = data.queue?.next_send_at;
     const showDeadline = next && !data.queue.recipients?.some(item =>
       !item.unconfirmed && !item.ready && item.next_send_at === next);
     state.homeQueue = {...data.queue, showDeadline, receivedAt: Date.now()};
-    renderHomeQueue();
-    const result = data.run?.outcome;
-    const run = data.run || {};
-    const at = Number(run.completed_at || run.updated_at || 0);
-    const results = run.summary?.results || [];
-    const reason = run.reason || results.find(item => ["delivery_unconfirmed", "send_failed"].includes(item?.reason))?.reason
-      || results.find(item => item?.success === false && !item.skipped)?.reason
-      || results.find(item => item?.success === false)?.reason || "";
-    const cooldownSkip = reason === "cooldown" && result?.code === "skipped" && !run.dry_run && !run.summary?.dry_run;
-    $("#home-last-result").textContent = cooldownSkip ? "Пропущено: ещё не прошла пауза"
-      : result?.label || "Запусков пока нет";
-    const total = Number(run.total_targets || run.summary?.total_targets || 0);
-    const accepted = Number(result?.confirmed_count || 0);
-    const count = total > 1 && accepted > 0 && accepted <= total ? `TikTok принял: ${accepted} из ${total}` : "";
-    let detail = cooldownSkip || reason === "dry_run" ? "" : result?.warning || runReasons[reason] || "";
-    if (result?.code === "unknown") detail = ["offline", "queue_interrupted", "run_incomplete", "run_unreadable", "inbox_unavailable"].includes(reason)
-      ? runReasons[reason] + " " + runReasons.delivery_unconfirmed : runReasons.delivery_unconfirmed;
-    else if (accepted > 0) detail = detail.replace(" Отправка не начиналась.", "");
-    $("#home-last-meta").textContent = [count, at ? `Когда: ${formatShortTime(at, true)}` : "", detail].filter(Boolean).join(" · ");
-    const resultClass = result ? `result-${activity.resultKind(run)}` : "no-runs";
-    if (!$("#home-last-result").classList.contains(resultClass)) $("#home-last-result").className = resultClass;
-    $("#home-notification").textContent = notificationSummary(data.run?.notification);
+    renderHomeLaunch(state.diagnostics || {}, data);
+    renderHomeEditors(data);
+    renderLastAttempt(data.run || {});
     activity.showHome(key, data);
     // Подсвечиваем только новые данные. Отсчёт секунд и обычное обновление остаются неподвижными.
     const presented = state.homePresented;
@@ -347,6 +337,29 @@ async function loadHomeProfile() {
   }
 }
 
+function renderLastAttempt(run) {
+  const result = run.outcome;
+  const at = Number(run.completed_at || run.updated_at || 0);
+  const results = run.summary?.results || [];
+  const reason = run.reason || results.find(item => ["delivery_unconfirmed", "send_failed"].includes(item?.reason))?.reason
+    || results.find(item => item?.success === false && !item.skipped)?.reason
+    || results.find(item => item?.success === false)?.reason || "";
+  const cooldownSkip = reason === "cooldown" && result?.code === "skipped" && !run.dry_run && !run.summary?.dry_run;
+  $("#home-last-result").textContent = cooldownSkip ? "Пропущено: ещё не прошла пауза"
+    : result?.label || "Запусков пока нет";
+  const total = Number(run.total_targets || run.summary?.total_targets || 0);
+  const accepted = Number(result?.confirmed_count || 0);
+  const count = total > 1 && accepted > 0 && accepted <= total ? `Принято ${accepted} из ${total}` : "";
+  let detail = cooldownSkip || reason === "dry_run" ? "" : result?.warning || runReasons[reason] || "";
+  if (result?.code === "unknown") detail = ["offline", "queue_interrupted", "run_incomplete", "run_unreadable", "inbox_unavailable"].includes(reason)
+    ? runReasons[reason] + " " + runReasons.delivery_unconfirmed : runReasons.delivery_unconfirmed;
+  else if (accepted > 0) detail = detail.replace(" Отправка не начиналась.", "");
+  $("#home-last-meta").textContent = [count, at ? `Когда: ${formatShortTime(at, true)}` : "", detail].filter(Boolean).join(" · ");
+  const resultClass = result ? `result-${activity.resultKind(run)}` : "no-runs";
+  if (!$("#home-last-result").classList.contains(resultClass)) $("#home-last-result").className = resultClass;
+  $("#home-notification").textContent = notificationSummary(run.notification);
+}
+
 function homeStatus(tone, value, meta = "", until = "") {
   const box = $("#home-status");
   if (box.dataset.tone !== tone) {
@@ -359,7 +372,13 @@ function homeStatus(tone, value, meta = "", until = "") {
   setPlainText("#queue-meta", meta);
 }
 
+function stopHomeClock() {
+  clearTimeout(state.homeTimer);
+  state.homeTimer = null;
+}
+
 function renderHomeQueue() {
+  stopHomeClock();
   const queue = state.homeQueue;
   const status = state.homeReadiness;
   const key = state.launchProfileKey;
@@ -388,11 +407,22 @@ function renderHomeQueue() {
   if (!queue || !status) return homeStatus(status ? "warn" : "info", status?.label || "Проверяем профиль…");
   const deadline = Number(queue.next_send_at || 0) * 1000;
   const remaining = deadline || (queue.next_send_in_s > 0 ? queue.receivedAt + queue.next_send_in_s * 1000 : 0);
-  const left = Math.max(0, Math.ceil((remaining - Date.now()) / 1000));
+  const remainingMs = remaining - Date.now();
+  const left = Math.max(0, Math.ceil(remainingMs / 1000));
   const ready = Number(queue.ready_count || 0);
   const cooling = Number(queue.cooldown_count || 0);
   const scheduledNow = deadline && !left && cooling;
-  if (scheduledNow && !document.hidden && state.activeView === "overview" &&
+  const visible = !document.hidden && state.activeView === "overview";
+  if (left > 0 && visible) {
+    // Выше часа отображаются минуты. Если отсчёт перекрыт предупреждением, важен лишь конец паузы.
+    const countdown = !status.dryRun && !status.running && !status.waiting && status.kind !== "warn" &&
+      status.kind !== "bad" && queue.target_count && (!ready || cooling) && !profileActionPending("start", key);
+    const step = left >= 3600 ? 60 : 1;
+    const delay = countdown ? remainingMs - (left - left % step - 1) * 1000 : remainingMs;
+    state.homeTimer = window.setTimeout(renderHomeQueue, Math.min(delay, 2147483647));
+  }
+  // Общее обновление уже запрашивает сводку выбранного профиля.
+  if (scheduledNow && visible && !state.refreshInFlight &&
       (state.homeDeadlineChecked?.key !== key || state.homeDeadlineChecked?.deadline !== deadline)) {
     // Recheck once at this deadline, including with automatic refresh disabled.
     // No launch and no repeated requests if the server still returns this date.
@@ -436,13 +466,6 @@ function renderHomeQueue() {
   }
   homeStatus("wait", "Через " + formatDuration(left), status.enqueue
     ? "При запуске из очереди время проверится заново." : "Если запустить сейчас, отправка будет пропущена.", when);
-}
-
-function startQueueClock() {
-  window.setInterval(() => {
-    if (document.hidden || state.activeView !== "overview") return;
-    renderHomeQueue();
-  }, 1000);
 }
 
 function bindHomeActions() {

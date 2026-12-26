@@ -167,15 +167,36 @@ class WorkerQueue:
         data['history'] = data['history'][-50:]
         atomic_write_text(self.path, json.dumps(data, ensure_ascii=False, indent=2))
 
-    def snapshot(self):
+    def _read_for_display(self):
         try:
-            data = self.read()
+            return self.read()
         except (ValueError, OSError):
+            return None
+
+    def snapshot(self, **kwargs):
+        return self._snapshot(self._read_for_display(), **kwargs)
+
+    def desktop_snapshot(self, key, **kwargs):
+        """One queue revision for the cards, current run and recent attempts."""
+        data = self._read_for_display()
+        return self._snapshot(data, **kwargs), self._interruptions(data, [key])[key]
+
+    def _snapshot(self, data, *, profiles=None, state=None, worker=None, logins=None):
+        if data is None:
             return {'waiting': [], 'awaiting_login': [], 'current': None, 'paused': True,
                     'error': 'Очередь не удалось прочитать. Данные сохранены; нужен администратор.'}
-        labels = {p.key: p.label for p in self.adapter.get_profiles()}
-        state = self.adapter.get_control_state()
-        worker = self.adapter.get_worker_status()
+        pending = data['waiting'] + data['awaiting_login']
+        payload = None
+        if state is None:
+            payload, state = self.adapter.ensure_runtime_files()
+        if worker is None:
+            worker = self.adapter.worker_status_from_state(state)
+        labels = {}
+        if pending or worker.running:
+            if profiles is None:
+                profiles = (self.adapter.profiles_from_data(payload, str(state['active_profile']))
+                            if payload is not None else self.adapter.get_profiles())
+            labels = {p.key: p.label for p in profiles}
         current = None
         if worker.running:
             profile = self.adapter._running_worker_profile(worker) or state.get('last_run_profile')
@@ -183,11 +204,10 @@ class WorkerQueue:
                 current = {'profile': profile, 'label': labels.get(profile, profile),
                            'pid': worker.pid, 'started_at': worker.started_at}
         try:
-            pending = data['waiting'] + data['awaiting_login']
             access = self._read_access() if any(job.get('requester') is not None for job in pending) else None
             waiting = [self._pending_row(job, labels, access, position=i)
                        for i, job in enumerate(data['waiting'], 1)]
-            held = [self._pending_row(job, labels, access) for job in data['awaiting_login']]
+            held = [self._pending_row(job, labels, access, logins=logins) for job in data['awaiting_login']]
         except (OSError, ValueError):
             return {'waiting': [], 'awaiting_login': [], 'current': current, 'paused': True,
                     'error': 'Не удалось проверить права заявок. Проверьте настройки Telegram и обновите очередь.'}
@@ -196,7 +216,7 @@ class WorkerQueue:
                 'waiting': waiting, 'awaiting_login': held,
                 'current': current, 'paused': bool(state.get('paused') or state.get('stop_requested'))}
 
-    def _pending_row(self, job, labels, access, *, position=None):
+    def _pending_row(self, job, labels, access, *, position=None, logins=None):
         key = job['profile']
         row = {'cancel_token': cancellation_token([job]), 'profile': key, 'label': labels.get(key, key),
                'id': job['id'], 'created_at': job.get('created_at')}
@@ -208,11 +228,8 @@ class WorkerQueue:
             row.update(access_changed=True, can_resume=False)
         else:
             if position is None:
-                row['can_resume'] = self.adapter.profile_login_confirmed(key)
+                row['can_resume'] = self.adapter.profile_login_confirmed(key) if logins is None else bool(logins.get(key))
         return row
-
-    def position(self, profile):
-        return next((item['position'] for item in self.snapshot()['waiting'] if item['profile'] == profile), None)
 
     def _read_access(self) -> ProfileAccess:
         return ProfileAccess(read_json(self.adapter.telegram_config_path, {}))
@@ -248,9 +265,8 @@ class WorkerQueue:
         if held is not None:
             # Validate the original request, including its original owner. A new
             # click must not rescue a revoked request by replacing its requester.
-            self._validate(held, held=True)
-            if not self.adapter.profile_login_confirmed(profile.key):
-                raise LoginRequired('Сначала войдите в TikTok для этого профиля, затем нажмите «Запустить».')
+            profiles, _, state = self.adapter._profile_snapshot()
+            self._validate(held, profiles, state, held=True)
             data['awaiting_login'].remove(held)
             # The old boot exception is no longer current after waiting for login.
             held.update(boot_force=False, ignore_cooldown=ignore_cooldown, requires_confirmed_login=True)
@@ -262,6 +278,7 @@ class WorkerQueue:
             self.save(data)
             self._event(f'Заявка профиля {profile.key} возвращена после входа. Место {len(data["waiting"])}.')
             return len(data['waiting'])
+        boot_force = os.getenv('WORKER_FORCE_SEND_ON_BOOT', '').lower() in {'1', 'true', 'yes', 'on'}
         position = next((i + 1 for i, item in enumerate(data['waiting']) if item['profile'] == profile.key), None)
         if position is not None:
             previous = data['waiting'][position - 1]
@@ -269,10 +286,10 @@ class WorkerQueue:
             if previous.get('requester') != requester:
                 return position
             changed = False
-            if ignore_cooldown:
+            if ignore_cooldown and not previous['ignore_cooldown']:
                 previous['ignore_cooldown'] = True
                 changed = True
-            if str(os.getenv('WORKER_FORCE_SEND_ON_BOOT', '')).lower() in {'1', 'true', 'yes', 'on'}:
+            if boot_force and not self._same_boot(previous):
                 previous['boot_force'] = True
                 previous['boot_requested_at'] = time.time()
                 changed = True
@@ -286,7 +303,7 @@ class WorkerQueue:
             **({'queue_grant': grant} if grant is not None else {}),
             'ignore_cooldown': ignore_cooldown,
             'dry_run': bool(self.adapter.get_control_state().get('dry_run')),
-            'boot_force': str(os.getenv('WORKER_FORCE_SEND_ON_BOOT', '')).lower() in {'1', 'true', 'yes', 'on'},
+            'boot_force': boot_force,
             'message_revision': self.adapter.get_profile_messages(profile.key)['revision'],
             'created_at': time.time(), 'fingerprint': targets_fingerprint(profile)})
         self.save(data)
@@ -365,23 +382,25 @@ class WorkerQueue:
             atomic_write_text(self.starting, json.dumps(claim))
         return True
 
-    def _validate(self, job, *, held=False):
-        profile = next((p for p in self.adapter.get_profiles() if p.key == job['profile']), None)
+    def _validate(self, job, profiles, state, *, held=False):
+        profile = next((p for p in profiles if p.key == job['profile']), None)
         if profile is None or not profile.enabled:
             raise ValueError('Профиль удалён или отключён. Запуск из очереди отменён.')
         if not profile.raw.get('targets'):
             raise ValueError('В профиле нет получателя. Укажите его и запустите отправку ещё раз.')
-        if bool(self.adapter.get_control_state().get('dry_run')) != job['dry_run']:
+        if bool(state.get('dry_run')) != job['dry_run']:
             raise ValueError('Режим проверки или отправки изменился. Нажмите запуск ещё раз для выбранного режима.')
         self.check_grant(job, held=held)
         if targets_fingerprint(profile) != job['fingerprint']:
             raise ValueError('Получатели изменились. Нажмите запуск ещё раз, чтобы подтвердить новый список.')
         if job.get('message_revision') != self.adapter.get_profile_messages(profile.key)['revision']:
             raise ValueError('Текст изменился или заявка создана в старой версии. Проверьте текст и запустите заново.')
-        if self.needs_login(profile.key) or (
-                job.get('requires_confirmed_login') and not self.adapter.profile_login_confirmed(profile.key)):
+        if held or job.get('requires_confirmed_login'):
+            # The stronger check also covers login markers and session validation.
+            if not self.adapter.profile_login_confirmed(profile.key):
+                raise LoginRequired('Сначала войдите в TikTok для этого профиля, затем нажмите «Запустить».')
+        elif self.needs_login(profile.key):
             raise LoginRequired('Нужно войти в TikTok. Заявка сохранена; после входа нажмите «Запустить».')
-        return profile
 
     @staticmethod
     def _same_boot(job):
@@ -439,15 +458,13 @@ class WorkerQueue:
                    for event in self.adapter.get_run_history(profile, limit=1))
 
     def interruptions_by_profile(self, profiles):
-        # Read one consistent snapshot for the feed. Keep requesters and PIDs private.
+        return self._interruptions(self._read_for_display(), profiles) if profiles else {}
+
+    def _interruptions(self, data, profiles):
         rows = {key: [] for key in profiles}
-        if not rows:
+        if not data:
             return rows
-        try:
-            entries = self.read()['history']
-        except (OSError, ValueError):
-            return rows
-        for item in reversed(entries):
+        for item in reversed(data['history']):
             key = item.get('profile') if isinstance(item, dict) else None
             if isinstance(key, str) and key in rows and (event := self._interruption_event(item, key)):
                 rows[key].append(event)
@@ -603,8 +620,12 @@ class WorkerQueue:
                 # Recover before claiming or removing any queued request.
                 self.adapter.recover_interrupted_restore()
                 data = self._read_for_dispatch()
-                status = self.adapter.get_worker_status()
                 current = data.get('current')
+                if not current and not data['waiting']:
+                    # Hand off under worker_launch even when only login holds remain.
+                    lease.close()
+                    return
+                status = self.adapter.get_worker_status()
                 # Windows may hand off to a child with a different PID. Only a
                 # known different profile proves a live worker is unrelated.
                 active = self.adapter._running_worker_profile(status) if current and status.running else None
@@ -615,8 +636,8 @@ class WorkerQueue:
                 elif status.running:
                     pid = status.pid
                 else:
-                    state = self.adapter.get_control_state()
-                    if state.get('paused') or state.get('stop_requested') or not data['waiting']:
+                    profiles, _, state = self.adapter._profile_snapshot()
+                    if state.get('paused') or state.get('stop_requested'):
                         pid = None
                         # Release before the launch lock: an enqueue arriving at
                         # shutdown must see that it needs a new dispatcher.
@@ -624,7 +645,7 @@ class WorkerQueue:
                     else:
                         job = data['waiting'].pop(0)
                         try:
-                            self._validate(job)
+                            self._validate(job, profiles, state)
                         except LoginRequired as exc:
                             # Only pre-launch validation can put a job on hold.
                             # Once launch begins, an exception has an uncertain

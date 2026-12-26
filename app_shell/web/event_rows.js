@@ -1,6 +1,6 @@
 "use strict";
 
-const {journalRows, renderLogLines, firstVisibleLogRow, workerEvent, highlightMatches, searchPattern} = (() => {
+const {renderLogLines, firstVisibleLogRow, workerEvent, highlightMatches, searchPattern} = (() => {
   const levels = {info: "Инфо", warning: "Внимание", error: "Ошибка", success: "Успех", debug: "Отладка"};
   const header = /^(\d{2}\.\d{2}\.\d{4}|\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:[.,]\d{1,6})?)\s+\[(\w+)\]\s+(.+)$/;
   const views = new WeakMap();
@@ -224,7 +224,6 @@ const {journalRows, renderLogLines, firstVisibleLogRow, workerEvent, highlightMa
     const kind = Object.hasOwn(levels, item.kind) ? item.kind : "";
     node.className = "log-line " + kind;
     node.dataset.kind = kind;
-    node.logItem = item;
     node.logDay = day;
     if (!item.message) {
       node.classList.add("log-plain");
@@ -315,13 +314,10 @@ const {journalRows, renderLogLines, firstVisibleLogRow, workerEvent, highlightMa
         resetSize(node);
         updateHighlight(node.querySelector(".log-time"), item.time, view.search);
         updateHighlight(node.querySelector(".log-message"), item.message, view.search);
-        node.logItem = item;
-      } else if (item.count) {
-        node.logItem = item;
-        if (prev.count !== item.count || prev.open !== item.open || prev.firstTime !== item.firstTime) {
-          updateRepeat(node.lastElementChild, item);
-        }
-      } else node.logItem = item;
+      } else if (item.count && (prev.count !== item.count || prev.open !== item.open || prev.firstTime !== item.firstTime)) {
+        updateRepeat(node.lastElementChild, item);
+      }
+      node.logItem = item;
       node.logQuery = view.query;
       if (focusedKeys && !restoreFocus && item.keys?.some(key => focusedKeys.has(key))) {
         restoreFocus = node.lastElementChild;
@@ -364,5 +360,5 @@ const {journalRows, renderLogLines, firstVisibleLogRow, workerEvent, highlightMa
     draw(output, view);
   }
 
-  return {journalRows, renderLogLines, firstVisibleLogRow, workerEvent, highlightMatches, searchPattern};
+  return {renderLogLines, firstVisibleLogRow, workerEvent, highlightMatches, searchPattern};
 })();

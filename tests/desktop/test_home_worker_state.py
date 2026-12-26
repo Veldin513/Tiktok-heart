@@ -73,6 +73,43 @@ def test_active_worker_and_selected_profile_can_differ(home):
     assert start.is_disabled() and start.inner_text() == 'Проверка…'
 
 
+def test_queue_blocks_launch_before_delayed_profile_reply(home):
+    page, diag = home
+    pending = []
+    page.route('**/api/profile-overview?*', lambda route: pending.append(route))
+    button = page.locator('#launch-selected')
+    assert button.is_enabled()
+    for queue, label in [
+        ({'waiting': [{'profile': 'alpha', 'position': 1}]}, 'В очереди'),
+        ({'paused': True}, 'Общая пауза'),
+        ({'current': {'profile': 'alpha', 'label': 'alpha'}}, 'Идёт отправка'),
+    ]:
+        diag['worker_queue'] = queue
+        with page.expect_request('**/api/profile-overview?*'):
+            page.evaluate('() => {refresh()}')
+        assert button.is_disabled()
+        assert page.inner_text('#queue-value') == label
+        pending.pop().fulfill(json={'ok': True, 'data': {
+            'profile_key': 'alpha', 'queue': {'target_count': 1, 'ready_count': 1},
+            'readiness': {'kind': 'ok', 'label': 'Можно запустить'},
+        }})
+        page.wait_for_function('!state.refreshInFlight')
+        assert button.is_disabled()
+        assert page.inner_text('#queue-value') == label
+
+
+def test_worker_stays_visible_when_selected_profile_fails_to_load(home):
+    page, diag = home
+    diag['worker_queue'].update(current={'profile': 'beta', 'label': 'Второй'})
+    page.route('**/api/profile-overview?*', lambda route: route.fulfill(
+        status=409, json={'ok': False, 'error': 'Профиль изменился'}))
+    page.evaluate('refresh()')
+    assert page.inner_text('#home-current-state') == 'Идёт отправка · Второй'
+    assert page.locator('#launch-selected').is_disabled()
+    assert page.inner_text('#home-next-step') == 'Повторить'
+    assert page.locator('.home-stop [data-action="stop_all"]').is_enabled()
+
+
 def test_global_activity_stays_visible_when_no_profile_is_listed(home):
     page, diag = home
     diag['profiles'].update(items=[], total=0)
@@ -99,11 +136,14 @@ def test_pause_and_stop_take_priority_over_an_idle_selected_profile(home):
 
 def test_login_hold_is_not_an_empty_queue_or_a_resume_action(home):
     page, diag = home
+    for profile in diag['profiles']['items']:
+        profile.update(target_count=1, targets=[{'name': 'demo', 'state': {'ready': True}}])
     held = [{'profile': 'alpha', 'can_resume': False}, {'profile': 'beta', 'can_resume': True}]
     diag['worker_queue'].update(awaiting_login=held)
     page.evaluate('refresh()')
     queue = page.inner_text('#home-queue-status')
     assert 'Ждут входа: 1' in queue and 'Можно продолжить: 1' in queue
+    assert page.locator('#home-queue-status span').count() == 2
     start = page.locator('#launch-selected')
     assert start.is_disabled() and start.inner_text() == 'Нужен вход'
     held[0]['can_resume'] = True

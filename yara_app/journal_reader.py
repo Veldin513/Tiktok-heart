@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+from collections import Counter
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,10 +14,10 @@ from yara_app.journal_writer import pending_events
 from yara_app.log_events import (
     LOG_PAGE_BYTES,
     classify_log_line,
-    display_worker_line,
     latest_worker_lines,
     log_line_details,
     visible_worker_lines,
+    worker_page,
 )
 from yara_app.redaction import redact_secrets
 
@@ -34,8 +35,9 @@ LOG_LABELS = {
 PROFILE_LOGS = {"worker_stdout", "log", "auth_debug"}
 LOG_FILTERS = {"all", "errors", "warnings", "success", "important"}
 _LOG_RECORD = re.compile(
-    r"^(?P<timestamp>(?:\d{2}\.\d{2}\.\d{4}|\d{4}-\d{2}-\d{2}) \d{2}:\d{2}:\d{2} )\[\w+\] ."
+    r"^(?P<timestamp>(?:\d{2}\.\d{2}\.\d{4}|\d{4}-\d{2}-\d{2}) \d{2}:\d{2}:\d{2} )\[\w+\] (?=.)"
 )
+_DETAIL_ONLY = re.compile(r"#[a-f0-9]{8} · |\[(?:lifecycle|phase:[a-z_]+)\] .* run=[a-f0-9]{8}$")
 _LOG_CURSOR_KEY = os.urandom(16)
 
 
@@ -69,6 +71,7 @@ class JournalPage:
     older: str = ""
     truncated: bool = False
     reset: bool = False
+    revision: str = ""
 
 
 class _JournalChanged(ValueError):
@@ -148,8 +151,12 @@ def _read_page(path: Path, limit: int, before: str) -> JournalPage:
                 aligned = stream.read(1) == b"\n"
             offset = end
             pending = b""
+            # A short tail usually fits in one small read. Grow for long records
+            # without changing line boundaries or the overall byte budget.
+            block_size = min(65536, max(4096, (limit * 160 + 4095) // 4096 * 4096))
             while offset > start:
-                size = min(offset - start, 65536)
+                size = min(offset - start, block_size)
+                block_size = min(65536, block_size * 2)
                 offset -= size
                 stream.seek(offset)
                 block = stream.read(size)
@@ -196,6 +203,24 @@ def _read_page(path: Path, limit: int, before: str) -> JournalPage:
         return JournalPage([], None, reset=bool(before))
 
 
+def _mirror_candidate(line: str) -> bool:
+    # Current run-tagged detail records are written only to the technical log.
+    record = _LOG_RECORD.match(line)
+    return bool(record and not _DETAIL_ONLY.match(line, record.end()))
+
+
+def _mirrors(lines: list[str], events: list[str]) -> set[int]:
+    # A single summary event can account for only one console copy.
+    remaining = Counter(events)
+    copies = set()
+    for i in reversed(range(len(lines))):
+        line = lines[i]
+        if remaining[line] and _LOG_RECORD.match(line):
+            remaining[line] -= 1
+            copies.add(i)
+    return copies
+
+
 def _journal_row(text: str, include_filters: bool, mirrored: bool) -> tuple[dict, set[str]]:
     kind, keywords = log_line_details(text)
     categories = journal_filters(keywords, kind)
@@ -207,22 +232,30 @@ def _journal_row(text: str, include_filters: bool, mirrored: bool) -> tuple[dict
     return item, categories
 
 
+def journal_paths(adapter, name, profile_key):
+    if name not in LOG_LABELS:
+        raise ValueError("Выберите доступный источник журнала.")
+    return adapter.log_files(profile_key) if name in PROFILE_LOGS else adapter.common_log_files()
+
+
 def read_journal(adapter, params: dict[str, list[str]], lines: int) -> dict:
     name = str((params.get("name") or ["worker_stdout"])[0]).strip()
     mode = normalize_log_filter(str((params.get("filter") or ["all"])[0]))
     search = str((params.get("search") or [""])[0]).strip().lower()
     before = (params.get("before") or [""])[0]
-    if name not in LOG_LABELS:
-        raise ValueError("Выберите доступный источник журнала.")
-    profile_key = (params.get("profile_key") or [None])[0] if name in PROFILE_LOGS else None
-    paths = adapter.log_files(profile_key)
-    revisions = {}
+    paths = journal_paths(adapter, name, (params.get("profile_key") or [None])[0])
+    snapshots = {}
 
     def snapshot(source, cursor=""):
         # A concurrent append can cause one extra refresh, never a missing
         # line. The compatibility path may select a different source below.
-        revisions[source] = revision_for(paths[source])
-        return journal_page(paths[source], lines, cursor)
+        if source not in snapshots:
+            path = paths[source]
+            revision = revision_for(path)
+            page = journal_page(path, lines, cursor)
+            page.revision = revision
+            snapshots[source] = page
+        return snapshots[source]
 
     try:
         page = snapshot(name, before)
@@ -230,7 +263,6 @@ def read_journal(adapter, params: dict[str, list[str]], lines: int) -> dict:
         raise ValueError("Файл журнала недоступен. Проверьте права чтения и обновите записи.") from None
     alternate = None
     process_error_at = None
-    events = page if name == "log" else None
     newest = not before and params.get("newest") == ["1"]
     if newest and name in {"worker_stdout", "log"}:
         other = "log" if name == "worker_stdout" else "worker_stdout"
@@ -238,8 +270,6 @@ def read_journal(adapter, params: dict[str, list[str]], lines: int) -> dict:
             candidate = paths[other].stat()
             if candidate.st_size and (not page.lines or candidate.st_mtime > page.modified_at):
                 fresh = snapshot(other)
-                if other == "log":
-                    events = fresh
                 if fresh.lines and (not page.lines or fresh.modified_at > page.modified_at):
                     name, page = other, fresh
         except (OSError, ValueError):
@@ -247,13 +277,11 @@ def read_journal(adapter, params: dict[str, list[str]], lines: int) -> dict:
     # Older workers copied formatted events to stdout. Only mark full matches
     # from this profile's bounded recent events. Keep raw output recoverable.
     copies = set()
-    if name == "worker_stdout" and any(_LOG_RECORD.match(line) for line in page.lines):
-        if events is None:
-            with suppress(OSError, ValueError):
-                events = snapshot("log")
-        if events and events.lines:
-            copies = {line for line in events.lines if _LOG_RECORD.match(line)}
-            if newest and not page.truncated and all(line in copies for line in page.lines):
+    if name == "worker_stdout" and page.lines and ("log" in snapshots or any(map(_mirror_candidate, page.lines))):
+        with suppress(OSError, ValueError):
+            events = snapshot("log")
+            copies = _mirrors(page.lines, events.lines)
+            if newest and not page.truncated and len(copies) == len(page.lines):
                 name, page = "log", events
                 copies.clear()
     if name == "worker_stdout":
@@ -267,10 +295,13 @@ def read_journal(adapter, params: dict[str, list[str]], lines: int) -> dict:
             if stat.st_size:
                 alternate = "worker_stdout"
                 if not before and (not page.lines or stat.st_mtime >= page.modified_at):
-                    tail = journal_page(process, 40)
-                    recorded = set(page.lines)
-                    extra = [line for line in tail.lines if line not in recorded or not _LOG_RECORD.match(line)]
-                    if not extra and not tail.older and not tail.truncated:
+                    tail = snapshots.get("worker_stdout") if lines >= 40 else None
+                    if tail is None:
+                        tail = journal_page(process, 40)
+                    recent = tail.lines[-40:]
+                    matched = _mirrors(recent, page.lines)
+                    extra = [line for i, line in enumerate(recent) if i not in matched]
+                    if not extra and len(tail.lines) <= 40 and not tail.older and not tail.truncated:
                         alternate = None
                     elif any(classify_log_line(line) == "error"
                              for line in latest_worker_lines(visible_worker_lines(extra, 40))):
@@ -279,7 +310,7 @@ def read_journal(adapter, params: dict[str, list[str]], lines: int) -> dict:
     # this same masked page so pausing or toggling views cannot mix versions.
     display = page.lines
     if name in {"log", "worker_stdout"}:
-        display = [display_worker_line(line) for line in page.lines]
+        display = worker_page(page.lines, newest=not before or page.reset, older=bool(page.older))
     include_filters = params.get("include_filters") == ["1"]
     include_raw = include_filters and mode == "all" and not search and display != page.lines
     raw_rows = []
@@ -287,7 +318,7 @@ def read_journal(adapter, params: dict[str, list[str]], lines: int) -> dict:
     counts = dict.fromkeys(LOG_FILTERS, 0)
     total = 0
     for index, (original, line) in enumerate(zip(page.lines, display, strict=True)):
-        mirrored = original in copies
+        mirrored = index in copies
         if include_raw and original != line:
             raw_rows.append(_journal_row(original, True, mirrored)[0])
         if line is None:
@@ -309,7 +340,7 @@ def read_journal(adapter, params: dict[str, list[str]], lines: int) -> dict:
     path = paths[name]
     return {
         "name": name,
-        "revision": revisions[name],
+        "revision": page.revision,
         "label": LOG_LABELS[name],
         "profile_key": path.parent.parent.name if name in PROFILE_LOGS else None,
         "path": str(path),

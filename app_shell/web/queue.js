@@ -2,14 +2,62 @@
 
 const changedAccessLabel = "Изменились права в Telegram";
 
-function queueCounts(queue) {
-  const waiting = queue.waiting || [];
-  const held = queue.awaiting_login || [];
-  const waitingCount = waiting.filter(job => !job.access_changed).length;
-  const heldChanged = held.filter(job => job.access_changed).length;
-  const needsLogin = held.filter(job => !job.access_changed && !job.can_resume).length;
-  const resumable = held.length - heldChanged - needsLogin;
-  return {waitingCount, changed: waiting.length - waitingCount + heldChanged, heldChanged, needsLogin, resumable};
+function queuePaused(diag) {
+  return Boolean(diag?.state?.paused || diag?.worker_queue?.paused);
+}
+
+function profileTargetCount(profile) {
+  return Number(profile.target_count ?? profile.targets?.length ?? 0);
+}
+
+function profileLaunchBlock(profile, diag) {
+  if (diag.worker_queue?.error) return "Нет данных";
+  if (diag.state?.stop_requested) return "Остановка…";
+  if (state.modeChange) return "Обновите режим запуска";
+  if (state.unconfirmedLaunches.has(profile.key)) return "Проверьте предыдущий запуск";
+  if (state.staleRecipients.has(profile.key)) return "Обновите список адресатов";
+  if (!profile.enabled) return "Профиль отключён";
+  if (profile.duplicate_targets) return "Адресаты повторяются";
+  if (!profileTargetCount(profile)) return "Нет адресата";
+  if (profile.targets?.some(target => target.state?.delivery_unconfirmed)) return "Проверьте отправку";
+  if (profile.messages_ready === false) return "Проверьте сообщения";
+  return queuePaused(diag) ? "На паузе" : "";
+}
+
+// Для строки и обоих счётчиков действует одно решение о возобновлении заявки.
+function pendingJobs(diag, profiles) {
+  const {waiting = [], awaiting_login = []} = diag.worker_queue || {};
+  let waitingCount = 0, changed = 0, login = 0, ready = 0, blocked = 0;
+  const jobs = [];
+  function add(item, needsLogin) {
+    let reason = "";
+    if (item.access_changed) {
+      changed++;
+      reason = changedAccessLabel;
+    } else if (!needsLogin) waitingCount++;
+    else if (!diag.profiles?.items) reason = "Загрузка профилей…";
+    else if (!profiles.has(item.profile)) {
+      blocked++;
+      reason = "Профиль недоступен";
+    } else if (!item.can_resume) login++;
+    else {
+      reason = profileLaunchBlock(profiles.get(item.profile), diag);
+      if (reason) blocked++;
+      else ready++;
+    }
+    jobs.push({item, needsLogin, reason});
+  }
+  for (const job of waiting) add(job, false);
+  for (const job of awaiting_login) add(job, true);
+  const counts = [
+    waitingCount && `Ожидают запуска: ${waitingCount}`,
+    !diag.profiles?.items && awaiting_login.length && "Загрузка профилей…",
+    changed && `${changedAccessLabel}: ${changed}`,
+    login && `Ждут входа: ${login}`,
+    ready && `Можно продолжить: ${ready}`,
+    blocked && `Приостановлено: ${blocked}`,
+  ].filter(Boolean);
+  return {jobs, counts, waitingCount};
 }
 
 function canResumeAfterLogin(job) {
@@ -22,64 +70,46 @@ function profileEditNotice(message, result) {
   return message;
 }
 
-function renderWorkerQueue(queue, stopping = false) {
+function renderWorkerQueue(diag) {
   const box = $("#worker-queue-list");
   if (!box) return;
+  const queue = diag.worker_queue || {};
   const current = queue.current;
-  const entries = queue.waiting || [];
-  const {waitingCount, changed, heldChanged} = queueCounts(queue);
-  const held = queue.awaiting_login || [];
-  const profileItems = state.diagnostics?.profiles?.items;
+  const stopping = Boolean(diag.state?.stop_requested);
+  const paused = queuePaused(diag);
+  const dryRun = Boolean(diag.state?.dry_run);
+  const profileItems = diag.profiles?.items;
   const profiles = indexBy(profileItems, "key");
   const names = distinctProfileNames([...profiles.values()]);
   const queueName = item => names.get(item.profile) || item.label || item.profile;
-  const heldReason = (item) => {
-    if (item.access_changed) return changedAccessLabel;
-    if (!profileItems) return "Загрузка профилей…";
-    const profile = profiles.get(item.profile);
-    if (!profile) return "Профиль недоступен";
-    if (!item.can_resume) return "";
-    if (state.modeChange) return "Обновите режим запуска";
-    if (state.unconfirmedLaunches.has(item.profile)) return "Проверьте предыдущий запуск";
-    if (!profile.enabled) return "Профиль отключён";
-    if (profile.duplicate_targets) return "Адресаты повторяются";
-    return stopping ? "Остановка…" : queue.paused ? "На паузе" : "";
-  };
-  const dryRun = Boolean(state.diagnostics?.state?.dry_run);
+  const {jobs, counts, waitingCount} = pendingJobs(diag, profiles);
+  renderQueueStatus({counts, paused, stopping, error: queue.error});
   const help = $(".queue-help");
-  help.hidden = Boolean((!state.modeChange && !dryRun) || current || entries.length || held.length || stopping || queue.error || queue.paused);
+  help.hidden = Boolean((!state.modeChange && !dryRun) || current || jobs.length || stopping || queue.error || paused);
   if (!help.hidden) setPlainText(".queue-help", state.modeChange ? "Обновите режим перед запуском очереди." : "При проверке сообщения не отправляются.");
   const summary = [];
   if (queue.error) summary.push(queue.error);
   else if (stopping) summary.push("Остановка ещё не завершена.");
   else {
-    if (queue.paused && state.diagnostics?.state?.settings_recovered_at) {
+    if (paused && diag.state?.settings_recovered_at) {
       summary.push("Прежние настройки не найдены. " + recoveryHint);
-    } else if (queue.paused) summary.push("Отправка на паузе. Ожидающие профили сохранены.");
-    else if (current && !entries.length && !held.length) summary.push("В работе");
-    if (waitingCount) summary.push(`Ожидают запуска: ${waitingCount}.`);
-    const loginCount = held.filter(item => !item.access_changed && !item.can_resume && profiles.has(item.profile)).length;
-    const readyCount = held.filter(item => canResumeAfterLogin(item) && !heldReason(item)).length;
-    const blockedCount = held.length - heldChanged - loginCount - readyCount;
-    if (!profileItems && held.length) summary.push("Загрузка профилей…");
-    if (changed) summary.push(`${changedAccessLabel}: ${changed}.`);
-    if (loginCount) summary.push(`Ждут входа: ${loginCount}.`);
-    if (readyCount) summary.push(`Можно продолжить: ${readyCount}.`);
-    if (profileItems && blockedCount) summary.push(`Приостановлено: ${blockedCount}.`);
+    } else if (paused) summary.push("Отправка на паузе. Ожидающие профили сохранены.");
+    else if (current && !jobs.length) summary.push("В работе");
+    for (const count of counts) summary.push(count.endsWith("…") ? count : count + ".");
     if (!summary.length) summary.push("Нет ожидающих запусков");
   }
   const statusLine = $("#worker-queue-status");
   statusLine.classList.toggle("error", Boolean(queue.error));
-  setPlainText("#worker-queue-status", summary.join(" "));
+  updateMarkup(statusLine, summary.map(text => `<span>${escapeHtml(text)}</span>`).join(" "));
   const focusedControl = document.activeElement?.closest(".queue-actions button");
   $("#worker-queue-clear").dataset.cancelToken = queue.cancel_token || "";
-  $("#worker-queue-clear").hidden = Boolean(queue.error) || (!entries.length && !held.length);
+  $("#worker-queue-clear").hidden = Boolean(queue.error) || !jobs.length;
   const launchBlocked = Boolean(state.modeChange || state.unconfirmedLaunches.size);
-  $("#worker-queue-pause").hidden = Boolean(launchBlocked && queue.paused) || stopping || Boolean(queue.error) || (!entries.length && !held.length && !current && !queue.paused);
-  $("#worker-queue-pause").textContent = queue.paused
-    ? (state.diagnostics?.state?.dry_run ? "Снять паузу" : "Продолжить отправку") : "Пауза отправки";
+  $("#worker-queue-pause").hidden = Boolean(launchBlocked && paused) || stopping || Boolean(queue.error) || (!jobs.length && !current && !paused);
+  $("#worker-queue-pause").textContent = paused
+    ? (dryRun ? "Снять паузу" : "Продолжить отправку") : "Пауза отправки";
   const resume = $("#worker-queue-resume");
-  resume.hidden = !waitingCount || Boolean(launchBlocked || current || queue.paused || stopping || queue.error || !queue.resume_token);
+  resume.hidden = !waitingCount || Boolean(launchBlocked || current || paused || stopping || queue.error || !queue.resume_token);
   resume.dataset.resumeToken = queue.resume_token || "";
   // Сохраняем фокус на неизменившихся кнопках и не повторяем эффект при автообновлении.
   const focused = box.contains(document.activeElement) ? document.activeElement : null;
@@ -112,20 +142,18 @@ function renderWorkerQueue(queue, stopping = false) {
     row.className = "worker-queue-row current";
     const name = profileLink(current, queueName(current));
     const status = document.createElement("span");
-    status.className = stopping || queue.paused ? "badge warn" : "badge ok";
-    status.textContent = stopping ? "Остановка…" : queue.paused ? "На паузе" : dryRun ? "Проверка" : "Выполняется";
+    status.className = stopping || paused ? "badge warn" : "badge ok";
+    status.textContent = stopping ? "Остановка…" : paused ? "На паузе" : dryRun ? "Проверка" : "Выполняется";
     name.append(status);
     row.append(name);
     put(row, "current:" + current.profile);
   }
-  for (const item of [...entries, ...held]) {
-    const needsLogin = held.includes(item);
+  for (const {item, needsLogin, reason} of jobs) {
     const row = document.createElement("div");
     row.className = "worker-queue-row";
     const label = queueName(item);
     const actions = document.createElement("div");
     actions.className = "worker-queue-actions";
-    const reason = needsLogin || item.access_changed ? heldReason(item) : "";
     const status = reason || (item.can_resume ? "Можно продолжить" : "Нужен вход");
     const profileButton = profileLink(item, label);
     if (needsLogin || item.access_changed) {
@@ -163,15 +191,7 @@ function renderWorkerQueue(queue, stopping = false) {
         action.dataset.profileAction = "start";
         action.dataset.profileKey = item.profile;
         action.dataset.launchRevision = profiles.get(item.profile)?.launch_revision || "";
-      } else {
-        action.addEventListener("click", () => {
-          if (!action.isConnected) return;
-          if (state.loginInProgress) { toast("Сначала завершите или отмените вход."); return; }
-          $("#bot-profile").value = item.profile;
-          activateView("browser");
-          loadSelectedBrowserProfile().catch(showError);
-        });
-      }
+      } else action.dataset.loginProfile = item.profile;
       actions.append(action);
     }
     const cancel = document.createElement("button");
@@ -201,7 +221,7 @@ function renderWorkerQueue(queue, stopping = false) {
   for (const [index, row] of rows.entries()) {
     if (box.children[index] === row) continue;
     const changed = !row.isConnected;
-    box.insertBefore(row, box.children[index] || null);
+    placeRow(box, row, index);
     if (animate && changed) {
       row.animate([{backgroundColor: "var(--blue-soft)"}, {backgroundColor: "transparent"}], {duration: 300, easing: "ease-out"});
     }

@@ -72,23 +72,9 @@ def test_worker_self_test_can_skip_browser_probe(tmp_path: Path) -> None:
 
 
 def test_worker_starter_waits_for_near_cooldown(monkeypatch) -> None:
-    class FakeAdapter:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def queue_snapshot(self) -> dict:
-            self.calls += 1
-            return {
-                "target_count": 1,
-                "ready_count": 1,
-                "cooldown_count": 0,
-                "next_send_in_s": 0,
-            }
-
     slept: list[int] = []
     monkeypatch.setenv("WORKER_COOLDOWN_GRACE_SECONDS", "30")
-    refreshed, waited = wait_for_near_cooldown(
-        FakeAdapter(),
+    waited = wait_for_near_cooldown(
         {
             "target_count": 1,
             "ready_count": 0,
@@ -101,14 +87,9 @@ def test_worker_starter_waits_for_near_cooldown(monkeypatch) -> None:
 
     assert waited is True
     assert slept == [16]
-    assert refreshed["ready_count"] == 1
 
 
 def test_worker_starter_does_not_wait_for_far_cooldown(monkeypatch) -> None:
-    class FakeAdapter:
-        def queue_snapshot(self) -> dict:
-            raise AssertionError("far cooldown should not be rechecked")
-
     monkeypatch.setenv("WORKER_COOLDOWN_GRACE_SECONDS", "30")
     queue = {
         "target_count": 1,
@@ -116,10 +97,9 @@ def test_worker_starter_does_not_wait_for_far_cooldown(monkeypatch) -> None:
         "cooldown_count": 1,
         "next_send_in_s": 600,
     }
-    refreshed, waited = wait_for_near_cooldown(FakeAdapter(), queue, sleep=lambda _seconds: None)
-
-    assert waited is False
-    assert refreshed is queue
+    slept = []
+    assert wait_for_near_cooldown(queue, sleep=slept.append) is False
+    assert not slept
 
 
 def test_worker_starter_sets_boot_force_for_recent_startup(monkeypatch) -> None:

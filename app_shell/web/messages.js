@@ -1,14 +1,9 @@
 "use strict";
 
-function splitMessageLines(raw) {
+function parseMessageLines(raw, {keepComments = false} = {}) {
   // Match Python splitlines and ignore the optional UTF-8 byte order mark.
   const lines = String(raw || "").replace(/^\uFEFF+/, "").split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/);
   if (lines.at(-1) === "") lines.pop();
-  return lines;
-}
-
-function parseMessageLines(raw, {keepComments = false} = {}) {
-  const lines = splitMessageLines(raw);
   const seen = new Set();
   const values = [];
   let blankLines = 0;
@@ -99,7 +94,10 @@ function renderMessageProfiles(profiles, names) {
     const removed = new Option("Профиль больше недоступен", state.messageScope);
     removed.disabled = true;
     messages.add(removed);
-    detachMessageProfile();
+    resetMessageEditor();
+    $("#message-editor-state").textContent = state.messageDirty
+      ? "Профиль недоступен. Скопируйте черновик перед выбором другого профиля."
+      : "Профиль недоступен. Выберите другой профиль или общий набор.";
   }
   messages.value = state.messageScope;
   messages.title = messages.selectedOptions[0]?.text || "";
@@ -145,11 +143,11 @@ function renderMessageNextStep(busy = $("#message-scope").disabled, diag = state
   const reason = !profile ? "Выберите доступный профиль."
     : profile.enabled === false ? "Профиль отключён. Включите его в разделе «Профили и очередь»."
     : profile.duplicate_targets ? "Удалите повторяющихся адресатов в профиле."
-    : !(profile.target_count ?? profile.targets?.length) ? "Сначала добавьте адресата на главной."
+    : !profileTargetCount(profile) ? "Сначала добавьте адресата в разделе «Профили и очередь»."
     : !state.messageHasText ? "Добавьте хотя бы одно сообщение и сохраните изменения."
     : "";
   const offer = !reason && dryRun === false && !state.modeChange && diag?.profile_login_confirmed?.[state.messageScope] &&
-    !diag.state?.paused && !diag.state?.stop_requested && !diag.worker_queue?.error;
+    !queuePaused(diag) && !diag.state?.stop_requested && !diag.worker_queue?.error;
   $("#message-to-check").hidden = !offer;
   setPlainText("#message-next-hint", reason || (offer
     ? "Проверка без отправки действует для всех профилей. Запуск — отдельно на главной."
@@ -170,66 +168,53 @@ function clearMessageComparison() {
 function setMessageControls(busy) {
   renderMessageNextStep(busy);
   $("#message-scope").disabled = busy;
-  for (const id of ["editor", "save", "normalize", "backup", "use-shared"]) {
-    $("#message-" + id).disabled = busy || !state.messageLoaded;
-  }
   // Keep a detached draft selectable for copying, never for saving to a different profile.
   const editor = $("#message-editor");
   const detached = state.messageDirty && !state.messageLoaded;
+  const unavailable = busy || !state.messageLoaded;
   setPlainText("#message-stats-title", state.messageDirty && !detached ? "Состав черновика" : "Состав набора");
   $("#message-editor-state").dataset.state = busy ? "busy" : !state.messageLoaded ? "unavailable"
     : state.messageDirty || state.messageUnconfirmed ? "draft" : "ready";
   editor.readOnly = state.updateEditingLocked || detached;
-  if (detached && !busy) editor.disabled = false;
-  const comparing = Boolean(state.messageComparison || state.messageUnconfirmed);
-  $("#message-save").disabled = busy || comparing || !state.messageLoaded || !state.messageDirty;
-  $("#message-use-shared").disabled = busy || comparing || !state.messageLoaded;
+  editor.disabled = busy || (!state.messageLoaded && !detached);
+  $("#message-normalize").disabled = $("#message-backup").disabled = unavailable;
+  const locked = unavailable || Boolean(state.messageComparison || state.messageUnconfirmed);
+  $("#message-save").disabled = locked || !state.messageDirty;
+  $("#message-use-shared").disabled = locked;
   for (const id of ["compare", "load-stored", "keep-draft"]) $("#message-" + id).disabled = busy;
 }
 
-function detachMessageProfile() {
-  $("#message-queue-note").hidden = true;
-  clearMessageComparison();
-  ++state.messageRequest;
-  state.loadingMessageScope = null;
+function resetMessageEditor(loadingScope = null) {
+  const request = ++state.messageRequest;
+  state.loadingMessageScope = loadingScope;
   state.messageLoaded = false;
   state.messageRevision = null;
   state.messageOriginal = "";
+  clearMessageComparison();
   if (!state.messageDirty) $("#message-editor").value = "";
-  $("#message-editor-state").textContent = state.messageDirty
-    ? "Профиль недоступен. Скопируйте черновик перед выбором другого профиля."
-    : "Профиль недоступен. Выберите другой профиль или общий набор.";
   $("#message-source-hint").textContent = "";
-  $("#message-source-type").hidden = true;
-  $("#message-use-shared").hidden = true;
+  $("#message-source-type").hidden = $("#message-use-shared").hidden = $("#message-queue-note").hidden = true;
+  $("#message-backup").hidden = Boolean(state.messageScope);
   renderMessagesStats();
   setMessageControls($("#message-scope").disabled);
+  return request;
 }
 
-function fetchMessageSnapshot(scope) {
-  return api(scope ? `/api/profile-messages?profile_key=${encodeURIComponent(scope)}` : "/api/message-pool");
+async function fetchMessageSnapshot(scope) {
+  const data = await api(scope ? `/api/profile-messages?profile_key=${encodeURIComponent(scope)}` : "/api/message-pool");
+  if (!isMessageSnapshot(data, scope)) throw new Error("Не удалось подтвердить набор сообщений. Обновите список профилей.");
+  return data;
 }
 
 async function loadMessages({force = false} = {}) {
   const scope = state.messageScope;
-  if (state.messageDirty || $("#message-scope").disabled) return;
+  const selector = $("#message-scope");
+  if (state.messageDirty || selector.disabled || selector.selectedOptions[0]?.disabled) return;
   if (!force && (state.messageLoaded || state.loadingMessageScope === scope)) return;
-  if ($("#message-scope").selectedOptions[0]?.disabled) return;
-  state.messageLoaded = false;
-  $("#message-queue-note").hidden = true;
-  state.loadingMessageScope = scope;
-  const request = ++state.messageRequest;
-  clearMessageComparison();
-  setMessageControls(false);
-  $("#message-editor").value = "";
+  const request = resetMessageEditor(scope);
   const status = $("#message-editor-state");
   status.dataset.state = "loading";
   status.textContent = "Загрузка…";
-  $("#message-source-hint").textContent = "";
-  $("#message-source-type").hidden = true;
-  $("#message-use-shared").hidden = true;
-  $("#message-backup").hidden = Boolean(scope);
-  renderMessagesStats();
   try {
     const data = await fetchMessageSnapshot(scope);
     if (request !== state.messageRequest || scope !== state.messageScope) return;
@@ -252,13 +237,11 @@ function isMessageSnapshot(data, scope) {
 
 function displayMessages(data, {keepDraft = false} = {}) {
   const scope = state.messageScope;
-  if (!isMessageSnapshot(data, scope)) {
-    throw new Error("Не удалось подтвердить набор сообщений. Обновите список профилей.");
-  }
   clearMessageComparison();
   // Don't replace a retained draft: the textarea owns its selection, scroll and undo stack.
   state.messageOriginal = data.text.replace(/\r\n?/g, "\n");
-  if (!keepDraft) $("#message-editor").value = state.messageOriginal;
+  const editor = $("#message-editor");
+  if (!keepDraft && editor.value !== state.messageOriginal) editor.value = state.messageOriginal;
   const sourceBadge = $("#message-source-type");
   sourceBadge.hidden = !scope;
   sourceBadge.textContent = data.source === "personal" ? "Личный" : "Общий";
@@ -270,7 +253,7 @@ function displayMessages(data, {keepDraft = false} = {}) {
   state.messageHasText = stats.count > 0;
   if (!keepDraft) {
     // Keep the editor height stable while typing, even when the preview grows.
-    $("#message-editor").classList.toggle("short-pool", !scope && (stats.raw_lines ?? stats.count) < 8);
+    editor.classList.toggle("short-pool", !scope && (stats.raw_lines ?? stats.count) < 8);
     renderMessagesStats(stats);
   }
   $("#message-source-hint").textContent = scope
@@ -283,7 +266,7 @@ function displayMessages(data, {keepDraft = false} = {}) {
 function returnFromMessages(key, focusMode) {
   if (!key || key !== state.messageScope || !state.messageLoaded || state.messageDirty ||
       state.activeView !== "messages" || $("#message-next").hidden) return false;
-  if (!state.diagnostics?.profiles?.items?.some(item => item.key === key)) {
+  if (!findProfile(key)) {
     toast("Профиль недоступен. Обновите список профилей.");
     return;
   }
@@ -307,9 +290,7 @@ function bindMessageEditor() {
   });
 
   $("#message-scope").addEventListener("change", async () => {
-    if (await selectMessageScope($("#message-scope").value)) {
-      await loadMessages().catch(showError);
-    }
+    if (await selectMessageScope($("#message-scope").value)) await loadMessages().catch(showError);
   });
   $("#message-use-shared").addEventListener("click", () => refreshEditor(restoreSharedMessages));
 
@@ -321,7 +302,10 @@ function bindMessageEditor() {
       (document.activeElement === document.body || document.activeElement.matches("#view-messages :disabled"));
   }
 
-  function showMessageResult(message, result) {
+  function applySavedMessages(result, message) {
+    displayMessages(result);
+    // В том числе после сверки потерянного ответа. Сохранение могло отменить заявку.
+    refresh({fresh: true}).catch(showError);
     const note = $("#message-queue-note");
     note.hidden = !result?.queue_update_failed;
     if (!note.hidden) setPlainText("#message-queue-note span", "Текст сохранён. Не удалось обновить очередь.");
@@ -335,15 +319,12 @@ function bindMessageEditor() {
   async function postMessageEdit(fields) {
     const scope = state.messageScope;
     const path = scope ? "/api/profile-messages" : "/api/message-pool";
-    let data;
-    try {
-      data = await postJson(path, {profile_key: scope, revision: state.messageRevision, ...fields});
-    } catch (error) {
-      // Only a readable error response confirms the server rejected the write.
-      if (error.status) throw error;
-      return null;
+    const {confirmed, data} = await postSetup(path, {profile_key: scope, revision: state.messageRevision, ...fields});
+    if (!confirmed) return null;
+    if (!scope) {
+      if (!data?.revision || typeof data.revision !== "string" || data.profile_key) return null;
+      return {...data, text: fields.text, stats: data};
     }
-    if (!scope) return data?.revision && !data.profile_key ? data : null;
     if (!isMessageSnapshot(data, scope)) return null;
     if (fields.use_shared) return data.source === "shared" ? data : null;
     const expected = parseMessageLines(fields.text).values.join("\n");
@@ -360,14 +341,10 @@ function bindMessageEditor() {
     setMessageControls(true);
     status.textContent = "Проверяем общий набор…";
     try {
-      const pool = await api("/api/message-pool");
+      const pool = await fetchMessageSnapshot("");
       if (!current()) return;
-      if (!waitingInEditor()) {
-        status.textContent = previous;
-        return;
-      }
-      if (!pool.revision || typeof pool.text !== "string") throw new Error("Не удалось проверить общий набор.");
-      const count = messageStatsFromText(pool.text).count;
+      if (!waitingInEditor()) return setPlainText("#message-editor-state", previous);
+      const count = parseMessageLines(pool.text).values.length;
       if (!count) {
         status.textContent = "В общем наборе нет сообщений. Личный текст останется в профиле.";
         if (waitingInEditor()) status.scrollIntoView({block: "nearest"});
@@ -377,10 +354,7 @@ function bindMessageEditor() {
       const message = `Профиль «${scope}». Сообщений в общем наборе: ${count}. ${warning} Если профиль ждёт запуска, его заявка будет отменена.`;
       const accepted = await confirmAction({title: "Вернуть общий набор?", message, confirmLabel: "Вернуть общий набор"});
       if (!current()) return;
-      if (!accepted) {
-        status.textContent = previous;
-        return;
-      }
+      if (!accepted) return setPlainText("#message-editor-state", previous);
       const data = await postMessageEdit({shared_revision: pool.revision, use_shared: true});
       if (!current()) return;
       if (!data) {
@@ -389,9 +363,7 @@ function bindMessageEditor() {
         await compareMessageDraft();
         return;
       }
-      displayMessages(data);
-      showMessageResult("Профиль использует общий набор", data);
-      refresh().catch(showError);
+      applySavedMessages(data, "Профиль использует общий набор");
     } catch (error) {
       if (current()) {
         status.textContent = error.message;
@@ -435,26 +407,20 @@ function bindMessageEditor() {
     try {
       const data = await fetchMessageSnapshot(scope);
       if (request !== state.messageRequest || scope !== state.messageScope) return;
-      if (!isMessageSnapshot(data, scope)) {
-        throw new Error("Не удалось подтвердить набор сообщений. Обновите список профилей.");
-      }
       const pending = state.messageUnconfirmed;
       clearMessageComparison();
       const stored = data.text.replace(/\r\n/g, "\n");
       const expected = scope || !editor.value || editor.value.endsWith("\n") ? editor.value : editor.value + "\n";
       const sameDraft = pending && pending.text === editor.value;
       if (sameDraft && pending.shared && scope && data.source === "shared") {
-        displayMessages(data);
-        status.textContent = "Профиль использует общий набор.";
+        applySavedMessages(data, "Профиль использует общий набор.");
       } else if (sameDraft && !pending.shared && scope && data.source === "personal"
           && stored === parseMessageLines(editor.value).values.join("\n")) {
-        displayMessages(data);
-        status.textContent = "Текст уже сохранён";
+        applySavedMessages(data, "Текст уже сохранён");
       } else if (!pending?.shared && (!scope || data.source === "personal") &&
                  (stored === expected || stored === editor.value)) {
         // The previous save may have succeeded even if its response was lost.
-        displayMessages({...data, text: editor.value});
-        status.textContent = "Текст уже сохранён";
+        applySavedMessages({...data, text: editor.value}, "Текст уже сохранён");
       } else if (data.revision === state.messageRevision) {
         state.messageDirty = editor.value !== state.messageOriginal;
         status.textContent = pending?.shared ? "Переход не подтверждён. Профиль использует личный набор."
@@ -507,24 +473,13 @@ function bindMessageEditor() {
       if (request !== state.messageRequest) return;
       if (!result) {
         state.messageUnconfirmed = {shared: false, text: editor.value};
-        throw new Error("Не удалось подтвердить сохранение. Сверьте сообщения.");
+        return showMessageCheck("Сохранение не подтверждено. Сверьте текст перед повтором.");
       }
-      if (state.messageScope) displayMessages(result);
-      else {
-        state.messageRevision = result.revision;
-        state.messageOriginal = editor.value;
-        state.messageDirty = false;
-        renderMessagesStats(result?.count != null ? result : messageStatsFromText(editor.value));
-      }
-      clearMessageComparison();
-      showMessageResult("Сохранено", result);
+      applySavedMessages(result, "Сохранено");
       if (!result.queue_update_failed && !result.cancelled_jobs) toast("Сообщения сохранены", "ok");
-      refresh().catch(showError);
     } catch (error) {
       if (request !== state.messageRequest) return;
-      showMessageCheck(state.messageUnconfirmed
-        ? "Сохранение не подтверждено. Сверьте текст перед повтором."
-        : `Есть несохранённые изменения. ${error.message}`);
+      showMessageCheck(`Есть несохранённые изменения. ${error.message}`);
     } finally {
       setMessageControls(false);
     }
@@ -532,12 +487,14 @@ function bindMessageEditor() {
 
   $("#message-normalize").addEventListener("click", () => {
     const {values, duplicates, blankLines} = parseMessageLines(editor.value, {keepComments: true});
-    const normalized = values.join("\n");
-    if (normalized === editor.value) return toast("Повторов и пустых строк нет.");
-    editor.value = normalized;
+    const removed = duplicates + blankLines;
+    if (!removed) return toast("Повторов и пустых строк нет.");
+    // У общего файла завершающий перенос строки не считается пустым сообщением.
+    const end = !state.messageScope && values.length && state.messageOriginal.endsWith("\n") ? "\n" : "";
+    editor.value = values.join("\n") + end;
     updateMessageDraft();
-    if (duplicates + blankLines && state.messageDirty && !state.messageComparison && !state.messageUnconfirmed) {
-      $("#message-editor-state").textContent = `Убрано ${duplicates + blankLines} стр. · Не сохранено`;
+    if (state.messageDirty && !state.messageComparison && !state.messageUnconfirmed) {
+      $("#message-editor-state").textContent = `Убрано ${removed} стр. · Не сохранено`;
     }
   });
 

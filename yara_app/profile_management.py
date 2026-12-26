@@ -12,7 +12,6 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from threading import RLock
 from typing import Any
-from urllib.parse import urlparse
 
 from yara_app.delivery import guard_deadline, read_send_guard, send_guard_seconds
 from yara_app.fileio import atomic_write_text, file_lock, missing_file, read_text
@@ -29,6 +28,7 @@ from yara_app.profile_settings import (
     profile_handle,
     profile_message_snapshot,
     profile_record,
+    recipient_url,
     shared_message_lines,
 )
 from yara_app.project_types import DamagedSettings, ProfileEntry, WorkerBusyError
@@ -92,10 +92,13 @@ class ProfileManagement:
             )
         return groups
 
+    def _profile_snapshot(self) -> tuple[list[ProfileEntry], list[ProfileEntry], dict[str, Any]]:
+        payload, state = self.ensure_runtime_files()
+        profiles, archived = self._profile_groups(payload, str(state["active_profile"]))
+        return profiles, archived, state
+
     def get_profiles_with_archived(self) -> tuple[list[ProfileEntry], list[ProfileEntry]]:
-        payload = self._read_json(self.profiles_path, {})
-        active_name = str(self.get_control_state().get("active_profile") or "")
-        return self._profile_groups(payload, active_name) if isinstance(payload, (dict, list)) else ([], [])
+        return self._profile_snapshot()[:2]
 
     def get_profiles(self) -> list[ProfileEntry]:
         return self.get_profiles_with_archived()[0]
@@ -150,6 +153,8 @@ class ProfileManagement:
             if any(other != key and other.casefold() == key.casefold() for other in records):
                 raise ValueError('У профилей совпадают имена папок. Проверьте настройки.')
             active = self._active_profile_name()
+            if action == 'rename' and isinstance(raw, dict) and raw.get('custom_name') and raw.get('name') == name:
+                return next(item for item in self.profiles_from_data(payload, active) if item.key == key)
             with self._archive_guard(key, records, active) if action == 'archive' else nullcontext():
                 record = {'targets': raw} if isinstance(raw, list) else raw
                 if action == 'archive':
@@ -201,6 +206,8 @@ class ProfileManagement:
         for index, target in enumerate(targets):
             if index == skip_index:
                 continue
+            if not isinstance(target, dict):
+                raise ValueError('Неподдерживаемый формат списка адресатов.')
             if (normalize_display_name(target.get('name')).casefold() == display
                     or handle and profile_handle(target.get('url')) == handle):
                 raise ValueError('Этот адресат уже добавлен в выбранный профиль.')
@@ -277,22 +284,16 @@ class ProfileManagement:
 
     def add_target(self, profile_key: str, target_name: str, profile_url: str) -> dict[str, str]:
         name = str(target_name or '').strip()
-        value = str(profile_url or '').strip()
         if not normalize_display_name(name) or len(name) > 80 or any(ord(c) < 32 or ord(c) == 127 for c in name):
             raise ValueError('Укажите имя адресата из списка чатов TikTok (до 80 символов).')
-        if value.startswith('@'):
-            value = 'https://www.tiktok.com/' + value
-        url = urlparse(value)
-        if url.scheme != 'https' or url.netloc not in ('www.tiktok.com', 'tiktok.com') or not re.fullmatch(r'/@[A-Za-z0-9._]{1,64}/?', url.path):
-            raise ValueError('Укажите @username или ссылку вида https://www.tiktok.com/@username.')
-        target = {'name': name, 'url': 'https://www.tiktok.com/' + url.path.strip('/')}
+        target = {'name': name, 'url': recipient_url(profile_url, allow_query=True)}
         with self._locked_profile_edit():
             if self.get_worker_status().running:
                 raise WorkerBusyError()
             payload = self._read_json(self.profiles_path, {})
             raw = profile_record(payload, profile_key)
             targets = raw.setdefault('targets', [])
-            if not isinstance(targets, list) or any(not isinstance(item, dict) for item in targets):
+            if not isinstance(targets, list):
                 raise ValueError('Неподдерживаемый формат списка адресатов.')
             self._check_duplicate_recipient(targets, name, target['url'])
             self._restore_recipient_hold(profile_key, target)
@@ -300,31 +301,29 @@ class ProfileManagement:
             self._write_json(self.profiles_path, payload)
         return target
 
+    @staticmethod
+    def _checked_target(targets, index, name, url):
+        if (not isinstance(targets, list) or not 0 <= index < len(targets)
+                or not isinstance(targets[index], dict)):
+            raise ValueError('Адресат больше не существует. Обновите список.')
+        target = targets[index]
+        if target.get('name') != name or target.get('url') != url:
+            raise ValueError('Адресат уже изменён. Обновите список.')
+        return target
+
     def update_target_recipient(self, profile_key: str, target_index: int, profile_url: str,
                                 *, expected_name: str, expected_url: str | None = None) -> dict:
         """Replace one recipient, rejecting stale buttons and changes during a run."""
-        value = str(profile_url).strip()
-        if value.startswith('@'):
-            value = 'https://www.tiktok.com/' + value
-        parsed = urlparse(value)
-        if (parsed.scheme != 'https' or parsed.netloc not in ('www.tiktok.com', 'tiktok.com')
-                or not re.fullmatch(r'/@[A-Za-z0-9._]{1,64}/?', parsed.path) or parsed.query or parsed.fragment):
-            raise ValueError('Пришлите @username или ссылку https://www.tiktok.com/@username.')
-        normalized = 'https://www.tiktok.com/' + parsed.path.strip('/')
+        normalized = recipient_url(profile_url)
         with self._locked_profile_edit():
             if self.get_worker_status().running:
                 raise WorkerBusyError()
             data = self._read_json(self.profiles_path, None)
             targets = profile_record(data, profile_key).get('targets')
-            if (not isinstance(targets, list) or target_index < 0 or target_index >= len(targets)
-                    or any(not isinstance(item, dict) for item in targets)):
-                raise ValueError('Адресат больше не существует. Обновите меню.')
-            target = targets[target_index]
-            if target.get('name') != expected_name or target.get('url') != expected_url:
-                raise ValueError('Адресат уже изменён. Обновите меню и выберите его снова.')
+            target = self._checked_target(targets, target_index, expected_name, expected_url)
             if profile_handle(target.get('url')) == profile_handle(normalized):
                 return dict(target)
-            name = parsed.path.strip('/').lstrip('@')
+            name = normalized.rsplit('@', 1)[1]
             self._check_duplicate_recipient(targets, name, normalized, skip_index=target_index)
             updated = {**target, 'name': name, 'url': normalized}
             self._remember_recipient_hold(profile_key, target)
@@ -405,46 +404,47 @@ class ProfileManagement:
     def set_active_profile_key(self, profile_key: str) -> ProfileEntry:
         key = str(profile_key or "").strip()
         with file_lock(self.control_dir / 'worker_launch'):
-            if not any(item.key == key for item in self.get_profiles()):
+            selected = next((item for item in self.get_profiles() if item.key == key), None)
+            if selected is None:
                 raise ValueError(f"Unknown profile: {key}")
+            if selected.active:
+                return selected
             self.update_control_state({"active_profile": key})
             return next(item for item in self.get_profiles() if item.key == key)
 
     def toggle_profile(self, index: int) -> ProfileEntry:
-        with file_lock(self.profiles_path):
-            return self._toggle_profile_locked(index)
-
-    def _toggle_profile_locked(self, index: int) -> ProfileEntry:
-        payload = self._read_json(self.profiles_path, {})
-        profiles = self.get_profiles()
-        if index < 0 or index >= len(profiles):
-            raise IndexError("profile index out of range")
-        profile = profiles[index]
-        raw = profile_record(payload, profile.key, update=True)
-        raw["enabled"] = not profile.enabled
-        self._write_json(self.profiles_path, payload)
-        return self.get_profiles()[index]
+        return self._change_profile_enabled(index=index)
 
     def toggle_profile_key(self, profile_key: str) -> ProfileEntry:
-        return self._change_profile_enabled(profile_key, None)
+        return self._change_profile_enabled(profile_key=profile_key)
 
     def set_profile_enabled(self, profile_key: str, enabled: bool) -> ProfileEntry:
         """Repeating the same enable/disable request must not reverse the first one."""
         if not isinstance(enabled, bool):
             raise ValueError('Укажите, должен ли профиль быть включён.')
-        return self._change_profile_enabled(profile_key, enabled)
+        return self._change_profile_enabled(profile_key=profile_key, enabled=enabled)
 
-    def _change_profile_enabled(self, profile_key: str, enabled: bool | None) -> ProfileEntry:
-        key = str(profile_key or "").strip()
-        # A concurrent edit can change the order of profiles. Resolve the index
-        # under the same lock as the write, including for legacy list files.
+    def _change_profile_enabled(self, *, profile_key: str | None = None, index: int | None = None,
+                                enabled: bool | None = None) -> ProfileEntry:
+        # Resolve the selected record and save it under the same lock, including legacy lists.
         with file_lock(self.profiles_path):
-            for index, profile in enumerate(self.get_profiles()):
-                if profile.key == key:
-                    if profile.enabled == enabled:
-                        return profile
-                    return self._toggle_profile_locked(index)
-        raise ValueError(f"Unknown profile: {key}")
+            payload, state = self.ensure_runtime_files()
+            profiles = self.profiles_from_data(payload, str(state["active_profile"]))
+            if index is None:
+                key = str(profile_key or "").strip()
+                profile = next((p for p in profiles if p.key == key), None)
+                if profile is None:
+                    raise ValueError(f"Unknown profile: {key}")
+            elif 0 <= index < len(profiles):
+                profile = profiles[index]
+            else:
+                raise IndexError("profile index out of range")
+            if profile.enabled != enabled:
+                raw = profile_record(payload, profile.key, update=True)
+                profile.enabled = raw["enabled"] = not profile.enabled if enabled is None else enabled
+                self._write_json(self.profiles_path, payload)
+                profile.raw.update(source=raw, supports_enabled=True)
+            return profile
 
     def _get_profile_state_dir(self, profile_key: str | None = None) -> Path:
         """Return the state dir for a profile (profiles/<key>/state/)."""
@@ -645,16 +645,17 @@ class ProfileManagement:
         if type(new_count) is not int or not 0 <= new_count <= 1_000_000:
             raise ValueError('Введите целое число от 0 до 1000000.')
         with file_lock(self.control_dir / 'worker_launch'):
+            profile_key = profile_key or self._active_profile_name()
             self._check_target_profile(profile_key)
-            with file_lock(self._iter_target_state_paths(target_name, profile_key)['stats'][0]):
-                return self._set_target_streak_locked(target_name, new_count, profile_key, expected_count)
+            paths = self._iter_target_state_paths(target_name, profile_key)
+            with file_lock(paths['stats'][0]):
+                return self._set_target_streak_locked(paths, new_count, expected_count)
 
-    def _set_target_streak_locked(self, target_name: str, new_count: int,
-                                  profile_key: str | None, expected_count) -> tuple[int, str]:
+    @staticmethod
+    def _set_target_streak_locked(paths, new_count: int, expected_count) -> tuple[int, str]:
         """Preserve the day marker unless today's send missed the counter update."""
         import datetime
 
-        paths = self._iter_target_state_paths(target_name, profile_key)
         path, count, date = read_streak_stats(paths['stats'])
         if expected_count is not _UNCHECKED_STREAK and (
                 type(expected_count) is not type(count) or expected_count != count):
@@ -672,9 +673,8 @@ class ProfileManagement:
                 pass
         if count == new_count and date == marker:
             return 0, str(target_path)
-        payload = f'{int(new_count)}|{marker}'
-        with file_lock(target_path):
-            atomic_write_text(target_path, payload)
+        with nullcontext() if target_path == paths['stats'][0] else file_lock(target_path):
+            atomic_write_text(target_path, f'{new_count}|{marker}')
         return 1, str(target_path)
 
     def _message_pool_version(self) -> tuple[int, int, int] | None:
@@ -714,14 +714,18 @@ class ProfileManagement:
         with file_lock(self.control_dir / 'worker_launch'), file_lock(self.message_pool_path):
             if self.get_worker_status().running:
                 raise WorkerBusyError('Дождитесь окончания отправки или проверки, затем сохраните общий текст.')
-            previous = self.get_message_pool_text() if expected_revision is not None or backup else None
-            if expected_revision is not None and expected_revision != messages_revision('pool', [previous]):
-                raise ValueError('Общий текст уже изменён. Сохраните копию черновика и заново откройте общий набор.')
-            if previous != payload or missing_file(self.message_pool_path):
+            previous = self.get_message_pool_text()
+            unchanged = previous == payload
+            revision = messages_revision('pool', [payload])
+            if expected_revision is not None:
+                saved = revision if unchanged else messages_revision('pool', [previous])
+                if expected_revision != saved:
+                    raise ValueError('Общий текст уже изменён. Сохраните копию черновика и заново откройте общий набор.')
+            if not unchanged or missing_file(self.message_pool_path):
                 if backup:
                     self.create_message_pool_backup(previous)
                 atomic_write_text(self.message_pool_path, payload)
-        return {**message_pool_stats(payload), 'revision': messages_revision('pool', [payload])}
+        return {**message_pool_stats(payload), 'revision': revision}
 
     def create_message_pool_backup(self, text: str | None = None) -> Path:
         backup_dir = self.base_dir / "backups" / "message_pool"
@@ -739,8 +743,10 @@ class ProfileManagement:
 
     def get_profile_messages(self, profile_key: str) -> dict[str, Any]:
         record = profile_record(self._read_json(self.profiles_path, {}), profile_key)
-        source, values = effective_messages(record, self.get_message_pool_text)
-        return profile_message_snapshot(profile_key, source, values)
+        return self._messages_from_record(profile_key, record)
+
+    def _messages_from_record(self, profile_key: str, record: dict) -> dict[str, Any]:
+        return profile_message_snapshot(profile_key, *effective_messages(record, self.get_message_pool_text))
 
     def save_profile_messages(self, profile_key: str, text: str = '', *, use_shared: bool = False,
                               expected_revision: str | None = None,
@@ -751,19 +757,16 @@ class ProfileManagement:
         with self._locked_profile_edit():
             if self.get_profile_worker_status(profile_key).running:
                 raise WorkerBusyError('Дождитесь окончания отправки или проверки этого профиля, затем сохраните текст.')
-            current = self.get_profile_messages(profile_key)
-            if expected_revision is not None and current['revision'] != expected_revision:
-                raise ValueError('Сообщения уже изменены. Сравните черновик с сохранённым текстом.')
-            # A normalized draft can equal the saved set. Do not invalidate
-            # queued work unless the effective text or its source changes.
-            if (use_shared and current['source'] == 'shared'
-                    or values is not None and current['source'] == 'personal' and current['text'] == '\n'.join(values)):
-                return {**current, 'cancelled_jobs': 0}
             payload = self._read_json(self.profiles_path, {})
             record = profile_record(payload, profile_key, update=True)
-            previous = record.get('message_settings')
-            settings = dict(previous) if isinstance(previous, dict) else {}
-            settings['source'] = 'shared' if use_shared else 'personal'
+            current = self._messages_from_record(profile_key, record)
+            if expected_revision is not None and current['revision'] != expected_revision:
+                raise ValueError('Сообщения уже изменены. Сравните черновик с сохранённым текстом.')
+            # Не отменяем очередь, если источник и нормализованный текст не изменились.
+            source = 'shared' if use_shared else 'personal'
+            if current['source'] == source and (values is None or current['text'] == '\n'.join(values)):
+                return {**current, 'cancelled_jobs': 0}
+            settings = dict(record.get('message_settings') or {}, source=source)
             if values is None:
                 # Read before switching. A busy shared file must not erase a usable personal set.
                 shared = self.get_message_pool_text()
@@ -777,7 +780,7 @@ class ProfileManagement:
                 settings['messages'] = values
             record['message_settings'] = settings
             self._write_json(self.profiles_path, payload)
-            return {**profile_message_snapshot(profile_key, settings['source'], values),
+            return {**profile_message_snapshot(profile_key, source, values),
                     **self._cancel_after_profile_edit(profile_key)}
 
     def _cancel_after_profile_edit(self, profile_key: str) -> dict[str, Any]:
@@ -796,11 +799,7 @@ class ProfileManagement:
             payload = self._read_json(self.profiles_path, {})
             record = profile_record(payload, profile_key, update=True)
             targets = record.get('targets')
-            if not isinstance(targets, list) or not 0 <= target_index < len(targets):
-                raise ValueError('Адресат больше не существует. Обновите список.')
-            target = targets[target_index]
-            if target.get('name') != expected_name or target.get('url') != expected_url:
-                raise ValueError('Адресат уже изменён. Обновите список.')
+            target = self._checked_target(targets, target_index, expected_name, expected_url)
             self._remember_recipient_hold(profile_key, target)
             targets.pop(target_index)
             self._write_json(self.profiles_path, payload)

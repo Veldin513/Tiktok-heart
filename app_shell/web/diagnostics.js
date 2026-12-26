@@ -1,6 +1,6 @@
 "use strict";
 
-const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfiles} = (() => {
+const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfiles, syncDiagnosticProfiles} = (() => {
   const historyPageSize = 5;
   let checkRequest = 0;
   let historyRequest = 0;
@@ -37,8 +37,12 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
         if (item.key === "runtime") action = "Показать зависимости";
         if (item.key === "telegram") action = "К настройкам Telegram";
         if (item.key === "schedule") action = "К расписанию";
-        if (["queue", "controls"].includes(item.key) && item.action === "profiles") action = "К очереди";
-        if (["timing", "recipients"].includes(item.key)) action = "К адресатам";
+        const destination = ["queue", "controls"].includes(item.key) ? "queue"
+          : ["timing", "recipients", "delivery"].includes(item.key) && item.reason !== "profile_disabled"
+            ? "targets" : "profiles";
+        if (item.action === "profiles" && destination !== "profiles") {
+          action = destination === "queue" ? "К очереди" : "К адресатам";
+        }
         const canOpen = !historical && action && (group !== "normal" || item.action === "logs");
         const hint = text => text && text !== item.state ? `<p class="hint">${escapeHtml(text)}</p>` : "";
         const details = [
@@ -49,6 +53,7 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
         const summary = `<span class="diagnostic-name">${escapeHtml(item.title || "Результат проверки")}</span>
           <span class="diagnostic-state ${tone}">${escapeHtml(item.state || (item.status === "ok" ? "Готово" : "Нужна проверка"))}</span>`;
         const link = canOpen ? `<button class="home-link" data-check-action="${escapeHtml(item.action)}"
+          ${item.action === "profiles" ? `data-check-destination="${destination}"` : ""}
           data-check-source="${item.source === "log" ? "log" : "worker_stdout"}">${escapeHtml(action)}</button>` : "";
         if (group === "attempt") {
           const outcomeTone = {accepted: "ok", rejected: "bad", failed: "bad", unknown: "warn", partial: "warn"};
@@ -75,7 +80,28 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
   }
 
   function renderDiagnosticProfiles(profiles, key) {
-    selectProfile($("#diagnostic-profile"), profiles, key, profiles.length ? "Выберите доступный профиль" : "Нет профилей");
+    return selectProfile($("#diagnostic-profile"), profiles, key, profiles.length ? "Выберите доступный профиль" : "Нет профилей");
+  }
+
+  function syncDiagnosticProfiles(profiles) {
+    const key = state.diagnosticProfileKey;
+    if (!key || !profiles || state.activeView !== "diagnostics") return;
+    const selected = $("#diagnostic-profile").value === key;
+    const available = renderDiagnosticProfiles(profiles, key);
+    if (selected && !available) {
+      // Поздний ответ проверки уже не должен возвращать удалённый профиль.
+      ++checkRequest;
+      clearReport();
+      $(".diagnostic-toolbar").dataset.kind = "warning";
+      $("#diagnostic-summary").textContent = profiles.length
+        ? "Профиль недоступен. Выберите другой профиль." : "Профиль недоступен. Создайте профиль в разделе «Профили и очередь».";
+      renderCheckHistory();
+    } else if (!selected && available && !state.diagnosticReport && $("#diagnostic-current").hidden &&
+               $(".diagnostic-toolbar").dataset.kind === "warning") {
+      $(".diagnostic-toolbar").dataset.kind = "info";
+      $("#diagnostic-summary").textContent = "Профиль снова доступен. Выполните проверку.";
+    }
+    setCheckControlsDisabled(state.diagnosticBusy);
   }
 
   function checkRow(key) {
@@ -142,9 +168,10 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
   }
 
   function setCheckControlsDisabled(disabled) {
-    for (const id of ["diagnostic-run", "diagnostic-self-test", "diagnostic-profile"]) {
-      $("#" + id).disabled = disabled;
-    }
+    const selector = $("#diagnostic-profile");
+    selector.disabled = disabled;
+    $("#diagnostic-run").disabled = $("#diagnostic-self-test").disabled =
+      disabled || Boolean(state.diagnosticProfileKey && !selector.value);
   }
 
   function refreshAppChecks(contextProfile) {
@@ -236,9 +263,9 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
       }
     } finally {
       if (run) state.diagnosticBusy = false;
+      if (run || request === checkRequest) setCheckControlsDisabled(false);
       if (request === checkRequest) {
-        setCheckControlsDisabled(false);
-        renderCheckHistory();
+        if (run || !state.diagnosticReport) renderCheckHistory();
         const retry = $("#diagnostic-current");
         const reading = document.activeElement === summary;
         const previewFailed = !retry.hidden && document.activeElement === origin && window.scrollY === startScroll &&
@@ -359,7 +386,7 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
       list._markup = null;
       list.insertAdjacentHTML("beforeend", html);
       list.children[first]?.focus();
-    } else updateMarkup(list, html || historyError || "Проверок пока нет.");
+    } else updateMarkup(list, html || historyError || '<span class="history-empty">Проверок пока нет.</span>');
     if (focusResult) (list.querySelector("button:enabled") || list).focus({preventScroll: true});
   }
 
@@ -429,81 +456,55 @@ const {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfile
         $("#home-edit-schedule").click();
         return;
       }
-      if (["profiles", "browser", "messages", "logs"].includes(view) && check !== "configuration" &&
-          !state.diagnostics?.profiles?.items?.some(p => p.key === key)) {
+      if (["profiles", "browser", "messages", "logs"].includes(view) && check !== "configuration" && !findProfile(key)) {
         toast("Профиль недоступен. Обновите список и повторите проверку.");
         return;
       }
-      if (view === "browser") {
-        if (state.loginInProgress) { toast("Сначала завершите или отмените вход."); return; }
-        $("#bot-profile").value = key;
-      }
+      if (view === "browser") return openBrowserProfile(key);
       if (view === "messages" && !await selectMessageScope(key)) return;
-      if (view === "profiles") {
-        const destination = ["queue", "controls"].includes(check) ? "queue"
-          : ["recipients", "timing", "delivery"].includes(check) ? "targets" : "profiles";
-        return openProfileLists(key, destination);
-      }
+      if (view === "profiles") return openProfileLists(key, button.dataset.checkDestination);
       activateView(view, view === "logs" ? button.dataset.checkSource : null);
       if (check === "telegram") $("#telegram-state").scrollIntoView({block: "center"});
-      if (view === "browser") loadSelectedBrowserProfile().catch(showError);
     });
   }
 
-  return {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfiles};
+  return {bindAppChecks, refreshAppChecks, renderAppChecks, renderDiagnosticProfiles, syncDiagnosticProfiles};
 })();
 
 // Сводка и подробности диагностики.
 function renderHealthSignals(items) {
-  const box = $("#health-signals");
-  box.innerHTML = "";
   const data = items.length ? items : [{
     label: "Состояние",
     state: "Нет данных",
     severity: "info",
     details: "Диагностика ещё не вернула сигналы.",
   }];
-  for (const item of data.slice(0, 8)) {
-    const card = document.createElement("div");
-    card.className = `signal-item ${healthKind(item.severity)}`;
-    const top = document.createElement("div");
-    top.className = "signal-top";
-    const label = document.createElement("div");
-    label.className = "signal-label";
-    label.textContent = text(item.label);
-    const stateLabel = document.createElement("div");
-    stateLabel.className = "signal-state";
-    stateLabel.textContent = text(item.state);
-    const details = document.createElement("div");
-    details.className = "signal-details";
-    details.textContent = text(item.details);
-    top.append(label, stateLabel);
-    card.append(top, details);
-    box.appendChild(card);
-  }
+  updateMarkup($("#health-signals"), data.slice(0, 8).map(item => `
+    <div class="signal-item ${healthKind(item.severity)}">
+      <div class="signal-top">
+        <div class="signal-label">${escapeHtml(text(item.label))}</div>
+        <div class="signal-state">${escapeHtml(text(item.state))}</div>
+      </div>
+      <div class="signal-details">${escapeHtml(text(item.details))}</div>
+    </div>`).join(""));
 }
 
 function renderRecommendations(health) {
-  const box = $("#recommendations");
-  box.innerHTML = "";
   const issues = (health.issues || []).filter((item) => item.severity === "critical" || item.severity === "warning");
   const data = (health.recommendations || []).length
     ? health.recommendations
     : issues.map((item) => `${item.title}: ${item.details}`);
   const visible = data.length ? data : ["Обязательных действий сейчас нет."];
-  for (const item of visible.slice(0, 8)) {
-    const div = document.createElement("div");
-    div.className = "list-item";
-    div.textContent = item;
-    box.appendChild(div);
-  }
+  updateMarkup($("#recommendations"), visible.slice(0, 8)
+    .map(item => `<div class="list-item">${escapeHtml(item)}</div>`).join(""));
 }
 
 function renderDiagnosticsPanel(diag) {
+  syncDiagnosticProfiles(diag.profiles?.items);
   const depsBox = $("#dependency-list");
   if (depsBox) {
     const modules = ((diag.dependencies && diag.dependencies.modules) || []).filter(Boolean);
-    depsBox.innerHTML = modules.map((item) => `
+    updateMarkup(depsBox, modules.map((item) => `
       <div class="dependency-item">
         <div class="dependency-top">
           <div class="dependency-name">${escapeHtml(item.module)}</div>
@@ -511,13 +512,13 @@ function renderDiagnosticsPanel(diag) {
         </div>
         <div class="dependency-meta">${escapeHtml(item.hint || "")}</div>
       </div>
-    `).join("") || `<div class="list-item">Нет данных по зависимостям</div>`;
+    `).join("") || `<div class="list-item">Нет данных по зависимостям</div>`);
   }
 
   const filesBox = $("#file-list");
   if (filesBox) {
     const files = (diag.file_details || []).filter(Boolean);
-    filesBox.innerHTML = files.map((item) => {
+    updateMarkup(filesBox, files.map((item) => {
       const valid = item.valid !== undefined ? Boolean(item.valid) : Boolean(item.exists);
       return `
         <div class="file-item">
@@ -534,7 +535,7 @@ function renderDiagnosticsPanel(diag) {
           </div>
         </div>
       `;
-    }).join("") || `<div class="list-item">Нет данных по файлам</div>`;
+    }).join("") || `<div class="list-item">Нет данных по файлам</div>`);
   }
 
 }

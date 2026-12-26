@@ -39,17 +39,17 @@ def desktop_page():
             elif path == '/api/action' and payload == {'action': 'stop_all'}:
                 actions = [item for item in calls if item[1] == path]
                 if len(actions) == 1:
-                    request.fulfill(status=500, json={'ok': False, 'error': 'РќРµ СѓРґР°Р»РѕСЃСЊ РѕСЃС‚Р°РЅРѕРІРёС‚СЊ СѓРїСЂР°РІР»РµРЅРёРµ Telegram.'})
+                    request.fulfill(status=500, json={'ok': False, 'error': 'Не удалось остановить управление Telegram.'})
                     return
                 data = {}
             elif path == '/api/journal-feed':
                 data = {'entries': [], 'limited': False, 'unavailable': False}
             elif path == '/api/profile-overview':
-                data = {'label': key, 'launch_revision': 'rev-' + key, 'readiness': {'label': 'РњРѕР¶РЅРѕ Р·Р°РїСѓСЃС‚РёС‚СЊ', 'kind': 'ok'}, 'scheduled': key == 'alpha',
+                data = {'label': key, 'launch_revision': 'rev-' + key, 'readiness': {'label': 'Можно запустить', 'kind': 'ok'}, 'scheduled': key == 'alpha',
                         'queue': {'target_count': 1, 'ready_count': int(key == 'beta'),
                                   'cooldown_count': int(key == 'alpha'), 'next_send_in_s': 7200},
                         'run': {'completed_at': 1793556099, 'reason': 'chat_blocked',
-                                'outcome': {'code': 'failed', 'label': f'{key}: РѕС‚РїСЂР°РІРєР° РЅРµ РІС‹РїРѕР»РЅРµРЅР°', 'kind': 'bad'}}}
+                                'outcome': {'code': 'failed', 'label': f'{key}: отправка не выполнена', 'kind': 'bad'}}}
             elif path == '/api/profile-action' and payload.get('action') == 'start':
                 data = {'running': True, 'queued': False, 'pid': 321}
             elif path == '/api/profile-messages':

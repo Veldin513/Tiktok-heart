@@ -33,6 +33,7 @@ def runtime(tmp_path, monkeypatch):
     state = {'running': False, 'pid': None, 'profile': None, 'starts': [], 'reports': []}
     monkeypatch.delenv('WORKER_FORCE_SEND_ON_BOOT', raising=False)
     monkeypatch.setattr(adapter, 'get_worker_status', lambda: WorkerStatus(running=state['running'], pid=state['pid']))
+    monkeypatch.setattr(adapter, 'worker_status_from_state', lambda _: WorkerStatus(running=state['running'], pid=state['pid']))
     monkeypatch.setattr(adapter, '_running_worker_profile', lambda _s: state['profile'])
     def start(profile, **options):
         assert not state['running'], 'two workers launched together'
@@ -75,6 +76,45 @@ def test_fifo_duplicate_and_manual_permission_survive_reload(runtime):
     assert adapter.get_control_state()['active_profile'] == 'alpha'
     assert not adapter.worker_queue().read()['waiting']
     assert not adapter.worker_queue().read()['current']
+
+
+@pytest.mark.parametrize('action', ['snapshot', 'dispatch'])
+def test_queue_reads_settings_once_per_action(runtime, monkeypatch, action):
+    adapter, state = runtime
+    enqueue(adapter, 'beta')
+    queue = WorkerQueue(adapter)
+    original = adapter.ensure_runtime_files
+    reads = []
+
+    def settings():
+        reads.append(True)
+        return original()
+
+    monkeypatch.setattr(adapter, 'ensure_runtime_files', settings)
+    if action == 'snapshot':
+        monkeypatch.setattr(adapter, 'get_worker_status', ProjectAdapter.get_worker_status.__get__(adapter))
+        assert queue.snapshot()['waiting'][0]['profile'] == 'beta'
+    else:
+        queue.run()
+        assert [p for p, _ in state['starts']] == ['beta']
+    assert len(reads) == 1
+
+
+@pytest.mark.parametrize('boot', [True, False])
+def test_repeat_request_preserves_job_without_rewriting_queue(runtime, monkeypatch, boot):
+    adapter, _ = runtime
+    if boot:
+        monkeypatch.setenv('WORKER_FORCE_SEND_ON_BOOT', '1')
+        monkeypatch.setattr(psutil, 'boot_time', lambda: 100)
+    enqueue(adapter, 'beta', requester=200)
+    assert enqueue(adapter, 'beta', requester=200, ignore_cooldown=not boot) == 1
+    original = adapter.worker_queue().read()
+    monkeypatch.setattr(WorkerQueue, 'save', lambda *_: pytest.fail('unchanged queue'))
+    assert enqueue(adapter, 'beta', requester=200, ignore_cooldown=not boot) == 1
+    adapter.telegram_config_path.write_text('{}')
+    with pytest.raises(PermissionError):
+        enqueue(adapter, 'beta', requester=200, ignore_cooldown=not boot)
+    assert adapter.worker_queue().read() == original
 
 
 def test_boot_force_is_saved_per_job_only(runtime, monkeypatch):
@@ -519,8 +559,11 @@ def test_resume_requires_verified_login_and_preserves_job(runtime, monkeypatch):
     with pytest.raises(LoginRequired):
         adapter.start_profile_worker('beta', requester_id=200)
     marker.unlink()
+    checks = []
+    monkeypatch.setattr(adapter, '_session_validation_summary', lambda root: checks.append(root) or {'valid': None})
     with pytest.raises(LoginRequired):
         adapter.start_profile_worker('beta', requester_id=200)
+    assert checks == [adapter._bot_profile_root('beta')]
     assert WorkerQueue(adapter).read()['awaiting_login'][0] == before
     assert not state['starts']
 
@@ -1221,6 +1264,9 @@ def test_idle_dispatcher_releases_lease_before_enqueue_lock(runtime, monkeypatch
     adapter, _state = runtime
     queue = adapter.worker_queue()
     checked = []
+    probes = []
+    monkeypatch.setattr(adapter, 'get_worker_status', lambda: probes.append('worker') or WorkerStatus(False, None))
+    monkeypatch.setattr(adapter, 'ensure_runtime_files', lambda: pytest.fail('no settings needed'))
     # Test the handoff at the exact empty-queue decision, without timing sleeps.
     original_read = queue.read
     def read():
@@ -1229,10 +1275,20 @@ def test_idle_dispatcher_releases_lease_before_enqueue_lock(runtime, monkeypatch
         return result
     monkeypatch.setattr(queue, 'read', read)
     queue.run()
-    assert checked
+    assert checked == [True]
+    assert not probes
     # OS lease must be available immediately for an incoming enqueue/kick.
     with file_lock(queue.dispatch_lock, timeout=0):
         pass
+
+
+@pytest.mark.parametrize('paused', [False, True])
+def test_idle_snapshot_skips_profile_reads(runtime, monkeypatch, paused):
+    adapter, _ = runtime
+    adapter.update_control_state({'paused': paused})
+    monkeypatch.setattr(adapter, '_profile_groups', lambda *_: pytest.fail('no profile labels needed'))
+    snapshot = adapter.worker_queue().snapshot()
+    assert snapshot['paused'] is paused and not snapshot['waiting'] and snapshot['current'] is None
 
 
 def test_wait_blocks_until_real_dummy_process_exits():

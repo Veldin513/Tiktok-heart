@@ -74,6 +74,42 @@ def test_text_mode_is_local_to_source_and_newest_direction_is_correct(viewer):
     assert page.get_attribute('#log-raw', 'aria-pressed') == 'true'
 
 
+def test_reset_and_tab_clicks_keep_paused_source_but_never_another_profile(viewer, journal):
+    page, files, requests = viewer
+    adapter, _ = journal
+    rows = [f'20.12.2026 10:11:12 [WARNING] alpha row {i}' for i in range(90)]
+    files['auth_debug'].write_text('\n'.join(rows), encoding='utf8')
+    beta = adapter.log_files('beta')['auth_debug']
+    beta.write_text('20.12.2026 10:11:12 [INFO] beta only', encoding='utf8')
+    page.evaluate('activateView("logs", "auth_debug")')
+    page.locator('#logs .log-message').first.wait_for()
+    request = page.evaluate('state.logRequest')
+    page.select_option('#log-filter', 'warnings')
+    page.click('#log-reset')
+    page.click('#tab-events')
+    assert page.evaluate('state.logRequest') == request
+    page.click('#log-pause')
+    page.click('#log-raw')
+    page.locator('#logs').evaluate('el => el.scrollTop = 500')
+    files['auth_debug'].write_text('alpha changed', encoding='utf8')
+    page.click('#tab-feed')
+    page.click('#tab-events')
+    assert page.locator('#logs .log-line').first.inner_text() == rows[-1]
+    assert page.locator('#logs').evaluate('el => el.scrollTop') == 500
+    assert page.get_attribute('#log-pause', 'aria-pressed') == 'true'
+    assert len(requests) == 1
+    page.click('#tab-feed')
+    page.select_option('#feed-profile', 'beta')
+    page.click('#tab-events')
+    page.locator('#logs').get_by_text('beta only', exact=False).wait_for()
+    assert 'alpha' not in page.inner_text('#logs')
+    assert len(requests) == 2 and 'profile_key=beta' in requests[-1]
+    beta.write_text('beta changed', encoding='utf8')
+    page.click('#log-pause')
+    page.locator('#logs').get_by_text('beta changed').wait_for()
+    assert len(requests) == 3
+
+
 @pytest.mark.parametrize('theme', ['dark', 'light'])
 def test_source_dropdown_keeps_keyboard_focus_and_selection_across_resizes(viewer, theme):
     page, files, _ = viewer

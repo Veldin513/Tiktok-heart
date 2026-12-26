@@ -3,7 +3,7 @@
 import re
 
 from yara_app.redaction import redact_secrets
-from yara_app.run_results import outcome
+from yara_app.run_results import SAVE_WARNINGS, outcome
 
 LOG_PAGE_BYTES = 2 * 1024 * 1024
 
@@ -41,6 +41,10 @@ def log_line_details(line: str) -> tuple[str, str]:
     low = line.lower()
     if match := _TASK_PROFILE.match(low):
         low = low[:match.start(1)] + low[match.end(1):]
+    elif 'target=' in line and (match := _TECHNICAL.fullmatch(line)) and match[3].startswith('phase:'):
+        low = _FIELD.sub(lambda field: '' if field[1] == 'target' else field[0], line).lower()
+    elif ' · ' in line and (match := _STEP_TARGET.match(line)):
+        low = (line[:match.start(1)] + line[match.end(1):]).lower()
     if ' версия ' in line and (recovery := _UPDATE_RECOVERY.fullmatch(line)):
         return ("warning" if recovery[1] else "success"), low
     return _severity(low), low
@@ -108,6 +112,14 @@ _PHASES = {
     'target_send_message': 'Запрос на отправку',
     'target_save_state': 'Сохранение результата',
 }
+
+# A recipient named "error" or "success" must remain searchable without
+# overriding the severity of the phase, including in older converted logs.
+_STEP_TARGET = re.compile(
+    _STAMP + r' \[\w+\] (?:#[0-9a-f]{8} · )?(.{1,120}?) · (?:'
+    + '|'.join(map(re.escape, _PHASES.values()))
+    + r'|Подтверждение получено от сервера TikTok|Проверка чата завершена|Пропуск|Ошибка|Без ожидания интервала)(?= |$)'
+)
 
 
 def phase_label(data: dict) -> str:
@@ -186,8 +198,11 @@ def display_worker_line(line: str) -> str | None:
     match = _TECHNICAL.fullmatch(line)
     if not match:
         return line
+    return _format_step(match, dict(_FIELD.findall(match[4])))
+
+
+def _format_step(match: re.Match, fields: dict, *, fallback: bool = False) -> str | None:
     stamp, level, tag, body = match.groups()
-    fields = dict(_FIELD.findall(body))
     run = fields.get('run', '')
     prefix = f'#{run} · ' if re.fullmatch('[a-f0-9]{8}', run) else ''
     if tag == 'lifecycle':
@@ -198,7 +213,7 @@ def display_worker_line(line: str) -> str | None:
             text = 'Пропуск · профиль занят другим процессом'
         elif stage == 'dispatch_start':
             text = f"Готово адресатов · {_number(fields, 'ready_targets')}"
-        elif prefix and stage in _STAGES:
+        elif prefix and stage in _STAGES and not fallback:
             return None
         elif stage == 'worker_finish':
             level = {'failed': 'ERROR', 'partial': 'WARNING'}.get(fields.get('status'), level)
@@ -211,31 +226,98 @@ def display_worker_line(line: str) -> str | None:
         else:
             level, text = _LEGACY_STAGES.get(stage, (level, 'Служебное событие процесса'))
     else:
+        label = phase_label({'phase': tag[6:], 'method': fields.get('method')})
+        target = _detail_name(fields.get('target', ''))
+        text = (f'{target} · ' if target else '') + label
         if body.partition(' ')[0] == 'start':
-            return None
+            return f'{stamp} [{level}] {prefix}{text} · начало этапа' if fallback else None
         finish = _FINISH.match(body)
         if not finish:
             return f'{stamp} [{level}] {prefix}Служебное событие этапа'
-        label = phase_label({'phase': tag[6:], 'method': fields.get('method')})
-        target = _detail_name(fields.get('target', ''))
-        text = (f'{target} · ' if target else '') + f'{label} · {finish[1]} мс'
+        text += f' · {finish[1]} мс'
         if finish[2] == 'False':
             text += ' · этап прерван'
             level = 'WARNING'
     return f'{stamp} [{level}] {prefix}{text}'
 
 
+_RUN_LINE = re.compile(_STAMP + r' \[\w+\] #([0-9a-f]{8}) · (.+)')
+_RESULT = re.compile(r'(?:До начала работы · |.+ · [0-9.]+ с · принято \d+ · )')
+
+
+def worker_page(lines: list[str], *, newest: bool, older: bool, show_starts: bool = True) -> list[str | None]:
+    """Keep raw indices stable. Only join records inside the same attempt and step."""
+    display = list(lines)
+    starts = {}
+    stages = {}
+    completed = set()
+
+    def reset(run):
+        # A legacy phase without an ID cannot cross any process boundary.
+        starts.pop('', None)
+        starts.pop(run, None)
+        stages.pop(run, None)
+        completed.discard(run)
+
+    for i, line in enumerate(lines):
+        if record := _RUN_LINE.fullmatch(line):
+            run, text = record.groups()
+            if i and line in (lines[i - 1], display[i - 1]):
+                display[i] = None
+            elif _RESULT.match(text):
+                starts.pop(run, None)
+                completed.add(run)
+                if run in stages:
+                    display[stages.pop(run)] = None
+            elif text.startswith('Старт процесса · PID '):
+                reset(run)
+            continue
+        match = _TECHNICAL.fullmatch(line)
+        if not match:
+            if _START.match(line):
+                reset('')
+            continue
+        tag, body = match[3], match[4]
+        fields = dict(_FIELD.findall(body))
+        run = fields.get('run', '')
+        # A duplicated handler may write the same timestamped record twice.
+        # Never combine retries separated by another step, or unscoped lines.
+        if i and line == lines[i - 1] and re.fullmatch('[a-f0-9]{8}', run):
+            display[i] = None
+            continue
+        stage = body.partition(' ')[0]
+        fallback = False
+        if tag == 'lifecycle':
+            if stage == 'worker_start':
+                reset(run)
+            elif run and stage in _LEGACY_STAGES:
+                stages[run] = i
+                fallback = newest
+            elif stage == 'worker_finish':
+                # The detailed total immediately precedes worker_finish. It can
+                # be on the previous page when this is the first record.
+                fallback = run not in completed and (i > 0 or not older)
+                starts.pop(run, None)
+        elif stage == 'start':
+            starts[run] = (i, tag, fields)
+            fallback = newest and show_starts
+        elif stage == 'finish' and (start := starts.pop(run, None)) and _FINISH.match(body):
+            index, phase, previous = start
+            # Older workers put the recipient and chat route on start only.
+            if phase == tag and all(k not in previous or k not in fields or previous[k] == fields[k]
+                                    for k in ('target', 'method')):
+                fields = previous | fields
+                display[index] = None
+        display[i] = _format_step(match, fields, fallback=fallback)
+        if i and run and display[i] == lines[i - 1] and _RUN_LINE.fullmatch(lines[i - 1]):
+            display[i] = None
+    return display
+
+
 def visible_worker_lines(lines: list[str], limit: int) -> list[str]:
     """Count completed steps, not the extra start records in technical logs."""
-    visible = []
-    for raw in reversed(lines):
-        line = display_worker_line(raw.removeprefix('\ufeff'))
-        if line and line.strip():
-            visible.append(line)
-            if len(visible) == limit:
-                break
-    visible.reverse()
-    return visible
+    page = worker_page([raw.removeprefix('\ufeff') for raw in lines], newest=True, older=False, show_starts=False)
+    return [line for line in page if line and line.strip()][-limit:]
 
 
 def log_worker_detail(detail_logger, run_id: str, event: str, data: dict) -> None:
@@ -253,6 +335,12 @@ def log_worker_detail(detail_logger, run_id: str, event: str, data: dict) -> Non
     elif event == 'target_result':
         if data.get('confirmation') == 'server_ack':
             text = 'Подтверждение получено от сервера TikTok'
+            transport = {'http': 'HTTP', 'websocket': 'WebSocket'}.get(data.get('transport'))
+            if transport:
+                text += ' · ' + transport
+            if warning := SAVE_WARNINGS.get(data.get('reason')):
+                text += ' · ' + warning
+                write = detail_logger.warning
         elif data.get('reason') == 'dry_run':
             text = 'Проверка чата завершена · отправка отключена'
         elif data.get('reason') == 'cooldown':
@@ -287,5 +375,5 @@ def log_worker_detail(detail_logger, run_id: str, event: str, data: dict) -> Non
             write = detail_logger.warning
     else:
         return
-    target = f" · {data['target']}" if data.get('target') else ''
-    write('#%s%s · %s', run_id[:8], ' '.join(target.splitlines())[:160], ' '.join(text.splitlines()))
+    target = f" · {_detail_name(data['target'])}" if data.get('target') else ''
+    write('#%s%s · %s', run_id[:8], target, ' '.join(text.splitlines()))

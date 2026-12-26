@@ -1,4 +1,5 @@
 import json
+from unittest.mock import patch
 
 import pytest
 
@@ -82,6 +83,41 @@ def test_missing_profile_cannot_inherit_another_queue(tmp_path, monkeypatch):
     assert adapter.queue_snapshot() == missing
 
 
+def test_diagnostics_share_one_read_per_target_and_worker(tmp_path, monkeypatch):
+    adapter = make_adapter(tmp_path, monkeypatch)
+    monkeypatch.setattr(adapter, 'get_worker_schedule_status_cached', lambda **_kwargs: {})
+    monkeypatch.setattr(adapter, 'list_google_chrome_profiles', lambda: [])
+    adapter.profiles_path.write_text(json.dumps({'one': [{'name': 'demo'}], 'two': [{'name': 'demo'}]}))
+    adapter.set_active_profile_key('one')
+    reads, workers, versions = [], [], []
+    original_version = adapter._message_pool_version
+
+    def pool_version():
+        versions.append(True)
+        return original_version()
+
+    monkeypatch.setattr(adapter, '_message_pool_version', pool_version)
+
+    def recipient(name, profile, *, cooldown_hours=None):
+        reads.append((profile, name))
+        return {'ready': len(reads) == 1}
+
+    def worker():
+        workers.append(True)
+        return WorkerStatus(False, None)
+
+    monkeypatch.setattr(adapter, 'get_target_state', recipient)
+    monkeypatch.setattr(adapter, 'get_worker_status', worker)
+    full = adapter.diagnostics()
+    assert reads == [('one', 'demo'), ('two', 'demo')]
+    assert len(workers) == len(versions) == 1
+    assert full['queue']['ready_count'] == 1
+    assert [item['targets'][0]['state']['ready'] for item in full['profiles']['items']] == [True, False]
+    live = adapter.live_status()
+    assert reads[-1] == ('one', 'demo') and len(reads) == 3
+    assert len(workers) == len(versions) == 2 and live['queue']['ready_count'] == 0
+
+
 def test_live_revision_matches_diagnostics_and_detects_replacement(tmp_path, monkeypatch):
     adapter = make_adapter(tmp_path, monkeypatch)
     monkeypatch.setattr(adapter, 'get_worker_schedule_status_cached', lambda **_kwargs: {})
@@ -162,6 +198,25 @@ def profile_adapter(tmp_path, monkeypatch):
         'message_settings': {'source': 'personal', 'messages': ['Hi']},
     }})
     return adapter
+
+
+def test_repeated_custom_name_keeps_revision_and_still_rejects_stale_requests(profile_adapter, monkeypatch):
+    adapter = profile_adapter
+    first = adapter.get_profiles()[1]
+    revision = adapter.profile_edit_revision('second', first.raw['source'])
+    renamed = adapter.rename_profile('second', 'Work', revision)
+    current = adapter.profile_edit_revision('second', renamed.raw['source'])
+    monkeypatch.setattr(adapter, '_write_json', lambda *_: pytest.fail('Repeated rename wrote profiles'))
+    with pytest.raises(ValueError, match='изменился'):
+        adapter.rename_profile('second', 'Work', revision)
+    assert adapter.rename_profile('second', ' Work ', current) == renamed
+
+
+def test_reselecting_active_profile_reads_settings_once(profile_adapter):
+    adapter = profile_adapter
+    with patch.object(adapter, 'ensure_runtime_files', wraps=adapter.ensure_runtime_files) as reads:
+        assert adapter.set_active_profile_key('main').active
+    reads.assert_called_once()
 
 
 def test_profile_rename_archive_restore_api_preserves_data(tmp_path, profile_adapter, monkeypatch):

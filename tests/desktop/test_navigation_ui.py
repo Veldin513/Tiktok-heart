@@ -8,13 +8,44 @@ from tests.support.desktop import desktop_page
 pytestmark = pytest.mark.usefixtures('local_browser')
 
 
+def test_hidden_window_and_disabled_updates_release_refresh_timer():
+    with desktop_page() as (page, calls, _):
+        page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
+        page.evaluate("""() => {
+            const intervals = new Set(), clear = window.clearInterval, start = window.setInterval;
+            window.setInterval = (...args) => {
+                const id = start(...args);
+                if (args[1] === 30000) intervals.add(id);
+                return id;
+            };
+            window.clearInterval = id => { intervals.delete(id); clear(id); };
+            window.timers = () => intervals.size;
+            window.hideWindow = hidden => {
+                Object.defineProperty(document, 'hidden', {value: hidden, configurable: true});
+                document.dispatchEvent(new Event('visibilitychange'));
+            };
+        }""")
+        page.evaluate('hideWindow(true); hideWindow(false)')
+        page.wait_for_function('!state.refreshInFlight')
+        assert page.evaluate('timers()') == 1
+        calls.clear()
+        page.evaluate('hideWindow(true)')
+        assert page.evaluate('timers() === 0 && !state.homeTimer')
+        page.click('#refresh-toggle')
+        page.evaluate('hideWindow(false)')
+        assert page.evaluate('timers()') == 0
+        assert not calls
+        page.click('#refresh-toggle')
+        assert page.evaluate('timers()') == 1
+
+
 @pytest.mark.parametrize('theme', ['light', 'dark'])
 def test_compact_navigation_keeps_labels_apart_with_scrollbar(theme):
     with desktop_page() as (page, _, _):
         page.evaluate('theme => applyTheme(theme)', theme)
         # Reserve the space taken by a non-overlay Windows scrollbar.
         page.add_style_tag(content='html { scrollbar-gutter: stable; }')
-        for width in (320, 360, 380, 400, 621, 640, 680, 720, 820):
+        for width in (320, 360, 380, 400, 621, 640, 680, 720, 760, 820, 840, 880, 930):
             page.set_viewport_size({'width': width, 'height': 410})
             labels = page.locator('.nav-item:visible').evaluate_all("""buttons => buttons.map(button => {
                 const range = document.createRange();
@@ -23,7 +54,7 @@ def test_compact_navigation_keeps_labels_apart_with_scrollbar(theme):
                 return {top, left, right, name: button.innerText};
             })""")
             assert len(labels) == 7
-            assert len({r['top'] for r in labels}) == (3 if width < 400 else 2), width
+            assert len({r['top'] for r in labels}) == (3 if width < 400 else 2 if width < 840 else 1), width
             for prev, current in pairwise(labels):
                 if prev['top'] == current['top']:
                     assert current['left'] - prev['right'] >= 16, (width, prev['name'], current['name'])

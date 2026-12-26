@@ -91,6 +91,9 @@ def test_paused_switch_preserves_middle_row_and_exact_return_position(desktop, s
     before = logs.evaluate(position)
     page.click('#log-raw')
     assert logs.evaluate(position)[1] == before[1]
+    page.click('#tab-feed')
+    page.click('#tab-events')
+    assert logs.evaluate(position)[1] == before[1]
     page.click('#log-raw')
     assert logs.evaluate(position) == before
     assert page.get_attribute('#log-pause', 'aria-pressed') == 'true'
@@ -130,11 +133,15 @@ def test_empty_table_and_mixed_pages_use_complete_source_in_file_order(desktop, 
 
 def test_legacy_mirrors_are_searchable_without_an_extra_read(desktop):
     page = desktop
-    line = _row('20.12.2026 10:11:12 [INFO] Проверка чата', mirrored=True)
+    line = _row('20.12.2026 10:11:12 [WARNING] Проверка чата', 'warning', mirrored=True)
     calls = _open(page, 'worker_stdout', [{'lines': [line, _row('RuntimeError: example', 'error')]}])
     assert page.inner_text('#log-raw') == 'Показать копии'
     assert 'Скрыто копий' in page.inner_text('#logs-meta')
+    assert '1 из 1' in page.inner_text('#logs-meta')
+    warning_count = page.locator('#log-filter option[value="warnings"]')
+    assert '(0)' in warning_count.text_content()
     page.click('#log-raw')
+    assert '(1)' in warning_count.text_content()
     assert page.inner_text('#log-raw') == 'Скрыть копии'
     assert page.locator('.log-line').count() == 2
     page.click('#log-raw')

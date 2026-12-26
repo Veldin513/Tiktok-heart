@@ -1,9 +1,10 @@
 """Verify the launch preview using temporary profiles and no worker process."""
 import json
+from unittest.mock import Mock
 
 import pytest
 
-from yara_app.project_adapter import ProjectAdapter, WorkerStatus
+from yara_app.project_adapter import ProjectAdapter
 
 
 @pytest.fixture
@@ -18,8 +19,14 @@ def ready(tmp_path, monkeypatch):
     adapter.update_control_state({'active_profile': 'alpha'})
     adapter.message_pool_path.write_text('# Note\n Shared A\nShared A\n Shared B\n', encoding='utf-8-sig')
     monkeypatch.setattr(adapter, 'profile_login_confirmed', lambda key: True)
-    monkeypatch.setattr(adapter, 'get_worker_status', lambda: WorkerStatus(False, None))
     return adapter
+
+
+def test_full_overview_reads_profile_messages_from_the_same_snapshot(ready, monkeypatch):
+    reads = Mock(wraps=ready._read_json)
+    monkeypatch.setattr(ready, '_read_json', reads)
+    assert ready.get_profile_overview('beta')['messages']['text'] == 'Private sample'
+    assert sum(c.args[0] == ready.profiles_path for c in reads.call_args_list) == 1
 
 
 def test_compact_home_shows_effective_counts_without_the_text(ready, monkeypatch):
@@ -86,7 +93,6 @@ def test_live_and_full_diagnostics_use_the_active_profiles_messages(ready, monke
     ready.update_control_state({'active_profile': profile})
     monkeypatch.setattr(ready, 'get_worker_schedule_status_cached', lambda **kw: {'enabled': False})
     monkeypatch.setattr(ready, 'list_google_chrome_profiles', lambda: [])
-    monkeypatch.setattr(ready, 'get_telegram_bot_status', lambda: WorkerStatus(False, None))
     if shared is None:
         def unreadable():
             raise PermissionError('private reason')
@@ -101,7 +107,10 @@ def test_live_and_full_diagnostics_use_the_active_profiles_messages(ready, monke
     stats = full['message_pool_details']
     assert stats['count'] == int(expected == 'ok')
     assert stats['source'] == ('personal' if profile == 'beta' else 'shared')
-    assert 'Private sample' not in str(stats)
+    cards = {card['key']: card for card in full['profiles']['items']}
+    assert cards['alpha']['messages_ready'] == bool(shared)
+    assert cards['beta']['messages_ready']
+    assert 'Private sample' not in str(stats) and 'Private sample' not in str(cards)
     if shared is None and profile == 'alpha':
         assert stats['error'] and 'не удалось' in signal['details'].lower()
         assert 'private reason' not in str(signal)

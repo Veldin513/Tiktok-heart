@@ -67,15 +67,43 @@ def test_restore_selection_and_result_stay_visible(copies, width, theme):
     assert not checkbox.is_checked() and button.is_disabled()
 
 
-def test_refresh_during_confirmation_cancels_changed_file(copies):
+@pytest.mark.parametrize('action', ['restore-selected-backup', 'delete-selected-backups'])
+def test_refresh_during_confirmation_cancels_changed_file(copies, action):
     page, sample = copies
     page.locator('.backup-check').first.check()
-    page.click('#restore-selected-backup-button')
+    page.click(f'#{action}-button')
     sample['revision'] = '57.12348000'
     page.evaluate('refresh({full:true})')
     page.click('#confirm-accept')
     page.get_by_text('Копия изменилась.', exact=False).first.wait_for()
     assert not page.locator('.backup-check').first.is_checked()
+
+
+@pytest.mark.parametrize(('action', 'endpoint'), [
+    ('delete-selected-backups', 'delete-backups'), ('prune-backups', 'prune-browser-backups'),
+])
+def test_refresh_cannot_reenable_backup_commands_while_deleting(copies, action, endpoint):
+    page, _ = copies
+    pending = []
+    route = '**/api/' + endpoint
+    page.route(route, lambda request: pending.append(request))
+    page.locator('.backup-check').first.check()
+    button = page.locator(f'#{action}-button')
+    button.click()
+    with page.expect_request(route):
+        page.click('#confirm-accept')
+    page.evaluate('refresh({full:true})')
+    for selector in ('#delete-selected-backups-button', '#restore-selected-backup-button',
+                     '#prune-backups-button', '.backup-check'):
+        assert page.locator(selector).first.is_disabled(), selector
+    assert button.get_attribute('aria-busy') == 'true'
+    request, = pending
+    assert request.request.post_data_json['bot_profile_key'] == 'alpha'
+    request.fulfill(status=409, json={'ok': False, 'error': 'Данные изменились'})
+    page.wait_for_function('!document.querySelector("#delete-selected-backups-button").disabled')
+    assert button.is_enabled()
+    assert page.locator('.backup-check').first.is_checked()
+    assert page.is_enabled('#restore-selected-backup-button')
 
 
 def test_restore_from_window_through_local_server(tmp_path, monkeypatch):

@@ -52,7 +52,8 @@ def atomic_write_text(path: Path, text: str, *, encoding: str = 'utf-8') -> None
     if path.name == 'profiles.json' and path.parent.name == 'control':
         from yara_app.profile_keys import encode_profile_config
         text = encode_profile_config(path, text)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.parent.is_dir():
+        path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=str(path.parent), prefix='.' + path.name + '.', suffix='.tmp')
     temporary = path.with_name(os.path.basename(name))
     try:
@@ -91,8 +92,12 @@ def file_lock(path: Path, *, timeout: float = 10):
         return
     fd = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path.with_name(path.name + '.lock'), os.O_CREAT | os.O_RDWR, 0o600)
+        lock_path = path.with_name(path.name + '.lock')
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        except FileNotFoundError:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         while True:
             try:
                 if os.fstat(fd).st_size == 0:

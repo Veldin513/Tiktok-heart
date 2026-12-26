@@ -27,32 +27,33 @@ function renderBrowser(browser, {loading = false, error = false} = {}) {
   const size = state.selectedBrowserProfile?.size_bytes;
   $("#browser-profile-size").textContent = Number.isFinite(size) && size > 0 ? formatBytes(size) : "";
   const manualLogin = Boolean(state.selectedBrowserProfile?.manual_login_pending);
-  next.hidden = !selected || loading || error || manualLogin || state.loginInProgress ||
-    browser.profile_key !== selected || browser.session_import_required || browser.needs_recovery ||
-    browser.session_validation?.valid === false || !state.diagnostics?.profile_login_confirmed?.[selected];
+  const auth = browserAuthStatus(browser);
+  // Данные выбранного профиля могут быть свежее общей сводки входов.
+  const hasDetails = "cookies_exists" in browser || "default_profile_exists" in browser || "session_validation" in browser;
+  next.hidden = !selected || loading || error || state.loginInProgress || browser.profile_key !== selected ||
+    auth.kind === "critical" || (hasDetails && auth.kind !== "ok") || !state.diagnostics?.profile_login_confirmed?.[selected];
   next.dataset.profile = next.hidden ? "" : selected;
   $("#dedicated-login-actions").hidden = !manualLogin;
   $("#dedicated-login-open").textContent = manualLogin ? "Снова открыть TikTok" : "Открыть TikTok";
-  dl.replaceChildren();
   if (!selected || loading || error) {
+    updateMarkup(dl, "");
     const hasProfiles = Boolean($("#bot-profile").querySelector("option[value]:not([value=''])"));
     badge.textContent = !selected ? (hasProfiles ? "Профиль не выбран" : "Нет профиля")
       : error ? "Ошибка загрузки" : "Загрузка…";
     badge.className = error && selected ? "badge bad" : "badge info";
     note.textContent = !selected ? (hasProfiles ? "Выберите профиль из списка." : "Создайте профиль, чтобы войти в TikTok.")
       : error ? "Не удалось получить данные профиля. Нажмите «Обновить»." : "";
-    $("#browser-storage").replaceChildren();
+    renderBrowserStorage({});
     const backups = $("#backup-list");
     if (!loading || backups.dataset.profile !== selected) {
       backups.replaceChildren();
       delete backups.dataset.signature;
-      updateSelectedBackupButton();
+      updateBackupControls();
     }
     pruneButton.disabled = true;
     pruneButton.textContent = "Удалить старые копии";
     return;
   }
-  const auth = browserAuthStatus(browser);
   const tone = manualLogin ? "info" : ({critical: "bad", warning: "warn"}[auth.kind] || auth.kind);
   badge.className = `badge ${tone}`;
   badge.textContent = auth.kind === "ok" ? "Вход проверен ранее" : auth.label;
@@ -75,16 +76,9 @@ function renderBrowser(browser, {loading = false, error = false} = {}) {
     ["Копии входа", backupSummary(browser.auth_backup_count, browser.auth_backup_bytes)],
     ["Путь к профилю", browser.user_data_dir],
   ];
-  for (const [key, value] of rows) {
-    const dt = document.createElement("dt");
-    const dd = document.createElement("dd");
-    dt.textContent = key;
-    dd.textContent = text(value);
-    dl.append(dt, dd);
-  }
+  updateMarkup(dl, rows.map(([key, value]) => `<dt>${key}</dt><dd>${escapeHtml(text(value))}</dd>`).join(""));
   renderBrowserStorage(browser);
   renderBackupList([...(browser.latest_auth_backups || []), ...(browser.latest_backups || [])]);
-  pruneButton.disabled = Boolean(state.restoreProfile) || !hasOldBackups(browser);
   pruneButton.textContent = hasOldBackups(browser)
     ? "Удалить старые копии"
     : "Старых копий нет";
@@ -99,28 +93,19 @@ function renderBrowserStorage(browser) {
   const box = $("#browser-storage");
   const userData = Number(browser.size_bytes || 0);
   const backup = Number(browser.backup_bytes || 0) + Number(browser.auth_backup_bytes || 0);
-  box.replaceChildren();
   const total = userData + backup;
-  if (!total) return;
+  if (!total) return updateMarkup(box, "");
   const rows = [
     ["Профиль", userData, "active"],
     ["Резервные копии", backup, "backup"],
   ];
-  for (const [label, size, kind] of rows) {
-    const row = document.createElement("div");
-    row.className = "storage-row";
-    const name = document.createElement("div");
-    name.textContent = label;
-    const track = document.createElement("div");
-    track.className = `storage-track ${kind}`;
-    const fill = document.createElement("span");
-    fill.style.width = `${Math.round(size / total * 100)}%`;
-    const value = document.createElement("div");
-    value.textContent = size ? formatBytes(size) : "нет";
-    track.appendChild(fill);
-    row.append(name, track, value);
-    box.appendChild(row);
-  }
+  updateMarkup(box, rows.map(([label, size, kind]) => `
+    <div class="storage-row">
+      <div>${label}</div>
+      <div class="storage-track ${kind}"><span></span></div>
+      <div>${size ? formatBytes(size) : "нет"}</div>
+    </div>`).join(""));
+  box.querySelectorAll("span").forEach((bar, i) => { bar.style.width = Math.round(rows[i][1] / total * 100) + "%"; });
 }
 
 function renderBackupList(backups) {
@@ -130,7 +115,7 @@ function renderBackupList(backups) {
   const signature = JSON.stringify(data.map(({ name, kind, revision, valid, encrypted, has_browser, modified_at, size_bytes, entry_count }) =>
     [name, kind, revision, valid, encrypted, has_browser, modified_at, size_bytes, entry_count]));
   if (box.dataset.profile === key && box.dataset.signature === signature) {
-    updateSelectedBackupButton();
+    updateBackupControls();
     return;
   }
   const selected = box.dataset.profile === key ? selectedBackupItems() : [];
@@ -173,7 +158,7 @@ function renderBackupList(backups) {
     item.append(checkbox, body);
     box.appendChild(item);
   }
-  updateSelectedBackupButton();
+  updateBackupControls();
 }
 
 function selectedBackupItems() {
@@ -186,7 +171,9 @@ function selectedBackupItems() {
   })).filter((item) => item.kind && item.name);
 }
 
-function updateSelectedBackupButton() {
+let backupCommand = null;
+
+function updateBackupControls() {
   const selected = selectedBackupItems();
   const profile = state.selectedBrowserProfile;
   const counts = [profile?.backup_count, profile?.auth_backup_count];
@@ -194,43 +181,32 @@ function updateSelectedBackupButton() {
   setPlainText("#browser-copy-count", selected.length
     ? "Выбрано " + selected.length + (total ? " из " + total : "")
     : total === null ? "" : total ? "Всего " + total : "Нет копий");
-  const busy = Boolean(state.restoreProfile);
+  const busy = Boolean(backupCommand);
+  const prune = $("#prune-backups-button");
+  prune.disabled = busy || !hasOldBackups(profile);
   const remove = $("#delete-selected-backups-button");
   const restore = $("#restore-selected-backup-button");
   const single = selected.length === 1 && selected[0].kind === "auth" ? selected[0] : null;
   remove.disabled = busy || !selected.length;
   remove.textContent = "Удалить выбранные" + (selected.length ? " · " + selected.length : "");
   restore.disabled = busy || !single?.valid;
-  restore.textContent = busy ? "Восстанавливаем…" : single && !single.valid
+  restore.textContent = backupCommand === restore ? "Восстанавливаем…" : single && !single.valid
     ? "Копия не прошла проверку" : single?.dataOnly ? "Восстановить данные" : "Восстановить вход";
-  restore.setAttribute("aria-busy", String(busy));
   for (const input of $$(".backup-check")) input.disabled = busy;
 }
 
 function renderSelectors(diag) {
-  const chromeSelect = $("#chrome-profile");
-  const botSelect = $("#bot-profile");
-  const chromeProfiles = (diag.chrome_profiles && diag.chrome_profiles.items) || [];
-  const botProfiles = (diag.profiles && diag.profiles.items) || [];
-  const oldChrome = chromeSelect.value;
-  const oldBot = botSelect.value;
+  const chrome = $("#chrome-profile");
+  const sources = (diag.chrome_profiles?.items || []).map(({id, label}) => ({key: id, label}));
+  if (!sources.length) sources.push({key: "Default", label: "По умолчанию (Default)"});
+  // При исчезновении источника нельзя подставлять Default без выбора пользователя.
+  selectProfile(chrome, sources, chrome.options.length ? chrome.value : sources[0].key, "Выберите профиль Chrome");
 
-  chromeSelect.innerHTML = chromeProfiles.map((profile) => (
-    `<option value="${escapeHtml(profile.id)}">${escapeHtml(profile.label || profile.id)}</option>`
-  )).join("") || '<option value="">По умолчанию (Default)</option>';
-  botSelect.replaceChildren(...profileOptions(botProfiles));
-  if (oldChrome && chromeProfiles.length) chromeSelect.value = oldChrome;
-  const activeProfile = (diag.state && diag.state.active_profile) || "";
-  const selectedProfile = state.loginProfile || oldBot || (botSelect.dataset.missing ? "" : activeProfile);
-  if (selectedProfile && botProfiles.some(p => p.key === selectedProfile)) {
-    botSelect.value = selectedProfile;
-  } else if (oldBot || state.loginProfile || botSelect.dataset.missing) {
-    const option = new Option("Профиль недоступен. Выберите другой", "");
-    option.disabled = true;
-    botSelect.prepend(option);
-    botSelect.value = "";
-    botSelect.dataset.missing = "true";
-  }
+  const bot = $("#bot-profile");
+  const profiles = diag.profiles?.items || [];
+  const previous = state.loginProfile || bot.value;
+  const key = previous || (!bot.dataset.missing && (diag.state?.active_profile || profiles[0]?.key));
+  if (!selectProfile(bot, profiles, key, "Профиль недоступен. Выберите другой") && previous) bot.dataset.missing = "true";
 }
 
 function openBrowserProfile(key) {
@@ -573,7 +549,7 @@ function bindBrowserActions() {
     loadSelectedBrowserProfile().catch(showError);
   });
   $("#backup-list").addEventListener("change", (event) => {
-    if (event.target.closest(".backup-check")) updateSelectedBackupButton();
+    if (event.target.closest(".backup-check")) updateBackupControls();
   });
 
   $("#auth-backup-button").addEventListener("click", async ({currentTarget: button}) => {
@@ -601,21 +577,55 @@ function bindBrowserActions() {
     }
   });
 
-  $("#maintenance-button").addEventListener("click", async ({currentTarget: button}) => {
-    const confirmed = await confirmBrowserAction({
-      title: "Очистить кэш и старые копии?",
-      message: `Профиль «${$("#bot-profile").value}». Будут удалены ненужные временные данные. Последние резервные копии сохранятся.`,
-      confirmLabel: "Очистить",
-    });
-    if (!confirmed) return;
-    return runButtonTask(button, async () => {
-      const result = await postJson("/api/maintenance", {
-        bot_profile_key: $("#bot-profile").value,
+  function bindProfileTask(selector, path, options, report, fields = () => ({})) {
+    $(selector).addEventListener("click", async ({currentTarget: button}) => {
+      const key = $("#bot-profile").value;
+      const data = fields();
+      if (!data) return toast("Выберите профиль Chrome для импорта.");
+      const message = `Профиль «${key}». ${options.message}`;
+      if (!await confirmBrowserAction({...options, message})) return;
+      if (JSON.stringify(fields()) !== JSON.stringify(data)) return toast("Параметры изменились. Проверьте выбор.");
+      await runButtonTask(button, async () => {
+        report(await postJson(path, {bot_profile_key: key, ...data}));
+        await refresh();
       });
-      renderMaintenanceResult("Обслуживание", result);
-      toast(`Обслуживание завершено · ${formatBytes(result.freed_bytes || 0)}`, "ok");
-      await refresh();
     });
+  }
+
+  bindProfileTask("#maintenance-button", "/api/maintenance", {
+    title: "Очистить кэш и старые копии?",
+    message: "Будут удалены ненужные временные данные. Последние резервные копии сохранятся.",
+    confirmLabel: "Очистить",
+  }, result => {
+    renderMaintenanceResult("Обслуживание", result);
+    toast(`Обслуживание завершено · ${formatBytes(result.freed_bytes || 0)}`, "ok");
+  });
+
+  bindProfileTask("#compact-browser-button", "/api/compact-browser", {
+    title: "Очистить кэш профиля?",
+    message: "Временные файлы браузера будут удалены. Авторизация и рабочие cookies сохранятся.",
+    confirmLabel: "Очистить",
+  }, result => {
+    const cookies = result.cookies?.[0];
+    const hint = cookies?.copied ? ` · cookies ${cookies.kept}/${cookies.before}` : "";
+    toast(`Профиль очищен · освобождено ${formatBytes(result.freed_bytes)}${hint}`, "ok");
+  }, () => ({filter_cookies: true}));
+
+  bindProfileTask("#import-button", "/api/import-chrome", {
+    title: "Импортировать данные из Chrome?",
+    message: "Данные выбранного профиля Chrome будут скопированы в профиль приложения. Текущая авторизация может измениться.",
+    confirmLabel: "Импортировать",
+    danger: false,
+  }, result => {
+    const cookies = result.cookies;
+    const hint = cookies?.copied ? ` · записей авторизации: ${cookies.kept}/${cookies.before}` : "";
+    const mode = result.copy_mode === "tiktok_session" ? "авторизация TikTok" : "полный профиль";
+    const backup = result.pre_import_auth_backup ? " · создана резервная копия" : "";
+    const pause = result.auth_backoff_preserved ? " · пауза входа сохранена до подтверждения сессии" : "";
+    toast(`Импортирована ${mode} · ${formatBytes(result.size_bytes)}${hint}${backup}${pause}`);
+  }, () => {
+    const chrome_profile_id = $("#chrome-profile").value;
+    return chrome_profile_id && {chrome_profile_id, copy_mode: $("#import-mode").value};
   });
 
   for (const action of ["open", "verify", "cancel"]) {
@@ -709,144 +719,82 @@ function bindBrowserActions() {
     }
   });
 
-  $("#import-button").addEventListener("click", async ({currentTarget: button}) => {
-    const confirmed = await confirmBrowserAction({
-      title: "Импортировать данные из Chrome?",
-      message: "Данные выбранного профиля Chrome будут скопированы в профиль приложения. Текущая авторизация может измениться.",
-      confirmLabel: "Импортировать",
-      danger: false,
-    });
-    if (!confirmed) return;
-    return runButtonTask(button, async () => {
-      const result = await postJson("/api/import-chrome", {
-        chrome_profile_id: $("#chrome-profile").value,
-        bot_profile_key: $("#bot-profile").value,
-        copy_mode: $("#import-mode").value,
-      });
-      const cookies = result.cookies || {};
-      const cookieText = cookies.copied ? ` · записей авторизации: ${cookies.kept}/${cookies.before}` : "";
-      const modeText = result.copy_mode === "tiktok_session" ? "авторизация TikTok" : "полный профиль";
-      const recoveryText = result.pre_import_auth_backup ? " · создана резервная копия" : "";
-      const backoffText = result.auth_backoff_preserved ? " · пауза входа сохранена до подтверждения сессии" : "";
-      toast(`Импортирована ${modeText} · ${formatBytes(result.size_bytes)}${cookieText}${recoveryText}${backoffText}`);
-      await refresh();
-    });
-  });
-
-  $("#compact-browser-button").addEventListener("click", async ({currentTarget: button}) => {
-    const confirmed = await confirmBrowserAction({
-      title: "Очистить кэш профиля?",
-      message: "Временные файлы браузера будут удалены. Авторизация и рабочие cookies сохранятся.",
-      confirmLabel: "Очистить",
-    });
-    if (!confirmed) return;
-    return runButtonTask(button, async () => {
-      const result = await postJson("/api/compact-browser", {
-        bot_profile_key: $("#bot-profile").value,
-        filter_cookies: true,
-      });
-      const cookies = (result.cookies || [])[0] || {};
-      const cookieText = cookies.copied ? ` · cookies ${cookies.kept}/${cookies.before}` : "";
-      toast(`Профиль очищен · освобождено ${formatBytes(result.freed_bytes)}${cookieText}`, "ok");
-      await refresh();
-    });
-  });
-
-  $("#prune-backups-button").addEventListener("click", async () => {
-    try {
-      if (!hasOldBackups(state.selectedBrowserProfile)) {
-        toast("Старых копий нет");
+  // Пока сервер меняет копии, обновление окна не должно вновь разрешать эти команды.
+  function bindBackupCommand(selector, confirm, send) {
+    const button = $(selector);
+    button.addEventListener("click", async () => {
+      if (backupCommand || button.disabled) return;
+      const key = $("#bot-profile").value;
+      const items = selectedBackupItems();
+      const signature = $("#backup-list").dataset.signature;
+      if (!await confirmBrowserAction(confirm(key, items))) return;
+      const changed = selector === "#prune-backups-button"
+        ? signature !== $("#backup-list").dataset.signature
+        : JSON.stringify(items) !== JSON.stringify(selectedBackupItems());
+      if (changed || button.disabled || !state.selectedBrowserProfile) {
+        toast("Копия изменилась. Выберите её заново.");
         return;
       }
-      const confirmed = await confirmBrowserAction({
-        title: "Удалить старые резервные копии?",
-        message: `Для профиля ${$("#bot-profile").value} останется последняя копия каждого вида.`,
-        confirmLabel: "Удалить",
-      });
-      if (!confirmed) return;
-      const result = await postJson("/api/prune-browser-backups", {
-        bot_profile_key: $("#bot-profile").value,
-        keep_latest: 1,
-      });
-      toast(`Старые копии удалены · ${result.removed_count} · освобождено ${formatBytes(result.freed_bytes)}`, "ok");
-      await loadSelectedBrowserProfile();
-    } catch (error) {
-      showError(error);
-    }
+      backupCommand = button;
+      button.setAttribute("aria-busy", "true");
+      updateBackupControls();
+      try {
+        await send(key, items);
+        if ($("#bot-profile").value === key) await loadSelectedBrowserProfile().catch(showError);
+        if (button.id === "restore-selected-backup-button") await refresh().catch(showError);
+      } catch (error) {
+        if (button.id === "restore-selected-backup-button" && $("#bot-profile").value === key) {
+          $("#auth-backup-result").textContent = error.message;
+        }
+        showError(error);
+      } finally {
+        backupCommand = null;
+        button.removeAttribute("aria-busy");
+        updateBackupControls();
+      }
+    });
+  }
+
+  bindBackupCommand("#prune-backups-button", key => ({
+    title: "Удалить старые резервные копии?",
+    message: `Для профиля ${key} останется последняя копия каждого вида.`,
+    confirmLabel: "Удалить",
+  }), async key => {
+    const result = await postJson("/api/prune-browser-backups", {bot_profile_key: key, keep_latest: 1});
+    toast(`Старые копии удалены · ${result.removed_count} · освобождено ${formatBytes(result.freed_bytes)}`, "ok");
   });
 
-  $("#restore-selected-backup-button").addEventListener("click", async () => {
-    const key = $("#bot-profile").value;
-    const items = selectedBackupItems();
-    const item = items[0];
-    if (state.restoreProfile || items.length !== 1 || item.kind !== "auth" || !item.valid) return;
-    if (!await confirmBrowserAction({
-      title: item.dataOnly ? "Восстановить данные?" : "Восстановить вход?",
-      message: "Профиль «" + key + "». " + (item.dataOnly ? "В копии нет входа в TikTok. " : "") +
-        "Сначала создадим копию текущего профиля. История отправок, серии и защита от повторов сохранятся." +
-        "\n\nВыбранный файл — " + item.name,
-      confirmLabel: "Восстановить",
-      danger: false,
-    })) return;
-    const selected = selectedBackupItems();
-    if (selected.length !== 1 || JSON.stringify(selected[0]) !== JSON.stringify(item)) {
-      toast("Копия изменилась. Выберите её заново.");
-      return;
-    }
-    state.restoreProfile = key;
-    updateSelectedBackupButton();
-    $("#prune-backups-button").disabled = true;
+  bindBackupCommand("#restore-selected-backup-button", (key, [item]) => ({
+    title: item.dataOnly ? "Восстановить данные?" : "Восстановить вход?",
+    message: "Профиль «" + key + "». " + (item.dataOnly ? "В копии нет входа в TikTok. " : "") +
+      "Сначала создадим копию текущего профиля. История отправок, серии и защита от повторов сохранятся." +
+      "\n\nВыбранный файл — " + item.name,
+    confirmLabel: "Восстановить",
+    danger: false,
+  }), async (key, [item]) => {
     const status = $("#auth-backup-result");
     status.textContent = "Проверяем копию и сохраняем текущие данные…";
-    try {
-      const result = await postJson("/api/restore-auth-backup", {
-        bot_profile_key: key, name: item.name, revision: item.revision, include_global: false,
-      });
-      const outcome = result.browser_restored === false
-        ? "В копии нет файлов браузера. Вход не изменён."
-        : "Файлы браузера восстановлены. Проверьте вход в TikTok.";
-      if ($("#bot-profile").value === key) {
-        for (const checkbox of $$(".backup-check:checked")) checkbox.checked = false;
-        status.textContent = outcome + (result.preserved_count ? " Текущие данные сохранены." : "");
-        flashChange(status);
-      }
-      toast("Профиль «" + key + "». " + outcome);
-      await loadSelectedBrowserProfile().catch(showError);
-      await refresh().catch(showError);
-    } catch (error) {
-      if ($("#bot-profile").value === key) status.textContent = error.message;
-      showError(error);
-    } finally {
-      state.restoreProfile = "";
-      updateSelectedBackupButton();
-      $("#prune-backups-button").disabled = !hasOldBackups(state.selectedBrowserProfile || {});
+    const result = await postJson("/api/restore-auth-backup", {
+      bot_profile_key: key, name: item.name, revision: item.revision, include_global: false,
+    });
+    const outcome = result.browser_restored === false
+      ? "В копии нет файлов браузера. Вход не изменён."
+      : "Файлы браузера восстановлены. Проверьте вход в TikTok.";
+    if ($("#bot-profile").value === key) {
+      for (const checkbox of $$(".backup-check:checked")) checkbox.checked = false;
+      status.textContent = outcome + (result.preserved_count ? " Текущие данные сохранены." : "");
+      flashChange(status);
     }
+    toast("Профиль «" + key + "». " + outcome);
   });
 
-  $("#delete-selected-backups-button").addEventListener("click", async ({currentTarget: button}) => {
-    const items = selectedBackupItems();
-    if (!items.length) {
-      toast("Выберите копию для удаления");
-      return;
-    }
-    const confirmed = await confirmBrowserAction({
-      title: "Удалить выбранные резервные копии?",
-      message: `Профиль: ${$("#bot-profile").value}. Будет удалено копий: ${items.length}.`,
-      confirmLabel: "Удалить",
-    });
-    if (!confirmed) return;
-    button.disabled = true;
-    try {
-      const result = await postJson("/api/delete-backups", {
-        bot_profile_key: $("#bot-profile").value,
-        items,
-      });
-      toast(result.skipped_count ? "Часть копий изменилась или недоступна. Обновите список."
-        : "Удалено " + result.removed_count + " · освобождено " + formatBytes(result.freed_bytes));
-      await loadSelectedBrowserProfile();
-    } catch (error) {
-      showError(error);
-      updateSelectedBackupButton();
-    }
+  bindBackupCommand("#delete-selected-backups-button", (key, items) => ({
+    title: "Удалить выбранные резервные копии?",
+    message: `Профиль «${key}». Будет удалено копий: ${items.length}.`,
+    confirmLabel: "Удалить",
+  }), async (key, items) => {
+    const result = await postJson("/api/delete-backups", {bot_profile_key: key, items});
+    toast(result.skipped_count ? "Часть копий изменилась или недоступна. Обновите список."
+      : "Удалено " + result.removed_count + " · освобождено " + formatBytes(result.freed_bytes));
   });
 }

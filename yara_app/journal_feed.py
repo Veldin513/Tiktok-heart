@@ -122,7 +122,7 @@ def journal_feed(adapter, profile_key: str = '') -> dict:
 
     if not profile_key:
         try:
-            paths = adapter.log_files()
+            paths = adapter.common_log_files()
         except (OSError, ValueError, RuntimeError):
             unavailable += len(_COMMON)
         else:

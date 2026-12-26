@@ -231,6 +231,43 @@ def test_queue_warning_takes_priority_over_saved_waiting_entry(panel):
     assert page.locator('#launch-selected').is_disabled()
 
 
+def test_home_clock_wakes_only_when_display_can_change(panel):
+    page, _, data = panel
+    page.evaluate('state.autoRefresh = false')
+    data['queue'].update(ready_count=0, cooldown_count=3, next_send_at=0, next_send_in_s=7240)
+    page.evaluate('loadHomeProfile()')
+    # Control this countdown only. Avoid waiting for a real hour to pass.
+    delays = page.evaluate("""() => {
+        const original = window.setTimeout;
+        const now = Date.now;
+        const delays = [];
+        try {
+            Date.now = () => state.homeQueue.receivedAt;
+            window.setTimeout = (fn, delay) => {
+                if (fn === renderHomeQueue) delays.push(delay);
+                else return original(fn, delay);
+            };
+            for (const left of [7240, 7200, 3599, 0]) {
+                state.homeQueue.next_send_in_s = left;
+                renderHomeQueue();
+            }
+        } finally {
+            window.setTimeout = original;
+            Date.now = now;
+        }
+        return delays;
+    }""")
+    assert delays == [41000, 1000, 1000]
+    page.evaluate('loadHomeProfile()')
+    assert page.evaluate('Boolean(state.homeTimer)')
+    page.click('[data-view="profiles"]')
+    assert not page.evaluate('Boolean(state.homeTimer)')
+    data['queue'].update(ready_count=3, cooldown_count=0, next_send_in_s=0)
+    page.click('[data-view="overview"]')
+    page.wait_for_function('state.homeQueue.ready_count === 3')
+    assert not page.evaluate('Boolean(state.homeTimer)')
+
+
 def test_deadline_refreshes_only_once_and_never_launches(panel):
     page, _, data = panel
     page.click('#refresh-toggle')
@@ -257,6 +294,25 @@ def test_deadline_refreshes_only_once_and_never_launches(panel):
     page.evaluate('loadHomeProfile()')
     assert page.inner_text('#queue-value') == 'Можно отправить'
     assert '3 из 3' in page.inner_text('#home-targets-info')
+
+
+def test_deadline_during_queue_refresh_does_not_read_profile_twice(panel):
+    page, diag, data = panel
+    calls = []
+
+    def respond(route):
+        calls.append(route.request.url)
+        route.fulfill(json={'ok': True, 'data': data})
+
+    page.route('**/api/profile-overview?profile_key=beta*', respond)
+    diag['worker_queue']['paused'] = True
+    page.evaluate('''() => {
+        state.autoRefresh = false;
+        state.homeQueue.next_send_at = Date.now() / 1000 - 1;
+        return refresh();
+    }''')
+    assert page.inner_text('#queue-value') == 'Общая пауза'
+    assert len(calls) == 1
 
 
 def test_wrong_profile_data_clears_the_overview_and_allows_retry(panel):
@@ -378,6 +434,26 @@ def test_home_with_a_report_and_partial_history_fits_desktop(panel):
         page.set_viewport_size({'width': width, 'height': height})
         assert page.locator('.home-system-summary').evaluate('el => el.getBoundingClientRect().bottom <= innerHeight')
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+
+def test_two_column_home_keeps_status_above_launch_in_short_windows(panel):
+    page, _, data = panel
+    data['queue']['recipients'] = [{'name': 'Адресат', 'streak': 182, 'ready': True}]
+    page.emulate_media(reduced_motion='reduce')
+    page.evaluate('loadHomeProfile()')
+    for theme in ('light', 'dark'):
+        page.evaluate('theme => applyTheme(theme)', theme)
+        for width, height in ((680, 680), (780, 680), (1280, 600), (1280, 601)):
+            page.set_viewport_size(dict(width=width, height=height))
+            assert page.evaluate('''() => {
+                const box = s => document.querySelector(s).getBoundingClientRect();
+                const banner = box('.home-next'), card = box('.home-control');
+                return banner.top - card.top <= 2 && banner.bottom <= box('#launch-profile').top
+                    && Math.abs(box('#launch-profile').top - box('#launch-selected').top) < 1
+                    && box('.heart-pulse').height <= banner.height
+                    && box('.home-system-summary').bottom <= innerHeight
+                    && document.documentElement.scrollWidth <= innerWidth;
+            }'''), (theme, width, height)
 
 
 def test_layout_with_long_worker_name_and_small_window(panel):

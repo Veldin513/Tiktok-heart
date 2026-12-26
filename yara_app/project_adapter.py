@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -95,6 +96,9 @@ class ProjectAdapter(ProfileManagement, ChromeStorage, RuntimeProcesses, RunOver
         self.telegram_config_path = self.control_dir / TELEGRAM_CONFIG_NAME
         self.telegram_lock_path = self.control_dir / TELEGRAM_LOCK_NAME
         self.common_logs_dir = self.base_dir / COMMON_LOGS_DIR_NAME
+        self.launcher_log_path = self.common_logs_dir / LAUNCHER_LOG_NAME
+        self.telegram_log_path = self.common_logs_dir / TELEGRAM_LOG_NAME
+        self.app_shell_perf_log_path = self.common_logs_dir / APP_SHELL_PERF_LOG_NAME
         self.windows_scripts_dir = self.base_dir / "scripts" / "windows"
         self.worker_schedule_register_script_path = self._helper_script_path("register_worker_schedule.ps1")
         self.worker_schedule_unregister_script_path = self._helper_script_path("unregister_worker_schedule.ps1")
@@ -184,32 +188,41 @@ class ProjectAdapter(ProfileManagement, ChromeStorage, RuntimeProcesses, RunOver
         profile_key = str(profile_name or self._read_active_profile_name_quick() or "default")
         from yara_app.paths import profile_directory
         path = profile_directory(self.base_dir, profile_key) / 'logs'
-        path.mkdir(parents=True, exist_ok=True)
+        if not path.is_dir():
+            path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def _refresh_runtime_paths(self, profile_name: str | None = None) -> None:
-        profile_key = str(profile_name or self._read_active_profile_name_quick() or "default")
-        self.active_profile_logs_dir = self._profile_logs_dir(profile_key)
-        self.log_path = self.active_profile_logs_dir / LOG_NAME
-        self.worker_stdout_path = self.active_profile_logs_dir / WORKER_STDOUT_NAME
-        self.launcher_log_path = self.common_logs_dir / LAUNCHER_LOG_NAME
-        self.telegram_log_path = self.common_logs_dir / TELEGRAM_LOG_NAME
-        self.app_shell_perf_log_path = self.common_logs_dir / APP_SHELL_PERF_LOG_NAME
+    def _refresh_runtime_paths(self, profile_name: str | None = None) -> Path:
+        directory = self._profile_logs_dir(profile_name)
+        self.active_profile_logs_dir = directory
+        self.log_path = directory / LOG_NAME
+        self.worker_stdout_path = directory / WORKER_STDOUT_NAME
+        return directory
 
-    def _append_file_contents(self, src: Path, dst: Path) -> None:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        payload = src.read_text(encoding="utf-8", errors="replace")
-        if not payload:
-            with suppress(Exception):
-                src.unlink()
+    @staticmethod
+    def _merge_legacy_log(src: Path, dst: Path) -> None:
+        # Claim before copying. A locked source stays untouched. A failed
+        # cleanup leaves an archive outside the next migration's input paths.
+        archive = dst.with_name(dst.name + '.legacy')
+        if not missing_file(archive):
             return
-        prefix = ""
-        if dst.exists() and dst.stat().st_size > 0:
-            prefix = "\n"
-        with dst.open("a", encoding="utf-8") as handle:
-            handle.write(prefix + payload)
-        with suppress(Exception):
-            src.unlink()
+        with dst.open('a+b') as out:
+            separator = b''
+            if out.tell():
+                out.seek(-1, os.SEEK_END)
+                if out.read(1) != b'\n':
+                    separator = b'\n'
+            src.rename(archive)
+            try:
+                with archive.open('rb') as old:
+                    out.write(separator)
+                    shutil.copyfileobj(old, out, length=65536)
+                    out.flush()
+            except OSError:
+                if missing_file(src):
+                    archive.rename(src)
+                raise
+        archive.unlink()
 
     def _migrate_legacy_log_files(self) -> None:
         mapping = {
@@ -219,25 +232,26 @@ class ProjectAdapter(ProfileManagement, ChromeStorage, RuntimeProcesses, RunOver
             self.base_dir / TELEGRAM_LOG_NAME: self.telegram_log_path,
         }
         for src, dst in mapping.items():
-            if not src.exists() or src.resolve() == dst.resolve():
+            if not src.exists():
                 continue
-            try:
-                if not dst.exists():
-                    dst.parent.mkdir(parents=True, exist_ok=True)
+            with suppress(OSError, RuntimeError), file_lock(self.control_dir / 'legacy_logs', timeout=0.1):
+                info = src.stat()
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or src == dst
+                        or src.resolve() != src or dst.resolve() != dst):
+                    continue
+                if missing_file(dst):
                     src.replace(dst)
-                elif src.stat().st_size > 0:
-                    self._append_file_contents(src, dst)
-                else:
+                elif not info.st_size:
                     src.unlink()
-            except Exception:
-                continue
+                elif dst.stat().st_nlink == 1:
+                    self._merge_legacy_log(src, dst)
 
     def get_active_profile_logs_dir(self) -> Path:
-        self._refresh_runtime_paths()
-        return self.active_profile_logs_dir
+        return self._refresh_runtime_paths()
 
     def get_common_logs_dir(self) -> Path:
-        self.common_logs_dir.mkdir(parents=True, exist_ok=True)
+        if not self.common_logs_dir.is_dir():
+            self.common_logs_dir.mkdir(parents=True, exist_ok=True)
         return self.common_logs_dir
 
     def _default_state(self, first_profile: str) -> dict[str, Any]:
@@ -343,10 +357,8 @@ class ProjectAdapter(ProfileManagement, ChromeStorage, RuntimeProcesses, RunOver
                 if recovered is not None:
                     self._write_json(self.profiles_path, recovered)
 
-    def ensure_runtime_files(self) -> None:
-        self.control_dir.mkdir(parents=True, exist_ok=True)
-        self.common_logs_dir.mkdir(parents=True, exist_ok=True)
-
+    def ensure_runtime_files(self) -> tuple[dict | list, dict[str, Any]]:
+        """Read each settings file under its lock. Never cache a snapshot across actions."""
         with file_lock(self.profiles_path):
             profiles = self._read_json(self.profiles_path, None)
             if not isinstance(profiles, (dict, list)):
@@ -368,30 +380,41 @@ class ProjectAdapter(ProfileManagement, ChromeStorage, RuntimeProcesses, RunOver
                     merged.update(recovery_defaults(profiles))
                 if merged != state:
                     self._write_json(self.control_state_path, merged)
+                    state = merged
 
         if missing_file(self.message_pool_path):
             with file_lock(self.message_pool_path):
                 if missing_file(self.message_pool_path):
                     atomic_write_text(self.message_pool_path, self.DEFAULT_MESSAGE_POOL)
 
-        self._refresh_runtime_paths()
+        active = str(state["active_profile"]).strip() or first_profile_key(profiles, "default")
+        directory = self._refresh_runtime_paths(active)
+        self.get_common_logs_dir()
         self._migrate_legacy_log_files()
-        for path in self.log_files().values():
+        for path in self._log_files_in(directory).values():
             if not path.exists():
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with suppress(FileExistsError), path.open('x', encoding='utf-8'):
                     pass
+        return profiles, state
 
     def log_files(self, profile_key: str | None = None) -> dict[str, Path]:
         # A manual launch may belong to a different profile. Never switch the
         # adapter's shared runtime paths while another request reads the logs.
         if profile_key is not None and not any(p.key == profile_key for p in self.get_profiles()):
             raise ValueError("Профиль для просмотра журнала не найден.")
-        directory = self._profile_logs_dir(profile_key)
+        return self._log_files_in(self._profile_logs_dir(profile_key))
+
+    def _log_files_in(self, directory: Path) -> dict[str, Path]:
         return {
             "log": directory / LOG_NAME,
             "auth_debug": directory / AUTH_DEBUG_LOG_NAME,
             "worker_stdout": directory / WORKER_STDOUT_NAME,
+            **self.common_log_files(),
+        }
+
+    def common_log_files(self) -> dict[str, Path]:
+        return {
             "launcher_log": self.launcher_log_path,
             "installation": self.common_logs_dir / "install.log",
             "telegram_log": self.telegram_log_path,
@@ -406,35 +429,11 @@ class ProjectAdapter(ProfileManagement, ChromeStorage, RuntimeProcesses, RunOver
     def worker_phase_summary(self, profile_key: str | None = None) -> dict[str, Any]:
         return self.performance_reports.worker_phase_summary(profile_key)
 
-    def performance_summary(self, profile_key: str | None = None) -> dict[str, Any]:
-        return self.performance_reports.summary(profile_key)
-
-    def telegram_bot_ready(self) -> tuple[bool, str]:
-        if not self.telegram_config_path.exists():
-            return False, f"Не найден config Telegram: {self.telegram_config_path}"
-        config = self._read_json(self.telegram_config_path, None)
-        if not isinstance(config, dict):
-            return False, f"Некорректный JSON конфига Telegram: {self.telegram_config_path}"
-        token = str(config.get("token") or "").strip()
-        if not token or token == "PUT_YOUR_TELEGRAM_BOT_TOKEN_HERE":
-            return False, "Не заполнен token в control/telegram_bot_v2.json"
-        from yara_app.telegram_setup import parse_chat_ids
-        try:
-            if not parse_chat_ids(config.get('allowed_chat_ids', [])):
-                return False, 'Не указан ни один разрешённый Telegram ID'
-        except ValueError as exc:
-            return False, str(exc)
-        return True, "ok"
+    def performance_summary(self, profile_key: str | None = None, *, history=None) -> dict[str, Any]:
+        return self.performance_reports.summary(profile_key, history=history)
 
     def get_control_state(self) -> dict[str, Any]:
-        self.ensure_runtime_files()
-        state = self._read_json(self.control_state_path, None)
-        if not isinstance(state, dict):
-            raise ValueError('Не удалось прочитать настройки запуска. Проверьте доступ к файлу.')
-        first_profile = state.get("active_profile") or first_profile_key(self._read_json(self.profiles_path, {}), "default")
-        for key, value in self._default_state(first_profile).items():
-            state.setdefault(key, value)
-        return state
+        return self.ensure_runtime_files()[1]
 
     def update_control_state(self, patch: dict[str, Any]) -> dict[str, Any]:
         self.ensure_runtime_files()
@@ -442,6 +441,10 @@ class ProjectAdapter(ProfileManagement, ChromeStorage, RuntimeProcesses, RunOver
             state = self._read_json(self.control_state_path, None)
             if not isinstance(state, dict):
                 raise ValueError('Не удалось прочитать состояние; изменения не записаны.')
+            clearing_recovery = patch.get('paused') is False and 'settings_recovered_at' in state
+            if not clearing_recovery and all(
+                    k in state and type(state[k]) is type(v) and state[k] == v for k, v in patch.items()):
+                return state
             # Даже после возврата к прежнему профилю старый таймер уже не актуален.
             if 'active_profile' in patch and patch['active_profile'] != state.get('active_profile'):
                 state['schedule_cancelled_at'] = time.time_ns()
@@ -964,8 +967,8 @@ class ProjectAdapter(ProfileManagement, ChromeStorage, RuntimeProcesses, RunOver
             return None
         return None
 
-    def get_profile_worker_status(self, profile_key: str) -> WorkerStatus:
-        status = self.get_worker_status()
+    def get_profile_worker_status(self, profile_key: str, *, state=None) -> WorkerStatus:
+        status = self.get_worker_status() if state is None else self.worker_status_from_state(state)
         return status if self._running_worker_profile(status) == profile_key else WorkerStatus(running=False, pid=None)
 
     def start_profile_worker(self, profile_key: str, *, ignore_cooldown: bool = False, requester_id: int | None = None) -> WorkerStatus:
@@ -1222,8 +1225,7 @@ class ProjectAdapter(ProfileManagement, ChromeStorage, RuntimeProcesses, RunOver
         """Return the compact runtime summary for legacy callers."""
         worker = self.get_worker_status()
         telegram = self.get_telegram_bot_status()
-        profiles = self.get_profiles()
-        state = self.get_control_state()
+        profiles, _, state = self._profile_snapshot()
         message_stats = self.active_message_stats(profiles, state)
         active_profile = state.get("active_profile") or "—"
         worker_line = "🟢 running" if worker.running else "🔴 stopped"

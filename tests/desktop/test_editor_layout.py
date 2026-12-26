@@ -54,12 +54,14 @@ def test_recipient_filter_keeps_rows_and_unsaved_streaks(editor_page):
 
 def test_profile_forms_follow_their_own_list(editor_page):
     page, diag = editor_page
+    page.emulate_media(reduced_motion='reduce')
     profiles = diag['profiles']['items']
     profiles.append(dict(key='third', label='Третий', enabled=True))
     diag['profiles']['total'] = len(profiles)
     targets = [dict(name=f'Имя {i}', url=f'@demo{i}', state=dict(streak_count=i, ready=True)) for i in range(5)]
     profiles[0].update(targets=targets[:1], target_count=1)
     profiles[1].update(targets=targets, target_count=len(targets))
+    diag['profile_login_confirmed'] = {'alpha': True, 'beta': True}
     page.evaluate('refresh({full:true})')
     page.click('[data-view=profiles]')
 
@@ -72,7 +74,17 @@ def test_profile_forms_follow_their_own_list(editor_page):
             assert 4 <= gap <= 20, (selector, gap)
 
     check_gap()
+    first_top = page.locator('#profiles-list').bounding_box()['y']
+    assert abs(page.locator('#targets-list').bounding_box()['y'] - first_top) <= 4
     page.click('[data-profile-select=beta]')
+    assert page.locator('#profiles-list').bounding_box()['y'] == first_top
+    for width in (800, 1080, 1280):
+        page.set_viewport_size(dict(width=width, height=820))
+        search_top = page.locator('#profile-search').bounding_box()['y']
+        assert abs(page.locator('#target-search').bounding_box()['y'] - search_top) < 2
+        controls = page.locator('#add-target-form :is(.input, .btn)').evaluate_all(
+            'items => items.map(el => el.getBoundingClientRect().top)')
+        assert max(controls) - min(controls) < 2
     page.fill('#profile-search', 'beta')
     check_gap()
     page.fill('#profile-search', '')
@@ -210,6 +222,64 @@ def test_cleaning_messages_retains_repeated_comments(editor_page):
     page.fill('#message-editor', '\ufeff# group\nFirst\nFirst\n\n# group\nSecond')
     page.click('#message-normalize')
     assert page.input_value('#message-editor') == '# group\nFirst\n# group\nSecond'
+
+
+def test_cleaning_shared_messages_does_not_create_a_trailing_newline_edit(editor_page):
+    page, _ = editor_page
+    content = 'One\nTwo\n'
+    page.route('**/api/message-pool?*', lambda route: route.fulfill(json={
+        'ok': True, 'data': {'text': content, 'revision': 'one'}}))
+    page.click('[data-view="messages"]')
+    page.locator('#message-editor:enabled').wait_for()
+    for text in [content, 'One\nTwo\nOne\n\n']:
+        page.fill('#message-editor', text)
+        page.click('#message-normalize')
+        assert page.input_value('#message-editor') == content
+        assert page.is_disabled('#message-save')
+    page.select_option('#message-scope', 'beta')
+    assert page.is_hidden('#confirm-dialog')
+
+
+def test_shared_editor_resizes_only_after_saving_new_pool(window):
+    page, _, _ = window
+    page.emulate_media(reduced_motion='reduce')
+    page.click('[data-view="messages"]')
+    editor = page.locator('#message-editor:enabled')
+    height = editor.bounding_box()['height']
+    editor.fill('\n'.join(f'Line {i}' for i in range(16)))
+    assert editor.bounding_box()['height'] == height
+    page.click('#message-save')
+    page.wait_for_function('state.messageRevision === "saved"')
+    assert editor.bounding_box()['height'] > height
+    editor.fill('Short')
+    page.click('#message-save')
+    page.wait_for_function('!state.messageDirty')
+    assert editor.bounding_box()['height'] == height
+
+
+def test_verified_message_save_refreshes_cancelled_queue_without_reposting(window):
+    page, _, diag = window
+    diag['worker_queue']['waiting'] = [{'profile': 'beta', 'position': 1}]
+    page.evaluate('state.autoRefresh = false; refresh({full:true})')
+    page.click('[data-view="messages"]')
+    page.select_option('#message-scope', 'beta')
+    page.fill('#message-editor', 'Saved')
+    writes = []
+
+    def interrupted(route):
+        if route.request.method == 'POST':
+            writes.append(route.request.post_data_json)
+            diag['worker_queue']['waiting'] = []
+            return route.abort('connectionreset')
+        route.fulfill(json={'ok': True, 'data': {'text': 'Saved', 'revision': 'applied',
+                      'profile_key': 'beta', 'source': 'personal'}})
+
+    page.route('**/api/profile-messages**', interrupted)
+    page.click('#message-save')
+    page.click('#message-compare')
+    page.wait_for_function('state.messageRevision === "applied" && !state.refreshInFlight')
+    assert len(writes) == 1
+    assert page.locator('#worker-queue-list .worker-queue-row').count() == 0
 
 
 def test_draft_stats_match_saved_stats_and_stay_with_editor(editor_page):

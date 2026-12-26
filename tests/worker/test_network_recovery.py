@@ -573,6 +573,8 @@ def test_one_attempt_agrees_across_worker_desktop_history_and_report(offline, mo
     else:
         assert not messages
     if case.endswith('_write_failed'):
+        saved, = (event for event in adapter.get_run_history('alpha') if event.get('phase') == 'target_save_state')
+        assert saved['ok'] is False
         warning = home['outcome']['warning']
         assert home['outcome']['kind'] == 'warn'
         assert warning in diagnostic['details'] and message.count(warning) == 1
@@ -622,6 +624,8 @@ def test_stop_during_network_retry_keeps_stop_reason_and_never_opens_browser(off
     run = adapter.get_current_run_snapshot('alpha')
     row, = profile_activity(adapter, 'alpha')['runs']
     assert run['reason'] == 'stop_requested' and row['outcome']['code'] == 'stopped'
+    network, = (event for event in adapter.get_run_history('alpha') if event.get('phase') == 'internet_check')
+    assert network['ok'] is False
     assert 'остановлена' in messages[0] and 'соединения' not in messages[0]
 
 

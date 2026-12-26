@@ -12,7 +12,7 @@ from yara_app.log_events import classify_log_line, display_worker_line
 
 
 def _read(path, **filters):
-    adapter = SimpleNamespace(log_files=lambda _: {path.stem: path})
+    adapter = SimpleNamespace(common_log_files=lambda: {path.stem: path})
     params = {'name': [path.stem], 'include_filters': ['1']}
     return read_journal(adapter, {**params, **{k: [v] for k, v in filters.items()}}, 100)
 
@@ -57,6 +57,13 @@ def test_technical_start_does_not_count_profile_as_result():
     line = '20.12.2026 10:00:00 [INFO] [lifecycle] worker_start profile=error pid=123 run=abcdef01'
     assert classify_log_line(line) == classify_log_line(display_worker_line(line)) == 'info'
     assert classify_log_line(line + ' error: stopped') == 'error'
+
+
+@pytest.mark.parametrize('name', ['error', 'fatal', 'success', 'warning', 'Ошибка'])
+def test_technical_recipient_does_not_change_phase_severity(name):
+    line = f'20.12.2026 10:00:00 [INFO] [phase:target_open_chat] finish 9ms ok=True target={name} run=abcdef01'
+    assert classify_log_line(line) == classify_log_line(display_worker_line(line)) == 'info'
+    assert classify_log_line(display_worker_line(line.replace('ok=True', 'ok=False'))) == 'warning'
 
 
 def test_archived_queue_warning_matches_feed_and_diagnostics(tmp_path):

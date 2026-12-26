@@ -48,7 +48,7 @@ const journal = (() => {
   }
 
   async function watch(request, data) {
-    if (!state.autoRefresh || document.hidden) return;
+    if (!data.revision || !state.autoRefresh || document.hidden || eventViewPaused()) return;
     const controller = new AbortController();
     subscription = controller;
     const params = new URLSearchParams({name: data.name, revision: data.revision});
@@ -94,7 +94,7 @@ const journal = (() => {
     const title = run ? activity.runLabel(run) : entry.message;
     const status = run ? activity.resultKind(run) : ({error: "bad", success: "ok", warning: "warn"})[entry.kind] || "info";
     const details = run ? [run.reason, ...(run.targets || []).flatMap(t => [t.name, t.label]),
-      ...(run.steps || []).map(s => s.label)] : [];
+      ...(run.steps || []).map(activity.stepText)] : [];
     const search = [profile, source, title, ...details].join(" ").toLowerCase();
     return {entry, profile, source, title, status, search, details};
   }
@@ -110,7 +110,7 @@ const journal = (() => {
       '" aria-hidden="true"></span><span class="feed-text"><small>' + escapeHtml(meta) + '</small>' +
       '<span class="feed-title">' +
       escapeHtml(title) + '</span>' + (note ? '<small>' + escapeHtml(note) + '</small>' : '') + '</span>';
-    if (!run) return '<div class="feed-row">' + body + '</div>';
+    if (!run) return '<div class="feed-row" data-at="' + escapeHtml(entry.at || "") + '">' + body + '</div>';
     const id = run.run_id && JSON.stringify([entry.profile_key, run.run_id]);
     return activity.runDetails(run, body, id);
   }
@@ -151,30 +151,42 @@ const journal = (() => {
     renderRows($("#feed-list"), html, query);
   }
 
+  function readingRow(list, focused) {
+    if (!window.scrollY) return;
+    if (focused) {
+      const top = focused.getBoundingClientRect().top;
+      if (top >= 0 && top < innerHeight) return focused;
+    }
+    // Wheel scrolling leaves focus elsewhere. Follow the row at the centre, not the first new item.
+    const box = list.getBoundingClientRect();
+    if (box.top >= 0) return;
+    const row = document.elementFromPoint(box.left + box.width / 2, innerHeight / 2)?.closest(".run-entry, .feed-row");
+    if (list.contains(row)) return row;
+  }
+
   function renderRows(list, html, query = "") {
-    let anchor, top;
+    let anchor, top, focus;
     if (list._markup !== html) {
       const opened = new Set([...list.querySelectorAll("details[open]")].map(el => el.dataset.run).filter(Boolean));
-      const focused = list.contains(document.activeElement) && document.activeElement.closest("details")?.dataset.run;
-      if (focused && window.scrollY) top = document.activeElement.getBoundingClientRect().top;
+      const focused = list.contains(document.activeElement) && document.activeElement.closest("details");
+      const reading = html && query === list._query && readingRow(list, focused);
+      if (reading) top = reading.getBoundingClientRect().top;
       updateMarkup(list, html);
-      for (const record of list.querySelectorAll("details")) {
+      for (const record of list.children) {
         if (opened.has(record.dataset.run)) record.open = true;
-        if (focused && focused === record.dataset.run) anchor = record.querySelector("summary");
+        if (focused && record.dataset.run && focused.dataset.run === record.dataset.run) focus = record.querySelector("summary");
+        if (reading && (record.dataset.run ? record.dataset.run === reading.dataset.run :
+          record.dataset.at && record.dataset.at === reading.dataset.at && record.textContent === reading.textContent)) anchor = record;
       }
       list._query = "";
     }
     if (query !== list._query) {
-      const fields = list.id === "run-list" ? "summary small, .run-target strong" :
-        ".feed-text > *, .run-body p, .run-target > *, .run-steps li > span:first-of-type";
-      highlightMatches(list.querySelectorAll(fields), query);
+      const fields = list.id === "run-list" ? "summary small, .run-target strong" : ".feed-text > *, .run-body p, .run-target > *";
+      highlightMatches(list.querySelectorAll(fields + ", .run-steps li > span:first-of-type"), query);
       list._query = query;
     }
-    if (anchor) {
-      anchor.focus({preventScroll: true});
-      // Newer entries and search highlights can move the row being read.
-      if (top >= 0 && top < innerHeight) window.scrollBy({top: anchor.getBoundingClientRect().top - top, behavior: "instant"});
-    }
+    focus?.focus({preventScroll: true});
+    if (anchor) window.scrollBy({top: anchor.getBoundingClientRect().top - top, behavior: "instant"});
   }
 
   function clear() {
@@ -190,15 +202,15 @@ const journal = (() => {
     // selected on the Runs or Events tab, even for identical run IDs.
     const key = select.value && (state.logProfile || select.value);
     const signature = profileOptionsSignature(profiles);
-    if (select.dataset.options !== signature || select.value !== key) {
+    const changed = select.dataset.options !== signature || select.value !== key;
+    if (changed) {
       names = distinctProfileNames(profiles);
       select.replaceChildren(new Option("Все профили", ""), ...profileOptions(profiles, names));
       if (key && !names.has(key)) select.add(new Option("Профиль недоступен", key));
       select.value = key;
       select.dataset.options = signature;
-      clear();
     }
-    if (page?.key !== key) {
+    if (changed || page?.key !== key) {
       clearIssue();
       clear();
       render();
@@ -252,7 +264,6 @@ const journal = (() => {
         }
       }
     };
-    $("#tab-feed").onclick = () => { activity.selectTab(false, true); loadLogs(); };
     $("#feed-filter").onchange = render;
     $("#feed-search").oninput = render;
     $("#feed-profile").onchange = event => {
@@ -262,7 +273,9 @@ const journal = (() => {
     $("#feed-reset").onclick = () => {
       for (const selector of ["#feed-profile", "#feed-filter", "#feed-search"]) $(selector).value = "";
       $("#feed-search").focus({preventScroll: true});
-      loadLogs();
+      // Текст и тип события фильтруются локально. Только смена профиля требует новой ленты.
+      if (page?.key === "") render();
+      else loadLogs();
     };
   }
   return {bind, loadFeed, watch, stopWatch, clearIssue, readSucceeded, readFailed, emptyState, noMatches, renderRows};

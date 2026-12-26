@@ -151,3 +151,80 @@ def test_new_runs_keep_open_row_in_place(desktop, tab):
     page.evaluate('loadLogs()')
     focused = page.locator('#view-logs details[open] summary:focus')
     assert abs(focused.bounding_box()['y'] - top) < 2
+
+
+def test_reset_global_feed_works_offline_without_rereading_or_exposing_other_profiles(desktop):
+    page = desktop
+    reads = []
+
+    def serve(route):
+        reads.append(route.request.url)
+        if len(reads) == 1:
+            route.fulfill(json={'ok': True, 'data': {'entries': [
+                {'message': 'Тест', 'kind': 'success'}, {'message': 'Ошибка', 'kind': 'error'}]}})
+        elif 'profile_key=alpha' in reads[-1]:
+            route.fulfill(json={'ok': True, 'data': {'entries': [{'profile_key': 'alpha', 'message': 'Профиль'}]}})
+        else:
+            route.abort('connectionreset')
+
+    page.route('**/api/journal-feed?*', serve)
+    page.evaluate('activateView("logs")')
+    titles = page.locator('#feed-list .feed-title')
+    titles.first.wait_for()
+    page.select_option('#feed-filter', 'problem')
+    page.fill('#feed-search', 'ошибка')
+    page.evaluate('loadLogs()')
+    assert titles.all_text_contents() == ['Ошибка'] and page.is_visible('#log-live')
+    page.click('#feed-reset')
+    assert titles.all_text_contents() == ['Тест', 'Ошибка']
+    assert len(reads) == 2 and page.is_visible('#log-live') and page.is_hidden('#feed-reset')
+    page.select_option('#feed-profile', 'alpha')
+    page.locator('#feed-list').get_by_text('Профиль', exact=True).wait_for()
+    page.click('#feed-reset')
+    page.locator('#feed-list').get_by_text('Не удалось открыть ленту').wait_for()
+    assert not titles.count() and len(reads) == 4 and 'profile_key=alpha' not in reads[-1]
+
+
+def test_search_includes_recipient_of_interrupted_step_without_result(desktop):
+    page = desktop
+    step = {'label': 'Открываем чат', 'target': 'Тестовый адресат', 'interrupted': True}
+    run = {'run_id': 'example', 'at': 1794000000, 'targets': [], 'steps': [step, step],
+           'outcome': {'code': 'failed', 'kind': 'bad', 'label': 'Сбой'}}
+    page.route('**/api/run-activity?*', lambda r: r.fulfill(json={'ok': True, 'data': {
+        'profile_key': 'alpha', 'runs': [run]}}))
+    page.route('**/api/journal-feed?*', lambda r: r.fulfill(json={'ok': True, 'data': {
+        'entries': [{'profile_key': 'alpha', 'at': run['at'], 'run': run}]}}))
+    page.set_viewport_size({'width': 380, 'height': 720})
+    page.evaluate('activateView("logs")')
+    page.locator('#feed-list summary').wait_for()
+    for query in ('тестовый адресат', 'этап прерван'):
+        page.fill('#feed-search', query)
+        assert page.locator('#feed-list summary mark').all_text_contents() == [
+            'Тестовый адресат' if query.startswith('тест') else query]
+    page.click('#tab-runs')
+    page.locator('#run-list summary').wait_for()
+    page.fill('#runs-target', 'тестовый адресат')
+    assert page.locator('#run-list summary mark').all_text_contents() == ['Тестовый адресат']
+    page.click('#run-list summary')
+    assert page.locator('#run-list .run-steps mark').count() == 2
+    assert page.locator('#run-list .run-target').count() == 0
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+
+@pytest.mark.parametrize('tab', ['feed', 'runs'])
+def test_scroll_without_focus_keeps_visible_record_on_refresh(desktop, tab):
+    page = desktop
+    rows = [{'run_id': str(i), 'at': 1794000000 - i, 'message': f'Запись {i}',
+             'outcome': {'code': 'accepted', 'kind': 'ok', 'label': f'Запись {i}'}} for i in range(50)]
+    page.route('**/api/run-activity?*', lambda r: r.fulfill(json={'ok': True, 'data': {
+        'profile_key': 'alpha', 'runs': rows}}))
+    page.route('**/api/journal-feed?*', lambda r: r.fulfill(json={'ok': True, 'data': {
+        'entries': [{'at': row['at'], 'message': row['message']} for row in rows]}}))
+    page.evaluate('tab => activateView("logs", tab === "runs" ? "runs" : null)', tab)
+    row = page.get_by_text('Запись 25', exact=True)
+    row.evaluate('el => el.scrollIntoView({block:"center", behavior:"instant"})')
+    top = row.bounding_box()['y']
+    rows[:0] = [dict(rows[0], run_id=f'extra-{i}', at=1794000001 + i) for i in range(5)]
+    page.evaluate('loadLogs()')
+    assert abs(row.bounding_box()['y'] - top) < 2
+    assert not page.locator('#view-logs details :focus').count()

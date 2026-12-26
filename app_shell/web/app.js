@@ -1,7 +1,6 @@
 const state = {
   diagnostics: null,
   autoRefresh: true,
-  autoRefreshIntervalMs: 30000,
   lastRefreshAt: 0,
   connectionNotice: "",
   theme: readPreference("theme"),
@@ -23,6 +22,7 @@ const state = {
   homeReadiness: null,
   homeQueue: null,
   homeDeadlineChecked: null,
+  homeTimer: null,
   pendingProfileActions: new Map(),
   unconfirmedLaunches: new Map(),
   messageScope: "",
@@ -54,6 +54,7 @@ const state = {
   scheduleSaveInFlight: false,
   scheduleDirty: false,
   fullDiagnosticsLoaded: false,
+  recipientRefreshNeeded: false,
   telegramLoaded: false,
   telegramBusy: false,
   telegramRevision: null,
@@ -215,7 +216,7 @@ function formatDuration(seconds) {
   const hours = Math.floor(left / 3600);
   const minutes = Math.floor(left / 60) % 60;
   const secs = left % 60;
-  if (hours > 0) return `${hours} ч ${minutes} мин`;
+  if (hours > 0) return minutes ? `${hours} ч ${minutes} мин` : `${hours} ч`;
   if (minutes > 0) return `${minutes} мин ${secs.toString().padStart(2, "0")} с`;
   return `${secs} с`;
 }
@@ -328,6 +329,7 @@ function applyTheme(theme) {
 function renderDiagnostics(diag) {
   state.diagnostics = diag;
   state.fullDiagnosticsLoaded = true;
+  state.recipientRefreshNeeded = false;
   state.staleRecipients.clear();
   for (const notice of $$("[data-needs-refresh]")) {
     notice.textContent = notice.dataset.needsRefresh;
@@ -363,6 +365,7 @@ async function watchDisplayedWorker(diag) {
     if (state.workerWatch !== watch) return;
     if (result?.changed) {
       watch.exited = true;
+      state.recipientRefreshNeeded = true;
       ++state.homeRequest;
       await refresh({fresh: true, silent: true, waitForResult: true});
       return;
@@ -405,19 +408,25 @@ function renderModeChange() {
   renderMode(diag);
   renderHomeQueue();
   renderProfileRunControls(diag);
-  renderWorkerQueue(diag.worker_queue || {}, Boolean(diag.state?.stop_requested));
+  renderWorkerQueue(diag);
+}
+
+function workerStatus(diag, active, dryRun) {
+  if (diag.state?.stop_requested) return {label: "Останавливаем работу", kind: "warn"};
+  if (active) return {label: dryRun ? "Идёт проверка" : "Идёт отправка", kind: "ok"};
+  if (diag.worker_queue?.error) return {label: "Состояние очереди неизвестно", kind: "warn"};
+  if (queuePaused(diag)) return {label: "Новые запуски на паузе", kind: "warn"};
 }
 
 function renderLiveStatus(diag, rebuildingProfiles = false) {
   updates.showVersion(diag.app?.version ?? state.diagnostics?.app?.version);
   watchDisplayedWorker(diag);
   renderTelegramControls(diag);
-  renderWorkerQueue(diag.worker_queue || {}, Boolean(diag.state?.stop_requested));
+  renderWorkerQueue(diag);
   if (!rebuildingProfiles) {
     renderProfileRunControls(diag);
     renderProfileLoginShortcut(diag);
   }
-  const worker = diag.worker || {};
   const telegram = diag.telegram_bot || {};
   const browser = diag.browser_profile || {};
   const schedule = diag.worker_schedule || {};
@@ -428,12 +437,10 @@ function renderLiveStatus(diag, rebuildingProfiles = false) {
   renderHomeReadinessLabel();
 
   const summary = scheduleSummary(schedule);
-  const waitingForSchedule = summary.kind === "ok";
-  setPill(
-    "#worker-pill",
-    worker.running ? (appState.dry_run ? "Идёт проверка" : "Отправка выполняется") : (waitingForSchedule ? "Ожидаем расписание" : "Отправка не запущена"),
-    worker.running || waitingForSchedule ? "ok" : "info",
-  );
+  const status = workerStatus(diag, Boolean(displayedWorker(diag)), appState.dry_run);
+  if (status) setPill("#worker-pill", status.label, status.kind);
+  else if (summary.kind === "ok") setPill("#worker-pill", "Ожидаем расписание", "ok");
+  else setPill("#worker-pill", "Отправка не запущена", "info");
   setPill(
     "#telegram-pill",
     telegram.issue?.title || (telegram.running ? "Бот включён" : diag.telegram_ready ? "Бот выключен" : "Telegram не настроен"),
@@ -450,7 +457,7 @@ function renderLiveStatus(diag, rebuildingProfiles = false) {
 
   $("#run-state").textContent = [
     `Статус   : ${text(run.status, "idle")}`,
-    `Профиль  : ${text(appState.active_profile)}`,
+    `Профиль  : ${text(run.profile_name || appState.active_profile)}`,
     `Адресат  : ${text(run.current_target)}`,
     `Всего    : ${text(run.total_targets, 0)}`,
     `Принято  : ${text(run.outcome?.confirmed_count, 0)}`,
@@ -804,9 +811,11 @@ function filterProfileList() {
 }
 
 function filterTargetList() {
-  const rows = $("#targets-list").hidden ? [] : $$("#targets-list .target-item");
+  const stale = state.staleRecipients.has(state.selectedProfileKey);
+  const rows = stale ? [] : $$("#targets-list .target-item");
   filterList("target", rows, row => [row.querySelector(".target-name").textContent, row.dataset.profileUrl],
     "Адресаты не найдены. Проверьте имя или @username.");
+  if (stale) setPlainText("#target-search-summary", "Список адресатов устарел. Нажмите «Обновить».");
 }
 
 // Переход из диагностики или с главной не должен вести к скрытой карточке.
@@ -856,6 +865,15 @@ function updateMarkup(node, html) {
   node._markup = html;
 }
 
+function placeRow(list, row, index) {
+  const anchor = list.children[index] || null;
+  if (row === anchor) return;
+  if (list.moveBefore && row.isConnected) return list.moveBefore(row, anchor);
+  const focus = document.activeElement;
+  list.insertBefore(row, anchor);
+  if (row.contains(focus)) focus.focus({preventScroll: true});
+}
+
 function renderProfiles(diag) {
   profileEditor.render(diag.profiles?.archived || []);
   const profiles = (diag.profiles?.items || []).filter(Boolean);
@@ -867,8 +885,6 @@ function renderProfiles(diag) {
     || profiles.find(p => p.active) || profiles[0];
   const key = selectedProfile?.key ?? null;
   state.selectedProfileKey = key;
-  profilesBox.closest(".profile-layout").classList.toggle("has-target-search",
-    profiles.some(profile => profile.targets?.length > 1));
   const previous = $("#add-target-form").dataset.profile;
   if (previous !== key) {
     $("#target-search").value = "";
@@ -941,18 +957,17 @@ function renderProfiles(diag) {
     card.classList.toggle("selected", selected);
     const top = card.querySelector(".profile-top");
     if (top.ariaPressed !== String(selected)) top.ariaPressed = String(selected);
-    const anchor = profilesBox.children[index] || null;
-    if (anchor !== card) {
-      if (profilesBox.moveBefore && card.isConnected) profilesBox.moveBefore(card, anchor);
-      else profilesBox.insertBefore(card, anchor);
-    }
+    placeRow(profilesBox, card, index);
     if (focused && document.activeElement === document.body) top.focus({preventScroll: true});
   }
   filterProfileList();
   renderProfileRunControls(diag, byKey);
   if (previous !== key && state.activeView === "profiles") revealProfileInList();
 
-  const targets = Array.isArray(selectedProfile.targets) ? selectedProfile.targets : [];
+  renderRecipients(targetsBox, key, selectedProfile.targets || []);
+}
+
+function renderRecipients(targetsBox, key, targets) {
   const restored = streakEditors.get(key) || [];
   streakEditors.delete(key);
   targetsBox.hidden = state.staleRecipients.has(key);
@@ -965,62 +980,7 @@ function renderProfiles(diag) {
     return;
   }
 
-  const profileAttr = `data-profile-key="${escapeHtml(key)}"`;
-  const template = document.createElement("template");
-  template.innerHTML = targets.map((target, index) => {
-    const url = escapeHtml(target.url || "");
-    const name = target.name ? escapeHtml(target.name) : url;
-    const handle = url.replace(/^https:\/\/(?:www\.)?tiktok\.com\/(?=@)/i, "");
-    const targetAttrs = `${profileAttr} data-target-name="${name}"`;
-    const info = target.state || {};
-    const {ready, delivery_unconfirmed: unconfirmed, guard_revision: revision} = info;
-    const cooldownLeft = info.cooldown_left_text || `${Number(info.cooldown_left_h || 0).toFixed(1)} ч`;
-    const nextSend = info.next_send_at ? formatShortTime(info.next_send_at) : info.next_send_at_text;
-    const canReview = unconfirmed && info.can_review_delivery && revision;
-    const paused = !ready && !unconfirmed;
-    const reviewAttrs = `data-unconfirmed="true" data-guard-revision="${escapeHtml(revision || "")}" ${targetAttrs}`;
-    const streak = info.streak_count === null ? "" : Number(info.streak_count || 0);
-    const cooldownProgress = Math.max(0, Math.min(100, Number(info.cooldown_progress_percent || 0)));
-    return `
-      <div class="target-item" ${profileAttr} data-profile-url="${url}" role="group" aria-label="${name || "Адресат"}">
-        <div class="target-top">
-          <div>
-            <div class="target-name">${name || "Адресат"}</div>
-            <div class="target-meta">${handle && handle !== name ? `<span title="${url}">${handle}</span>` : ""}
-              ${ready && !unconfirmed ? '<span class="badge ok">без паузы</span>' : ""}
-            </div>
-          </div>
-          <div class="target-links">
-            <button class="btn ghost" data-copy-text="${url || name}" data-copy-label="Ссылка на адресата" title="Скопировать ссылку" aria-label="Скопировать ссылку"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#copy-icon"/></svg></button>
-            <button class="btn ghost" data-remove-target="${index}" ${profileAttr} title="Удалить адресата" aria-label="Удалить адресата"><svg class="section-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3m-9 0 1 14h10l1-14M10 10v6m4-6v6"/></svg></button>
-          </div>
-        </div>
-        ${paused ? `<div class="target-meta">
-          ${info.reviewed_pause ? "<span>Сообщение найдено в чате.</span>" : ""}
-          <strong>Пауза ещё ${escapeHtml(cooldownLeft)}</strong>
-          ${nextSend ? `<span title="${escapeHtml(info.next_send_at_text || nextSend)}">${escapeHtml(nextSend)}</span>` : ""}
-        </div><progress class="target-cooldown" value="${cooldownProgress}" max="100" aria-label="Прошедшая часть паузы"></progress>` : ""}
-        ${unconfirmed ? `<div class="target-review" role="group" aria-label="Проверка отправки">
-          <strong>${canReview ? "Сообщение видно в чате TikTok?" : "Перед новой попыткой проверьте чат TikTok."}</strong>
-          ${canReview ? `<button class="btn secondary" data-target-action="confirm_visible" ${reviewAttrs}>Да, есть в чате</button>` : ""}
-          <button class="btn secondary" data-target-action="reset_cooldown" ${reviewAttrs} ${revision ? "" : "disabled"}>${canReview ? "Нет, разрешить повтор" : "Разрешить новую попытку"}</button>
-        </div>` : ""}
-        ${streak === "" ? '<div class="target-meta">Не удалось прочитать серию. Проверьте доступ к файлу или укажите число дней вручную.</div>' : ""}
-        <div class="target-actions">
-          <label class="streak-editor">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#streak-fire"/></svg>
-            <input class="mini-input" aria-label="Серия в днях" type="number" min="0" max="1000000" step="1" value="${streak}" data-streak-input required />
-            <span aria-hidden="true">дн.</span>
-          </label>
-          <small class="streak-draft" role="status" hidden>Не сохранено</small>
-          <button class="btn secondary" data-target-action="set_streak" ${targetAttrs} aria-label="Сохранить серию">Сохранить<span> серию</span></button>
-          <button class="btn ghost" data-target-action="reset_cooldown" ${targetAttrs} ${!paused || info.reviewed_pause ? 'hidden' : ''}>Сбросить паузу</button>
-        </div>
-      </div>
-    `;
-  }).join("");
-  // The countdown may change while a streak is being typed. Update the status
-  // and reset action in place, keeping the editor only for the same recipient.
+  // Обновляем только изменившиеся данные, оставляя поля ввода и кнопки на месте.
   const editor = document.activeElement.closest("#targets-list [data-streak-input]");
   const bounds = editor?.getBoundingClientRect();
   const viewport = editor && targetsBox.getBoundingClientRect();
@@ -1033,74 +993,88 @@ function renderProfiles(diag) {
     if (!existing.has(id)) existing.set(id, []);
     existing.get(id).push(row);
   }
-  // Snapshot the live collection before moving rows out of the template.
-  Array.from(template.content.children).forEach((item, index) => {
-    const target = targets[index];
-    item.dataset.recipient = recipientId(key, target);
-    const old = existing.get(item.dataset.recipient)?.shift();
-    const atIndex = targetsBox.children[index] || null;
-    if (!old) {
-      targetsBox.insertBefore(item, atIndex);
-      return;
-    }
-    if (old !== atIndex) {
-      if (targetsBox.moveBefore && old.isConnected) targetsBox.moveBefore(old, atIndex);
-      else {
-        const focus = document.activeElement;
-        targetsBox.insertBefore(old, atIndex);
-        if (old.contains(focus)) focus.focus({preventScroll: true});
-      }
-    }
-    const remove = old.querySelector("[data-remove-target]");
+  targets.forEach((target, index) => {
+    const id = recipientId(key, target);
+    const row = existing.get(id)?.shift() || createRecipientRow(key, target, id);
+    placeRow(targetsBox, row, index);
+    const remove = row.querySelector("[data-remove-target]");
     if (remove.dataset.removeTarget !== String(index)) remove.dataset.removeTarget = String(index);
-    // Switching profiles reuses the same snapshot. Only a new read of this
-    // recipient can clear an unanswered save and permit another one.
-    if (pendingStreakReads.get(old) === target) return;
-    const recovered = pendingStreakReads.delete(old);
-    if (recovered || !old.isEqualNode(item)) {
-      const actions = old.querySelector(".target-actions");
-      const field = actions.querySelector("[data-streak-input]");
-      const save = actions.querySelector('[data-target-action="set_streak"]');
-      const saved = item.querySelector("[data-streak-input]").defaultValue;
-      if (field.defaultValue !== saved) {
-        const draft = field.value !== field.defaultValue || save.disabled;
-        field.defaultValue = saved;
-        if (!draft) field.value = saved;
-        showStreakDraft(field, draft);
-      } else if (recovered) showStreakDraft(field);
-      if (recovered) save.disabled = false;
-      const nextActions = item.querySelector(".target-actions");
-      // Обновление остатка паузы не должно сбрасывать индикатор и соседние кнопки.
-      let slot = 0;
-      while (item.firstElementChild !== nextActions) {
-        const next = item.firstElementChild;
-        const current = old.children[slot++];
-        if (current === actions) actions.before(next);
-        else {
-          if (current.matches("progress") && next.matches("progress")) current.value = next.value;
-          if (current.isEqualNode(next)) next.remove();
-          else if (current.matches(".target-top")) {
-            // У того же адресата меняется отметка о паузе, кнопки остаются на месте.
-            current.querySelector(".target-meta").replaceWith(next.querySelector(".target-meta"));
-            next.remove();
-          } else current.replaceWith(next);
-        }
-      }
-      while (old.children[slot] !== actions) old.children[slot].remove();
-      const reset = actions.querySelector('[data-target-action="reset_cooldown"]');
-      const nextReset = nextActions.querySelector('[data-target-action="reset_cooldown"]');
-      if (!reset.isEqualNode(nextReset)) reset.replaceWith(nextReset);
-    }
+    // Только повторное чтение с диска может подтвердить сохранение серии.
+    if (pendingStreakReads.get(row) === target) return;
+    const info = target.state || {};
+    updateRecipientStatus(row, info);
+    updateStreakField(row, info.streak_count);
   });
   while (targetsBox.children.length > targets.length) targetsBox.lastElementChild.remove();
   filterTargetList();
   if (wasVisible && editor.isConnected) editor.scrollIntoView({block: "nearest"});
 }
 
+function createRecipientRow(key, target, id) {
+  const row = $("#recipient-template").content.firstElementChild.cloneNode(true);
+  const url = target.url || "";
+  const name = target.name || url;
+  Object.assign(row.dataset, {recipient: id, profileKey: key, profileUrl: url, targetName: name});
+  row.setAttribute("aria-label", name || "Адресат");
+  row.querySelector(".target-name").textContent = name || "Адресат";
+  row.querySelector("[data-copy-text]").dataset.copyText = url || name;
+  row.querySelector("[data-remove-target]").dataset.profileKey = key;
+  if (url && url !== name) {
+    const handle = row.querySelector(".target-handle");
+    handle.textContent = url.replace(/^https:\/\/(?:www\.)?tiktok\.com\/(?=@)/i, "");
+    handle.title = url;
+    handle.hidden = false;
+  }
+  return row;
+}
+
+function updateRecipientStatus(row, info) {
+  const {ready, delivery_unconfirmed: unconfirmed, guard_revision: revision} = info;
+  const paused = !ready && !unconfirmed;
+  row.querySelector(".target-top .badge").hidden = !ready || Boolean(unconfirmed);
+  row.querySelector('.target-actions [data-target-action="reset_cooldown"]').hidden = !paused || Boolean(info.reviewed_pause);
+  const progress = row.querySelector("progress");
+  progress.hidden = !paused;
+  const status = row.querySelector(".target-status");
+  status.classList.toggle("target-meta", paused);
+  if (paused) {
+    const value = Math.max(0, Math.min(100, Number(info.cooldown_progress_percent || 0)));
+    if (!progress.hasAttribute("value") || progress.value !== value) progress.value = value;
+    const cooldownLeft = info.cooldown_left_text || `${Number(info.cooldown_left_h || 0).toFixed(1)} ч`;
+    const nextSend = info.next_send_at ? formatShortTime(info.next_send_at) : info.next_send_at_text;
+    updateMarkup(status, `
+      ${info.reviewed_pause ? "<span>Сообщение найдено в чате.</span>" : ""}
+      <strong>Пауза ещё ${escapeHtml(cooldownLeft)}</strong>
+      ${nextSend ? `<span title="${escapeHtml(info.next_send_at_text || nextSend)}">${escapeHtml(nextSend)}</span>` : ""}`);
+  } else if (unconfirmed) {
+    const canReview = info.can_review_delivery && revision;
+    const reviewAttrs = `data-unconfirmed="true" data-guard-revision="${escapeHtml(revision || "")}"`;
+    updateMarkup(status, `<div class="target-review" role="group" aria-label="Проверка отправки">
+          <strong>${canReview ? "Сообщение видно в чате TikTok?" : "Перед новой попыткой проверьте чат TikTok."}</strong>
+          ${canReview ? `<button class="btn secondary" data-target-action="confirm_visible" ${reviewAttrs}>Да, есть в чате</button>` : ""}
+          <button class="btn secondary" data-target-action="reset_cooldown" ${reviewAttrs} ${revision ? "" : "disabled"}>${canReview ? "Нет, разрешить повтор" : "Разрешить новую попытку"}</button>
+        </div>`);
+  } else updateMarkup(status, "");
+}
+
+function updateStreakField(row, count) {
+  const recovered = pendingStreakReads.delete(row);
+  const field = row.querySelector("[data-streak-input]");
+  const save = row.querySelector('[data-target-action="set_streak"]');
+  const saved = count === null ? "" : String(Number(count || 0));
+  row.querySelector(".streak-error").hidden = saved !== "";
+  if (field.defaultValue !== saved) {
+    const draft = field.value !== field.defaultValue || save.disabled;
+    field.defaultValue = saved;
+    if (!draft) field.value = saved;
+    showStreakDraft(field, draft);
+  } else if (recovered) showStreakDraft(field);
+  if (recovered) save.disabled = false;
+}
+
 function renderProfileRunControls(diag, profiles = indexBy(diag.profiles?.items, "key")) {
   const queue = diag.worker_queue || {};
   const stopping = Boolean(diag.state?.stop_requested);
-  const paused = Boolean(diag.state?.paused || queue.paused);
   const dryRun = Boolean(diag.state?.dry_run);
   const waitingByProfile = indexBy(queue.waiting, "profile");
   const heldByProfile = indexBy(queue.awaiting_login, "profile");
@@ -1120,41 +1094,32 @@ function renderProfileRunControls(diag, profiles = indexBy(diag.profiles?.items,
     login.classList.toggle("confirmed", confirmed === true);
     login.title = "По последней локальной проверке. Текущее состояние входа можно проверить в разделе «Браузер».";
     const running = queue.current?.profile === key;
-    const count = Number(profile.target_count || profile.targets?.length || 0);
+    const count = profileTargetCount(profile);
     item.querySelector(".profile-schedule").textContent = !profile.active ? "" : scheduled ? "По расписанию" : "Основной";
     const stale = state.staleRecipients.has(key);
     const meta = item.querySelector(".profile-meta");
     meta.textContent = stale ? "Список изменился" : "Адресатов: " + count;
-    let label = "Не запущен";
-    if (queue.error) label = "Нет данных";
-    else if (running) label = stopping ? "Остановка…" : dryRun ? "Проверка" : "Выполняется";
-    else if (job?.access_changed) label = changedAccessLabel;
-    else if (waiting) label = `В очереди · №${waiting.position}`;
-    else if (stale) label = "Обновите данные";
-    else if (!profile.enabled) label = "Отключён";
-    else if (profile.duplicate_targets) label = "Адресаты повторяются";
-    else if (!count) label = "Нет адресата";
-    else if (stopping) label = "Остановка…";
-    else if ((held && !held.can_resume) || confirmed === false) label = "Нужен вход";
-    else if (paused) label = "На паузе";
-    else if (held) label = "Можно продолжить";
-    meta.hidden = label === "Нет адресата";
-    login.hidden = label === "Нужен вход";
+    const reason = profileLaunchBlock(profile, diag);
     const badge = item.querySelector(".profile-run-status");
-    badge.textContent = label;
-    const tone = queue.error ? "bad" : stopping ? "warn" : running ? "ok" : waiting?.access_changed ? "warn" : waiting ? "info"
-      : profile.duplicate_targets || blocked || stale || paused || confirmed === false ? "warn" : held ? "ok" : "";
-    badge.className = `badge profile-run-status ${label === "Не запущен" ? "visually-hidden" : tone}`;
+    const status = (label, tone) => {
+      meta.hidden = label === "Нет адресата";
+      login.hidden = label === "Нужен вход";
+      badge.textContent = label;
+      badge.className = `badge profile-run-status ${tone}`;
+    };
+    if (queue.error) status("Нет данных", "bad");
+    else if (running) status(stopping ? "Остановка…" : dryRun ? "Проверка" : "Выполняется", stopping ? "warn" : "ok");
+    else if (job?.access_changed) status(changedAccessLabel, "warn");
+    else if (waiting) status(`В очереди · №${waiting.position}`, "info");
+    else if (blocked || (!reason && confirmed === false)) status("Нужен вход", "warn");
+    else if (reason) status(reason, "warn");
+    else if (held) status("Можно продолжить", "ok");
+    else status("Не запущен", "visually-hidden");
     const action = running ? "stop" : waiting || blocked ? "cancel_queue" : "start";
     const starting = action === "start";
     const buttonText = starting && state.modeChange ? "Запуск недоступен" : running ? "Остановить"
       : job?.access_changed ? "Отменить заявку" : action === "cancel_queue" ? "Отменить ожидание" : held ? "Продолжить"
       : queue.current || queue.waiting?.length ? "В очередь" : dryRun ? "Запустить проверку" : "Запустить";
-    const reason = queue.error || (stopping ? "Дождитесь окончания остановки"
-      : state.modeChange ? "Обновите режим запуска"
-      : stale ? "Обновите список адресатов"
-      : profile.duplicate_targets ? "Уберите повтор адресата" : !count ? "Добавьте адресата"
-      : paused ? "Снимите общую паузу" : !profile.enabled ? "Включите профиль в его настройках" : "");
     const disabled = starting && Boolean(reason);
     const process = running ? `data-pid="${escapeHtml(queue.current.pid)}" data-started-at="${escapeHtml(queue.current.started_at ?? "")}"` : "";
     const html = `<button class="btn ${starting ? "primary" : "secondary"}" data-profile-action="${action}" data-profile-key="${escapeHtml(key)}" ${process} data-launch-revision="${escapeHtml(profile.launch_revision || "")}" data-cancel-token="${escapeHtml(job?.cancel_token || "")}" title="${escapeHtml(disabled ? reason : buttonText)}" ${disabled ? "disabled" : ""}>${buttonText}</button>`;
@@ -1340,7 +1305,7 @@ function showConnectionFailure(error) {
     const queue = {...state.diagnostics.worker_queue, current: null, error: hint};
     state.diagnostics = {...state.diagnostics, worker: {}, worker_queue: queue};
     watchDisplayedWorker(state.diagnostics);
-    renderWorkerQueue(queue);
+    renderWorkerQueue(state.diagnostics);
     renderProfileRunControls(state.diagnostics);
     setPlainText("#home-queue-status", hint);
     if (!worker?.profile || worker.profile === state.launchProfileKey) clearHomeProfile(hint);
@@ -1430,6 +1395,12 @@ async function refresh(options = {}) {
     document.documentElement.classList.remove("settings-blocked");
     if (useLive) {
       const previous = state.diagnostics;
+      // Обычное обновление может заметить смену процесса раньше уведомления о выходе.
+      const last = displayedWorker(previous);
+      const current = displayedWorker(diag);
+      if (last && (!current || last.pid !== current.pid || last.started_at !== current.started_at)) {
+        state.recipientRefreshNeeded = true;
+      }
       const oldBrowser = previous?.browser_profile || {};
       const newBrowser = diag.browser_profile || {};
       const merged = {
@@ -1445,7 +1416,7 @@ async function refresh(options = {}) {
       }
       const authKeys = ["profile_key", "exists", "local_state_exists", "preferences_exists", "cookies_exists",
         "needs_recovery", "session_import_required", "session_validation", "manual_login_pending", "manual_login_revision"];
-      if (!state.fullDiagnosticsLoaded || authKeys.some(key => JSON.stringify(oldBrowser[key]) !== JSON.stringify(newBrowser[key]))) {
+      if (needsFullDiagnostics() || authKeys.some(key => JSON.stringify(oldBrowser[key]) !== JSON.stringify(newBrowser[key]))) {
         state.refreshQueued = state.refreshQueuedFull = true;
       }
       state.diagnostics = merged;
@@ -1534,7 +1505,12 @@ function setupNotice(element, result) {
 }
 
 function loadFullDiagnostics() {
-  if (!state.fullDiagnosticsLoaded) refresh({full: true}).catch(showError);
+  if (needsFullDiagnostics()) refresh({full: true}).catch(showError);
+}
+
+function needsFullDiagnostics() {
+  // У /api/live нет карточек адресатов. Читаем их один раз, когда они видны.
+  return !state.fullDiagnosticsLoaded || (state.recipientRefreshNeeded && state.activeView === "profiles");
 }
 
 // Учитываем физическую клавишу и введённый символ при смене раскладки.
@@ -1627,7 +1603,7 @@ async function runAction(action) {
   const worker = current ? {pid: current.pid, started_at: current.started_at ?? null} : undefined;
   if (action === "stop_worker") return worker ? performAction({action, worker}) : false;
   if (action === "set_pause") {
-    const paused = !queue.paused;
+    const paused = !queuePaused(diag);
     if (!paused && (state.modeChange || state.unconfirmedLaunches.size)) {
       toast("Сначала проверьте режим и предыдущий запуск.");
       return false;
@@ -1679,7 +1655,7 @@ function controlAfterReconnect(payload, diag) {
   if (!queue || queue.error) return "";
   if (payload.action === "set_pause") {
     if (diag.state?.stop_requested) return "Остановка ещё не завершена.";
-    if (queue.paused === payload.paused) return pauseNotice(queue.paused);
+    if (typeof queue.paused === "boolean" && queuePaused(diag) === payload.paused) return pauseNotice(payload.paused);
   }
   if (payload.action === "stop_worker") {
     const current = displayedWorker(diag);
@@ -1849,6 +1825,7 @@ function activateView(view, logSource = null, shortcut = false) {
   if (previous === "profiles" && view !== previous) {
     for (const effect of $("#targets-list").getAnimations()) effect.cancel();
   }
+  if (previous === "overview" && view !== previous) stopHomeClock();
   state.activeView = view;
   selectSection($(`.nav-item[data-view="${view}"]`));
   $$(".view").forEach((node) => node.classList.toggle("active", node.id === `view-${view}`));
@@ -1922,9 +1899,15 @@ function bindActions() {
   const targetFormEmpty = () => !$("#new-target-name").value && !$("#new-target-url").value;
   const formHasFocus = form => document.activeElement === document.body || form.contains(document.activeElement);
 
-  function markRecipientsStale(key) {
-    state.staleRecipients.add(key);
-    renderProfiles(state.diagnostics);
+  async function changeRecipient(fields) {
+    const result = await postSetup("/api/target-action", fields);
+    const refreshed = await syncSetup();
+    if (!refreshed) {
+      state.staleRecipients.add(fields.profile_key);
+      renderWorkerQueue(state.diagnostics);
+      renderProfiles(state.diagnostics);
+    }
+    return {...result, refreshed};
   }
 
   $("#targets-list").addEventListener("input", event => {
@@ -1941,11 +1924,9 @@ function bindActions() {
     const profileName = distinctProfileNames(state.diagnostics.profiles.items).get(profile.key);
     if (!await confirmAction({title: "Удалить адресата?", message: `Убрать ${target.name} из профиля ${profileName}? История сохранится.`, confirmLabel: "Удалить", danger:true})) return;
     return runButtonTask(button, async () => {
-      const {confirmed, data} = await postSetup("/api/target-action", {
+      const {confirmed, data, refreshed} = await changeRecipient({
         action: "remove", profile_key: profile.key, index, target_name: target.name, profile_url: target.url || null,
       });
-      const refreshed = await syncSetup();
-      if (!refreshed) markRecipientsStale(profile.key);
       if (!confirmed) {
         const updated = findProfile(profile.key);
         const absent = refreshed && Array.isArray(updated?.targets) &&
@@ -2059,11 +2040,9 @@ function bindActions() {
     pendingTargetAdds.add(profileKey);
     button.disabled = true;
     try {
-      const {confirmed} = await postSetup("/api/target-action", {
+      const {confirmed, refreshed} = await changeRecipient({
         action: "add", profile_key: profileKey, target_name: name.trim(), profile_url: url.trim()
       });
-      const refreshed = await syncSetup();
-      if (!refreshed) markRecipientsStale(profileKey);
       if (!confirmed) {
         const profile = findProfile(profileKey);
         const handle = url.trim().replace(/^https:\/\/(www\.)?tiktok\.com\//, "").split(/[/?#]/)[0];
@@ -2220,16 +2199,11 @@ function bindActions() {
   onButtonClick("[data-target-action]", async button => {
     if (button.disabled) return;
     const row = button.closest(".target-item");
-    const data = button.dataset;
-    const profileKey = data.profileKey;
-    const displayedRecipient = () => findProfile(profileKey)?.targets?.find(
-      item => recipientId(profileKey, item) === row.dataset.recipient
-    );
-    let value = 0;
-    button.disabled = true;
-    try {
-      let streakInput, expectedStreak;
-      const profileUrl = row.dataset.profileUrl;
+    const data = {...row.dataset, ...button.dataset};
+    const target = {action: data.targetAction, profile_key: data.profileKey,
+      profile_url: data.profileUrl, target_name: data.targetName};
+    if (target.action === "set_streak") return saveStreak(button, row, target);
+    return runButtonTask(button, async () => {
       const visible = data.targetAction === "confirm_visible";
       if (data.unconfirmed === "true") {
         const confirmed = await confirmAction(visible ? {
@@ -2244,77 +2218,81 @@ function bindActions() {
         });
         if (!confirmed) return;
       }
-      if (data.targetAction === "set_streak") {
-        streakInput = row.querySelector("[data-streak-input]");
-        if (!streakInput?.reportValidity()) return;
-        value = streakInput.valueAsNumber;
-        const saved = streakInput.defaultValue;
-        expectedStreak = saved === "" ? null : Number(saved);
-        if (streakInput.hasAttribute("data-conflict")) {
-          const confirmed = await confirmAction({
-            title: "Серия изменилась",
-            message: (saved ? "Сейчас сохранено " + saved + "." : "Сохранённое число недоступно.") +
-              " Записать " + value + " для «" + data.targetName + "»?",
-            confirmLabel: "Сохранить " + value,
-            danger: false,
-          });
-          if (!confirmed) return;
-          if (!streakInput.isConnected || saved !== streakInput.defaultValue || value !== streakInput.valueAsNumber) {
-            toast("Данные изменились. Проверьте адресата и число дней.");
-            return;
-          }
-        }
-      }
-      const result = await postJson("/api/target-action", {
-        action: data.targetAction,
-        expected_streak: expectedStreak,
-        reviewed_guard: data.unconfirmed === "true" ? data.guardRevision : "",
-        profile_key: data.profileKey,
-        profile_url: profileUrl,
-        target_name: data.targetName,
-        value,
+      const {confirmed, refreshed, data: result} = await changeRecipient({
+        ...target, reviewed_guard: data.guardRevision || "",
       });
-      if (streakInput) {
-        if (result?.value !== value) throw new ConnectionError("Число дней не подтверждено.");
-        streakInput.defaultValue = String(value);
-        showStreakDraft(streakInput, false);
-        const fresh = await syncSetup();
-        const target = displayedRecipient();
-        const current = target?.state?.streak_count;
-        const prefix = state.selectedProfileKey === profileKey ? "" : `Профиль ${profileKey}. `;
-        if (fresh && current !== value) {
-          toast(prefix + (Number.isInteger(current) ? `Серия изменилась. Сейчас в списке: ${current}.`
-            : "Не удалось сверить серию. Проверьте список адресатов."));
-          return;
-        }
-        // Switching profiles reuses the last snapshot even if a refresh failed.
-        if (!fresh && target?.state && current === expectedStreak) target.state.streak_count = value;
-        toast(prefix + `Серия сохранена: ${value}` + (fresh ? "" : ". Обновите список адресатов."), fresh ? "ok" : "warn");
+      if (!confirmed) {
+        toast(refreshed ? "Ответ не получен. Проверьте текущее состояние адресата."
+          : "Нет подтверждения. Обновите список перед повтором.", "warn");
         return;
       }
-      toast(visible ? "Проверка сохранена. Началась пауза" :
-        data.unconfirmed === "true" ? "Новая попытка разрешена" : "Пауза сброшена");
-      await refresh({ full: true });
-    } catch (error) {
-      if (data.targetAction === "set_streak") {
-        // A read already in flight cannot tell us whether this save succeeded.
-        const fresh = await syncSetup();
-        if (error instanceof ConnectionError) {
-          const target = displayedRecipient();
-          if (!fresh && target) {
-            pendingStreakReads.set(row, target);
-            showStreakDraft(row.querySelector("[data-streak-input]"));
-          }
-          toast(fresh && target?.state?.streak_count === value ? `В списке уже сохранена серия: ${value}`
-            : "Нет подтверждения. Обновите список и проверьте серию перед повтором.");
+      const message = visible ? "Проверка сохранена. Началась пауза"
+        : data.unconfirmed === "true" ? "Новая попытка разрешена"
+        : result?.removed === 0 ? "Пауза уже снята" : "Пауза сброшена";
+      toast(refreshed ? message : message + ". Обновите список адресатов.");
+    });
+  });
+
+  async function saveStreak(button, row, fields) {
+    const profileKey = fields.profile_key;
+    const displayedRecipient = () => findProfile(profileKey)?.targets?.find(
+      item => recipientId(profileKey, item) === row.dataset.recipient
+    );
+    const streakInput = row.querySelector("[data-streak-input]");
+    if (!streakInput?.reportValidity()) return;
+    const value = streakInput.valueAsNumber;
+    button.disabled = true;
+    try {
+      const saved = streakInput.defaultValue;
+      const expectedStreak = saved === "" ? null : Number(saved);
+      if (streakInput.hasAttribute("data-conflict")) {
+        const confirmed = await confirmAction({
+          title: "Серия изменилась",
+          message: (saved ? "Сейчас сохранено " + saved + "." : "Сохранённое число недоступно.") +
+            " Записать " + value + " для «" + fields.target_name + "»?",
+          confirmLabel: "Сохранить " + value,
+          danger: false,
+        });
+        if (!confirmed) return;
+        if (!streakInput.isConnected || saved !== streakInput.defaultValue || value !== streakInput.valueAsNumber) {
+          toast("Данные изменились. Проверьте адресата и число дней.");
           return;
         }
+      }
+      const result = await postJson("/api/target-action", {...fields, expected_streak: expectedStreak, value});
+      if (result?.value !== value) throw new ConnectionError("Число дней не подтверждено.");
+      streakInput.defaultValue = String(value);
+      showStreakDraft(streakInput, false);
+      const fresh = await syncSetup();
+      const target = displayedRecipient();
+      const current = target?.state?.streak_count;
+      const prefix = state.selectedProfileKey === profileKey ? "" : `Профиль ${profileKey}. `;
+      if (fresh && current !== value) {
+        toast(prefix + (Number.isInteger(current) ? `Серия изменилась. Сейчас в списке: ${current}.`
+          : "Не удалось сверить серию. Проверьте список адресатов."));
+        return;
+      }
+      // Switching profiles reuses the last snapshot even if a refresh failed.
+      if (!fresh && target?.state && current === expectedStreak) target.state.streak_count = value;
+      toast(prefix + `Серия сохранена: ${value}` + (fresh ? "" : ". Обновите список адресатов."), fresh ? "ok" : "warn");
+    } catch (error) {
+      // A read already in flight cannot tell us whether this save succeeded.
+      const fresh = await syncSetup();
+      if (error instanceof ConnectionError) {
+        const target = displayedRecipient();
+        if (!fresh && target) {
+          pendingStreakReads.set(row, target);
+          showStreakDraft(streakInput);
+        }
+        toast(fresh && target?.state?.streak_count === value ? `В списке уже сохранена серия: ${value}`
+          : "Нет подтверждения. Обновите список и проверьте серию перед повтором.");
+        return;
       }
       showError(error);
     } finally {
-      button.disabled = data.targetAction === "set_streak" && pendingStreakReads.has(row);
+      button.disabled = pendingStreakReads.has(row);
     }
-  });
+  }
 
   $("#verify-launch").addEventListener("click", verifyLaunches);
   $("#refresh-button").addEventListener("click", () => {
@@ -2326,14 +2304,7 @@ function bindActions() {
     const full = state.fullDiagnosticsLoaded || state.activeView === "logs";
     refresh({ full }).catch(showError);
   });
-  $("#refresh-toggle").addEventListener("click", ({currentTarget: toggle}) => {
-    state.autoRefresh = !state.autoRefresh;
-    if (!state.autoRefresh) journal.stopWatch();
-    else if (state.activeView === "logs" && !readingEventHistory()) loadLogs();
-    updateEventMode();
-    toggle.setAttribute("aria-checked", String(state.autoRefresh));
-    toggle.title = state.autoRefresh ? "Автообновление данных каждые 30 секунд" : "Включить автообновление данных";
-  });
+  bindAutoRefresh();
   let themeTimer;
   let themeRows = [];
   function finishThemeChange() {
@@ -2504,16 +2475,32 @@ function bindActions() {
   });
 }
 
-function startAutoRefresh() {
+function bindAutoRefresh() {
+  const interval = 30000;
   const update = () => refresh({silent: true}).catch(showError);
-  const interval = state.autoRefreshIntervalMs;
-  setInterval(() => {
-    if (state.autoRefresh && !document.hidden && Date.now() - state.lastRefreshAt >= interval - 1000) update();
-  }, interval);
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) journal.stopWatch();
-    else if (state.autoRefresh) update();
+  let timer;
+  function syncTimer() {
+    clearInterval(timer);
+    if (!state.autoRefresh || document.hidden) return journal.stopWatch();
+    timer = setInterval(() => {
+      if (!document.hidden && state.autoRefresh && Date.now() - state.lastRefreshAt >= interval - 1000) update();
+    }, interval);
+  }
+  $("#refresh-toggle").addEventListener("click", ({currentTarget: toggle}) => {
+    state.autoRefresh = !state.autoRefresh;
+    syncTimer();
+    if (state.autoRefresh && !document.hidden && state.activeView === "logs" && !readingEventHistory()) loadLogs();
+    updateEventMode();
+    toggle.setAttribute("aria-checked", String(state.autoRefresh));
+    toggle.title = state.autoRefresh ? "Автообновление данных каждые 30 секунд" : "Включить автообновление данных";
   });
+  document.addEventListener("visibilitychange", () => {
+    syncTimer();
+    if (document.hidden) stopHomeClock();
+    else if (state.autoRefresh) update();
+    else if (state.activeView === "overview") renderHomeQueue();
+  });
+  syncTimer();
 }
 
 function bindShortcuts() {
@@ -2595,5 +2582,3 @@ updates.bind();
 bindAppChecks();
 bindShortcuts();
 refresh({ startup: true }).catch(showError);
-startAutoRefresh();
-startQueueClock();

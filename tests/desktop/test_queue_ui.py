@@ -144,6 +144,53 @@ def test_telegram_access_change_replaces_login_or_resume_with_cancellation(queue
     assert page.is_visible('#profile-import-shortcut') == (not confirmed)
 
 
+def test_long_queue_keeps_profiles_reachable_and_preserves_scroll(queue_page):
+    page, diag, queue = queue_page
+    page.set_viewport_size({'width': 980, 'height': 680})
+    for i in range(2, 11):
+        key = f'queued{i}'
+        diag['profiles']['items'].append({'key': key, 'enabled': True, 'target_count': 1})
+        queue['waiting'].append({'profile': key, 'position': i, 'cancel_token': key})
+    page.evaluate('refresh({full:true})')
+    box = page.locator('#worker-queue-list')
+    assert page.locator('#profiles-list').bounding_box()['y'] < 540
+    assert box.evaluate('el => el.scrollHeight > el.clientHeight')
+    last = box.locator('[data-queue-profile="gamma"]')
+    last.focus()
+    position = box.evaluate('el => el.scrollTop')
+    assert position > 0
+    page.evaluate('refresh()')
+    assert last.evaluate('el => el === document.activeElement')
+    assert box.evaluate('el => el.scrollTop') == position
+    queue.update(waiting=[], awaiting_login=[])
+    page.evaluate('refresh()')
+    assert box.evaluate('el => el.scrollHeight === el.clientHeight && el.scrollTop === 0')
+
+
+def test_held_job_has_one_status_across_home_queue_and_card(queue_page):
+    page, diag, queue = queue_page
+    job = queue['awaiting_login'][0]
+    job['can_resume'] = True
+    profile = diag['profiles']['items'][-1]
+    row = page.locator('#worker-queue-list .worker-queue-row').last
+    card = page.locator('#profiles-list .profile-item').last
+    for reason in ('paused', 'disabled', 'empty', 'duplicates', 'messages', 'review', 'ready'):
+        queue['paused'] = reason == 'paused'
+        profile.update(enabled=reason != 'disabled', target_count=0 if reason == 'empty' else 1,
+                       duplicate_targets=reason == 'duplicates', messages_ready=reason != 'messages',
+                       targets=[{'name': 'demo', 'state': {'delivery_unconfirmed': True}}] if reason == 'review' else [])
+        page.evaluate('refresh({full:true})')
+        allowed = reason == 'ready'
+        for selector in ('#home-queue-status', '#worker-queue-status'):
+            status = page.locator(selector).text_content()
+            assert ('Можно продолжить: 1' in status) == allowed, (reason, selector, status)
+            assert ('Приостановлено: 1' in status) != allowed
+        assert ('Можно продолжить' in card.locator('.profile-run-status').text_content()) == allowed
+        for parent in (row, card):
+            assert parent.locator('[data-profile-action="start"]').is_enabled() == allowed
+        assert row.locator('[data-queue-cancel]').is_enabled()
+
+
 def test_live_login_state_and_missing_profile_are_distinct(queue_page):
     page, diag, queue = queue_page
     diag['profile_login_confirmed'] = {'alpha': True, 'beta': False}
@@ -306,6 +353,20 @@ def test_pause_error_and_inactive_profile_show_available_actions(queue_page, com
     assert page.locator('.profile-item').nth(1).locator('.profile-run-status').inner_text() == 'Нет данных'
 
 
+def test_queue_login_checks_that_the_profile_is_still_available(queue_page):
+    page, _, _ = queue_page
+    login = page.locator('#worker-queue-list').get_by_role('button', name='Войти в TikTok')
+    page.evaluate('document.querySelector("#bot-profile option[value=gamma]").remove()')
+    login.click()
+    assert page.evaluate('state.activeView') == 'profiles'
+    assert page.input_value('#bot-profile') == 'alpha'
+    assert 'Профиль недоступен' in page.inner_text('#toast')
+    page.evaluate('refresh({full:true})')
+    login.click()
+    assert page.input_value('#bot-profile') == 'gamma'
+    assert page.evaluate('state.activeView') == 'browser'
+
+
 def test_profile_login_shortcut_does_not_replace_queue_controls_or_change_schedule(queue_page):
     page, diag, queue = queue_page
     diag['profile_login_confirmed'] = {'alpha': False, 'beta': False, 'gamma': False}
@@ -366,6 +427,41 @@ def test_review_buttons_require_confirmation_and_stay_scoped_during_refresh(queu
     assert page.locator('[data-target-action="reset_cooldown"]').is_hidden()
 
 
+@pytest.mark.parametrize('lost', ['response', 'refresh'])
+def test_cooldown_change_reloads_without_replaying_and_hides_stale_actions(queue_page, lost):
+    page, diag, queue = queue_page
+    queue.update(current=None, waiting=[], awaiting_login=[])
+    state = {'cooldown_left_text': '3 ч', 'streak_count': 4}
+    target = {'name': 'Alice', 'url': '@alice', 'state': state}
+    diag['profiles']['items'][0].update(targets=[target], target_count=1)
+    page.evaluate('refresh({full:true})')
+    page.fill('[data-streak-input]', '9')
+    actions = []
+
+    def reset(route):
+        actions.append(route.request.post_data_json['action'])
+        state['ready'] = True
+        if lost == 'response':
+            return route.abort('connectionreset')
+        route.fulfill(json={'ok': True, 'data': {'removed': 1}})
+
+    page.route('**/api/target-action', reset)
+    if lost == 'refresh':
+        page.route('**/api/diagnostics*', lambda route: route.abort('connectionreset'), times=1)
+    page.click('[data-target-action="reset_cooldown"]')
+    if lost == 'refresh':
+        expect(page.locator('#targets-list')).to_be_hidden(timeout=1500)
+        expect(page.locator('#target-search-summary')).to_contain_text('Обновить')
+        page.click('[data-profile-select="beta"]')
+        expect(page.locator('#targets-list')).to_be_visible()
+        page.click('[data-profile-select="alpha"]')
+        expect(page.locator('#targets-list')).to_be_hidden()
+        page.click('#refresh-button')
+    expect(page.locator('.target-top .badge')).to_be_visible(timeout=2000)
+    expect(page.locator('[data-streak-input]')).to_have_value('9')
+    assert actions == ['reset_cooldown']
+
+
 def test_unconfirmed_mode_blocks_resume_but_keeps_cancellation(queue_page):
     page, diag, queue = queue_page
     queue.update(paused=True)
@@ -376,6 +472,8 @@ def test_unconfirmed_mode_blocks_resume_but_keeps_cancellation(queue_page):
     assert page.locator('#worker-queue-list').get_by_role('button', name='Продолжить', exact=True).is_disabled()
     assert page.locator('#worker-queue-list').get_by_role('button', name='Отменить', exact=True).first.is_enabled()
     assert page.locator('#worker-queue-clear').is_visible()
+    assert 'Можно продолжить' not in page.locator('#home-queue-status').text_content()
+    assert 'Можно продолжить' not in page.locator('#profiles-list').inner_text()
     diag['state']['dry_run'] = True
     page.evaluate('refresh({full:true})')
     assert page.locator('#worker-queue-pause').is_visible()

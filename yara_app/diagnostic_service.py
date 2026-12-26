@@ -6,16 +6,16 @@ import secrets
 import sys
 import time
 
+from yara_app.desktop_diagnostics import read_log_tail, summarize_log
 from yara_app.fileio import atomic_write_text, file_lock, read_json, read_text
 from yara_app.journal_writer import LOG_NAME, WORKER_STDOUT_NAME
-from yara_app.log_events import classify_log_line, diagnostic_worker_lines, visible_worker_lines
+from yara_app.log_events import diagnostic_worker_lines, visible_worker_lines
 from yara_app.profile_settings import RECOVERY_NOTICE, effective_messages, messages_revision, profile_record
 from yara_app.redaction import redact_value
 from yara_app.run_activity import display_run
 from yara_app.run_results import PREVIOUS_UNCONFIRMED, RUN_UNREADABLE, SAVE_WARNINGS
 from yara_app.scheduler import schedule_enabled
 from yara_app.telegram_errors import polling_issue
-from yara_app.ttbot.models import parse_cooldown_hours
 from yara_app.worker_queue import LONG_RUN_SECONDS, QueueAccessChanged, targets_fingerprint
 
 
@@ -100,12 +100,16 @@ def _notification_details(report):
     return ' '.join(parts)
 
 
+def _valid_checks(items):
+    return isinstance(items, list) and all(isinstance(item, dict) for item in items)
+
+
 def _self_test_result(probe, profile_key):
     """Keep process failures separate from incidental warnings in the window."""
     code = probe.get('exit_code')
     child = probe.get('report') or {}
     checks = child.get('checks') or []
-    if not isinstance(checks, list) or not all(isinstance(item, dict) for item in checks):
+    if not _valid_checks(checks):
         raise ValueError('Некорректный отчёт самотеста.')
     result = {'ok': False, 'exit_code': code, 'checks': checks}
     if child.get('profile_key') and child['profile_key'] != profile_key:
@@ -237,7 +241,8 @@ class DiagnosticService:
 
             def recipients():
                 if not profile.enabled:
-                    return result('warning', 'Профиль выключен', 'Включите профиль, если хотите отправлять с него.', True)
+                    return {**result('warning', 'Профиль выключен', 'Включите профиль в его карточке.', True),
+                            'reason': 'profile_disabled'}
                 if profile.raw.get('duplicate_targets'):
                     return result('error', 'Адресаты повторяются',
                                   'Проверьте имена и ссылки. Уберите повтор перед запуском.', True)
@@ -284,10 +289,7 @@ class DiagnosticService:
             check('login', 'Вход в TikTok', 'browser', login, essential=True)
 
             def timing():
-                cooldown = parse_cooldown_hours(context['state'].get('cooldown_hours'))
-                targets = [adapter.get_target_state(str(t.get('name') or t.get('url') or ''), key,
-                           cooldown_hours=cooldown)
-                           for t in profile.raw.get('targets') or []]
+                targets = [row['state'] for row in adapter._target_rows(profile, context['state'])]
                 if any(t.get('delivery_unconfirmed') for t in targets):
                     return result('warning', 'Предыдущая отправка требует проверки',
                                   'Проверьте чат TikTok и данные адресата перед повторным запуском.', True)
@@ -342,7 +344,7 @@ class DiagnosticService:
                 return {**result('warning', 'Включена общая пауза', 'Снимите паузу в разделе «Профили и очередь», когда будете готовы.', True),
                         'action': 'profiles'}
             if state.get('dry_run'):
-                return {**result('info', 'Режим проверки', 'Сообщения не отправляются. Режим можно изменить в верхней панели расширенного режима.', True),
+                return {**result('info', 'Режим проверки', 'Сообщения не отправляются. Режим можно изменить на верхней панели между запусками.', True),
                         'action': 'mode'}
             return result('ok', 'Обычный режим', 'Общая пауза выключена.')
 
@@ -376,6 +378,14 @@ class DiagnosticService:
                                       + '. Отмените старую заявку в очереди и при необходимости создайте новую.', True)
                 if any(item['profile'] == profile.key for item in data['awaiting_login']):
                     if adapter.profile_login_confirmed(profile.key):
+                        # В режиме проверки можно продолжить проверку. Общая пауза
+                        # и проблемы самого профиля запрещают оба типа запуска.
+                        state = context['state']
+                        blocked = any(c['key'] in {'recipients', 'messages', 'timing', 'login'}
+                                      and (c.get('blocking') or c['status'] == 'unknown') for c in checks)
+                        if state.get('paused') or state.get('stop_requested') or blocked:
+                            return result('info', 'Заявка приостановлена',
+                                          'Заявка сохранена. Перед продолжением проверьте замечания выше.')
                         return result('warning', 'Заявку можно продолжить',
                                       'После входа заявка осталась в очереди. Нажмите «Продолжить» у выбранного профиля.')
                     return {**result('warning', 'Заявка ждёт входа',
@@ -456,21 +466,15 @@ class DiagnosticService:
             sources = [(directory / LOG_NAME, 'log'), (directory / WORKER_STDOUT_NAME, 'worker_stdout')]
             existing = [(path, source) for path, source in sources if path.is_file()]
             for path, source in sorted(existing, key=lambda pair: pair[0].stat().st_mtime_ns, reverse=True):
-                with path.open('rb') as stream:
-                    size = stream.seek(0, 2)
-                    if not size:
-                        continue
-                    stream.seek(max(0, size - 65537))
-                    raw = stream.read(65537)
-                    if size > 65536:
-                        raw = raw.partition(b'\n')[2]
-                    lines = raw.decode('utf-8', errors='replace').splitlines()
+                # Ограничиваем байты до фильтрации, чтобы скрытые строки не вытеснили события.
+                limit = 64 * 1024
+                lines = read_log_tail(path, lines=limit, byte_limit=limit, strict=True)
                 # Legacy workers also wrote technical steps to the summary.
                 lines = diagnostic_worker_lines(visible_worker_lines(lines, 100))
                 if not lines:
                     continue
-                kinds = [classify_log_line(line) for line in lines]
-                errors, warnings = kinds.count('error'), kinds.count('warning')
+                summary = summarize_log(lines)
+                errors, warnings = summary['errors'], summary['warnings']
                 return {**result('info', f'Ошибок: {errors} · предупреждений: {warnings}',
                                  f'Последних строк в журнале профиля: {len(lines)}. Прошлые ошибки не означают текущий сбой.'),
                         'source': source, 'errors': errors, 'warnings': warnings}
@@ -526,11 +530,9 @@ class DiagnosticService:
     def _read_history(path):
         data = read_json(path, [])
         if not isinstance(data, list) or any(
-            not isinstance(item, dict) or not isinstance(item.get('checks'), list)
-            or not all(isinstance(check, dict) for check in item['checks'])
+            not isinstance(item, dict) or not _valid_checks(item.get('checks'))
             or not isinstance(item.get('self_test', {}), dict)
-            or not isinstance(item.get('self_test', {}).get('checks', []), list)
-            or not all(isinstance(check, dict) for check in item.get('self_test', {}).get('checks', []))
+            or not _valid_checks(item.get('self_test', {}).get('checks', []))
             for item in data
         ):
             raise ValueError('Не удалось прочитать журнал проверок. Файл сохранён.')

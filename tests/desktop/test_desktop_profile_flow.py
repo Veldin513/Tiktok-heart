@@ -51,17 +51,26 @@ def test_stopping_and_broken_queue_do_not_offer_unpause_or_start():
         assert page.locator('#launch-selected').is_disabled()
         assert page.locator('#queue-value').inner_text() != 'Можно отправить'
         assert 'Останов' in page.locator('#worker-queue-status').text_content()
+        assert page.locator('#worker-pill').text_content() == 'Останавливаем работу'
         assert page.locator('#worker-queue-pause').get_attribute('hidden') is not None
         diag['state']['stop_requested'] = False
         diag['worker_queue']['error'] = 'Ошибка очереди'
         page.evaluate('refresh()')
         assert page.locator('#worker-queue-pause').get_attribute('hidden') is not None
         assert page.locator('#launch-selected').is_disabled()
+        assert 'очереди' in page.locator('#worker-pill').text_content()
         del diag['worker_queue']['error']
+        diag['worker_queue']['paused'] = False
         diag['state']['paused'] = True
         page.evaluate('refresh()')
         assert page.locator('#worker-queue-pause').get_attribute('hidden') is None
         assert 'Продолжить' in page.locator('#worker-queue-pause').text_content()
+        assert 'паузе' in page.locator('#worker-pill').text_content()
+        page.click('[data-view="profiles"]')
+        page.route('**/api/action', lambda route: route.fulfill(json={'ok': True, 'data': {'paused': False}}))
+        with page.expect_request('**/api/action') as resume:
+            page.click('#worker-queue-pause')
+        assert resume.value.post_data_json['paused'] is False
 
 
 def test_resume_button_sends_only_the_displayed_queue_token():
@@ -260,7 +269,8 @@ def test_home_profile_selection_and_personal_text_do_not_change_schedule(tmp_pat
             assert page.locator('#telegram-toggle').is_hidden()
             assert page.locator('#telegram-settings-form').is_visible()
             assert page.locator('#schedule-enabled').is_visible()
-            assert page.locator('#view-services details[open]').count() == 0
+            assert page.locator('#view-services details[open]').evaluate_all('nodes => nodes.map(n => n.id)') == ['telegram-access']
+            assert page.locator('#telegram-access summary').is_hidden()
             for width in [1280, 980, 720]:
                 page.set_viewport_size({'width': width, 'height': 820})
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
@@ -271,6 +281,8 @@ def test_home_profile_selection_and_personal_text_do_not_change_schedule(tmp_pat
             page.evaluate("renderTelegramControls({telegram_ready:true,telegram_bot:{running:true}})")
             assert page.locator('#telegram-toggle').inner_text() == 'Выключить бота'
             assert page.locator('#telegram-token').is_disabled()
+            assert page.locator('#telegram-access summary').is_visible()
+            assert page.locator('#telegram-access').get_attribute('open') is None
             assert page.locator('#telegram-settings-form button[type=submit]').is_hidden()
             page.evaluate("renderTelegramControls(state.diagnostics)")
             page.click('[data-view="overview"]')
@@ -290,13 +302,12 @@ def test_home_profile_selection_and_personal_text_do_not_change_schedule(tmp_pat
         assert [body for _, path, body in calls if path == '/api/action'] == [{'action': 'stop_all'}] * 2
         page.evaluate("""() => {
             const queue = {resume_token:'waiting-only', waiting:[{profile:'alpha', label:'alpha', position:1}]};
-            renderWorkerQueue(queue);
-            renderProfileSelectors({...state.diagnostics, worker_queue:queue});
+            renderLiveStatus({...state.diagnostics, worker_queue:queue});
         }""")
         assert page.locator('#home-queue-status').inner_text() == 'Ожидают запуска: 1'
         assert page.locator('#worker-queue-resume').get_attribute('hidden') is None
         assert page.locator('details #worker-queue-resume').count() == 0
-        page.evaluate("renderProfileSelectors({...state.diagnostics, state:{stop_requested:true}})")
+        page.evaluate("renderLiveStatus({...state.diagnostics, state:{stop_requested:true}})")
         assert 'Остановка' in page.locator('#home-queue-status').inner_text()
 
 

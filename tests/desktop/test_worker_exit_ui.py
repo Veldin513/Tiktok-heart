@@ -49,6 +49,38 @@ def test_unsuccessful_exit_wait_rearms_only_on_next_refresh(worker_page):
     assert not page.locator('#profiles-list [data-profile-action="stop"]').count()
 
 
+@pytest.mark.parametrize("view", ["profiles", "overview"])
+def test_worker_exit_refreshes_recipient_details_once_when_visible(worker_page, view):
+    page, diag, pending = worker_page
+    target = {'name': 'Alice', 'state': {'streak_count': 3, 'ready': True}}
+    diag['profiles']['items'][0]['targets'] = [target]
+    page.evaluate('refresh({full:true})')
+    page.click('[data-view="profiles"]')
+    field = page.locator('[data-streak-input]')
+    field.fill('12')
+    if view == 'overview':
+        page.click('[data-view="overview"]')
+    target['state'].update(ready=False, streak_count=4, cooldown_left_text='20 мин')
+    diag['worker'] = {'running': False}
+    diag['worker_queue']['current'] = None
+    # Regular live responses have no cards or recipient details.
+    live = {**diag, 'profiles': {'total': 2}}
+    page.route('**/api/live*', lambda route: route.fulfill(json={'ok': True, 'data': live}))
+    reads = []
+    page.on('request', lambda request: reads.append(request.url) if '/api/diagnostics?' in request.url else None)
+    pending[0].fulfill(json={'ok': True, 'data': {'changed': True}})
+    page.wait_for_function('!state.workerWatch && !state.refreshInFlight')
+    if view == 'overview':
+        assert not reads
+        page.click('[data-view="profiles"]')
+        page.wait_for_function('!state.refreshInFlight')
+    assert field.input_value() == '12'
+    assert field.evaluate('el => el.defaultValue') == '4'
+    assert '20 мин' in page.inner_text('#targets-list')
+    page.evaluate('refresh()')
+    assert len(reads) == 1
+
+
 def test_delayed_overview_cannot_revive_exited_worker_when_fresh_read_fails(worker_page):
     page, diag, pending = worker_page
     delayed = []

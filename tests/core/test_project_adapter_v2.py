@@ -1,9 +1,25 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
+from unittest.mock import Mock, call
 
 from tests.support.project import write_json
 from yara_app.project_adapter import ProjectAdapter
+
+
+def test_refresh_does_not_recreate_existing_directories(tmp_path, monkeypatch):
+    adapter = ProjectAdapter(tmp_path)
+    adapter.ensure_runtime_files()
+    mkdir = Mock(wraps=os.mkdir)
+    monkeypatch.setattr(os, 'mkdir', mkdir)
+    adapter.get_profiles()
+    mkdir.assert_not_called()
+    # A missing directory must still be restored on the next access.
+    adapter.control_dir.rename(tmp_path / 'old-control')
+    adapter.common_logs_dir.rename(tmp_path / 'old-logs')
+    adapter.ensure_runtime_files()
+    assert adapter.profiles_path.is_file() and adapter.launcher_log_path.is_file()
 
 
 def test_profiles_dict_structure(tmp_path: Path) -> None:
@@ -69,6 +85,39 @@ def test_mapping_profile_with_enabled_flag_can_be_toggled_by_key(tmp_path: Path)
 
     assert updated.enabled is True
     assert adapter._read_json(adapter.profiles_path, {})["beta"]["enabled"] is True
+
+
+def test_profile_change_reads_settings_once_and_retry_does_not_write(tmp_path, monkeypatch):
+    adapter = ProjectAdapter(tmp_path)
+    write_json(adapter.profiles_path, {'old': {'archived': True}, 'alpha': [{'name': 'Alice'}]})
+    adapter.ensure_runtime_files()
+    reads = Mock(wraps=adapter._read_json)
+    writes = Mock(wraps=adapter._write_json)
+    monkeypatch.setattr(adapter, '_read_json', reads)
+    monkeypatch.setattr(adapter, '_write_json', writes)
+    for _ in range(2):
+        reads.reset_mock()
+        entry = adapter.set_profile_enabled('alpha', False)
+        assert reads.call_args_list == [call(adapter.profiles_path, None), call(adapter.control_state_path, None)]
+        writes.assert_called_once()
+        assert writes.call_args.args[0] == adapter.profiles_path
+        assert entry.raw['source'] == {'targets': [{'name': 'Alice'}], 'enabled': False}
+        assert not entry.enabled and entry.active and entry.raw['supports_enabled']
+    write_json(adapter.profiles_path, {'alpha': {'enabled': True}})
+    assert adapter.get_profiles()[0].enabled
+
+
+def test_control_update_skips_identical_writes_but_clears_recovery(tmp_path, monkeypatch):
+    adapter = ProjectAdapter(tmp_path)
+    adapter.update_control_state({'paused': False, 'dry_run': False})
+    writes = Mock(wraps=adapter._write_json)
+    monkeypatch.setattr(adapter, '_write_json', writes)
+    adapter.update_control_state({'dry_run': False})
+    writes.assert_not_called()
+    adapter.update_control_state({'settings_recovered_at': 42})
+    restored = adapter.update_control_state({'paused': False})
+    assert writes.call_count == 2 and 'settings_recovered_at' not in restored
+    assert adapter.get_control_state() == restored
 
 
 def test_message_pool_stats(tmp_path: Path) -> None:

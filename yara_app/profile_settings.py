@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from collections.abc import Callable
 from typing import NamedTuple
@@ -38,6 +39,18 @@ def recovery_defaults(profiles) -> dict:
     return {}
 
 
+def recipient_url(value: str, *, allow_query: bool = False) -> str:
+    value = str(value or '').strip()
+    if value.startswith('@'):
+        value = 'https://www.tiktok.com/' + value
+    parsed = urlparse(value)
+    if (parsed.scheme != 'https' or parsed.netloc not in ('www.tiktok.com', 'tiktok.com')
+            or not re.fullmatch(r'/@[A-Za-z0-9._]{1,64}/?', parsed.path)
+            or not allow_query and (parsed.query or parsed.fragment)):
+        raise ValueError('Укажите @username или ссылку вида https://www.tiktok.com/@username.')
+    return 'https://www.tiktok.com/' + parsed.path.strip('/')
+
+
 def profile_handle(value: str | None) -> str:
     """Compare saved handles and profile links the same way as the chat check."""
     value = str(value or '').strip()
@@ -71,18 +84,21 @@ def legacy_profile_mapping(records: list) -> dict[str, dict]:
     return profiles
 
 
+def active_profile_record(raw) -> dict:
+    if isinstance(raw, list):
+        return {'targets': raw}
+    if isinstance(raw, dict) and not is_archived(raw):
+        return raw
+    raise ValueError('Профиль не найден. Обновите список профилей.')
+
+
 def profile_record(payload, key: str, *, update: bool = False) -> dict:
     if isinstance(payload, list):
         payload = legacy_profile_mapping(payload)
-    if isinstance(payload, dict) and key in payload:
-        raw = payload[key]
-        if isinstance(raw, list):
-            raw = {'targets': raw}
-            if update:
-                payload[key] = raw
-        if isinstance(raw, dict) and not is_archived(raw):
-            return raw
-    raise ValueError('Профиль не найден. Обновите список профилей.')
+    record = active_profile_record(payload.get(key) if isinstance(payload, dict) else None)
+    if update:
+        payload[key] = record
+    return record
 
 
 class _PoolRows(NamedTuple):

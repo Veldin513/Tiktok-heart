@@ -4,7 +4,6 @@ const activity = (() => {
   let homeRevision = "";
   let homeRequest = 0;
   let archive = null;
-  let runsMode = false;
   let pendingRun = null;
 
   function runLabel(run) {
@@ -21,12 +20,21 @@ const activity = (() => {
     return run.outcome?.kind || "info";
   }
 
+  function stepText(step) {
+    return [step.label, step.target, step.interrupted && "этап прерван"].filter(Boolean).join(" · ");
+  }
+
+  // An interrupted step can identify the chat even when no delivery result was written.
+  function recipients(run) {
+    return [...new Set([...(run.targets || []).map(t => t.name), ...(run.steps || []).map(s => s.target)].filter(Boolean))];
+  }
+
   function summary(run, archiveRow = false) {
     const view = run.outcome;
     const count = run.total && !run.check && Number.isInteger(view.confirmed_count)
       ? view.confirmed_count + " из " + run.total : "";
     const label = escapeHtml(runLabel(run));
-    const names = archiveRow && run.targets?.map(t => t.name).filter(Boolean).join(", ");
+    const names = archiveRow && recipients(run).join(", ");
     return '<time>' + escapeHtml(formatShortTime(run.at)) + '</time><strong class="result-' + escapeHtml(resultKind(run)) + '">' +
       (archiveRow ? label : '<span>' + label + '</span>') + (names ? '<small>' + escapeHtml(names) + '</small>' : '') +
       '</strong><span class="run-count">' + escapeHtml(count) + '</span>';
@@ -145,14 +153,12 @@ const activity = (() => {
   }
 
   function selectTab(runs, feed = false) {
-    runsMode = runs;
     journal.stopWatch();
     journal.clearIssue();
-    for (const [tab, panel, selected] of [
-      ["feed", "journal-feed", feed], ["runs", "run-archive", runs], ["events", "log-events", !runs && !feed]
-    ]) {
-      $("#" + panel).hidden = !selected;
-      $("#tab-" + tab).setAttribute("aria-pressed", String(selected));
+    const active = feed ? "tab-feed" : runs ? "tab-runs" : "tab-events";
+    for (const tab of $$(".activity-tabs [aria-controls]")) {
+      document.getElementById(tab.getAttribute("aria-controls")).hidden = tab.id !== active;
+      tab.setAttribute("aria-pressed", String(tab.id === active));
     }
     if (runs || feed) $("#log-latest").hidden = true;
     if (!runs && !feed && innerHeight < 540) {
@@ -185,9 +191,8 @@ const activity = (() => {
     ].filter(Boolean).map(([label, value]) => '<span>' + label + ' <b>' + escapeHtml(value) + '</b></span>');
     const steps = (run.steps || []).map(step => {
       const time = step.at ? new Date(step.at * 1000).toLocaleTimeString("ru-RU") : "";
-      const note = [step.label, step.target, step.interrupted && "этап прерван"].filter(Boolean).join(" · ");
       return '<li' + (step.interrupted ? ' class="result-warn"' : '') +
-        '><time>' + escapeHtml(time) + '</time><span>' + escapeHtml(note) + '</span><span>' +
+        '><time>' + escapeHtml(time) + '</time><span>' + escapeHtml(stepText(step)) + '</span><span>' +
         (step.elapsed_ms == null ? "" : escapeHtml(step.elapsed_ms + " мс")) + '</span></li>';
     });
     const targets = (run.targets || []).map(t => '<div class="run-target"><strong>' + escapeHtml(t.name) +
@@ -227,7 +232,7 @@ const activity = (() => {
     if (!archive) return;
     const runs = archive.runs.filter(run => {
       if (day && dayOf(run.at) !== day) return false;
-      if (target && !run.targets?.some(t => t.name.toLocaleLowerCase().includes(target))) return false;
+      if (target && !recipients(run).some(name => name.toLocaleLowerCase().includes(target))) return false;
       return !filter || matchesRun(run, filter);
     });
     showStats("#runs-stats", runs, [
@@ -280,7 +285,7 @@ const activity = (() => {
     if (!archive) info.textContent = "Загружаем историю…";
     try {
       const result = await fetchRuns(key);
-      if (request !== state.logRequest || !runsMode) return;
+      if (request !== state.logRequest || $("#run-archive").hidden) return;
       archive = result;
       renderArchive();
       journal.readSucceeded(archive);
@@ -294,7 +299,7 @@ const activity = (() => {
         } else toast("Этот запуск уже не входит в доступную историю.");
       }
     } catch (error) {
-      if (request !== state.logRequest || !runsMode || journal.readFailed(error, archive)) return;
+      if (request !== state.logRequest || $("#run-archive").hidden || journal.readFailed(error, archive)) return;
       clear();
       info.textContent = "";
       journal.renderRows($("#run-list"), journal.emptyState("Не удалось открыть историю", error.message, "warning"));
@@ -313,8 +318,14 @@ const activity = (() => {
       if (button) openHistory(button.dataset.run);
     };
     $("#availability-open").onclick = () => $("#home-targets").click();
-    $("#tab-runs").onclick = () => { pendingRun = null; selectTab(true); loadLogs(); };
-    $("#tab-events").onclick = () => { selectTab(false); loadLogs(); };
+    for (const tab of $$(".activity-tabs [aria-controls]")) {
+      tab.onclick = () => {
+        pendingRun = null;
+        if (tab.getAttribute("aria-pressed") === "true") return;
+        selectTab(tab.id === "tab-runs", tab.id === "tab-feed");
+        loadLogs({resumeTab: true});
+      };
+    }
     $("#runs-profile").onchange = event => {
       pendingRun = null;
       state.logProfile = event.target.value;
@@ -332,5 +343,5 @@ const activity = (() => {
       $("#runs-target").focus({preventScroll: true});
     };
   }
-  return {bind, runLabel, resultKind, runDetails, dayOf, showStats, clearHome, showHome, loadArchive, selectTab, resetFilters, showingRuns: () => runsMode};
+  return {bind, runLabel, resultKind, runDetails, stepText, dayOf, showStats, clearHome, showHome, loadArchive, selectTab, resetFilters};
 })();

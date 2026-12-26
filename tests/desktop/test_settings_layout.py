@@ -32,6 +32,31 @@ def test_browser_shows_login_state_without_expanding_technical_data():
         assert not any(method == 'POST' for method, *_ in calls)
 
 
+def test_fresh_browser_details_override_stale_login_shortcut():
+    with desktop_page() as (page, calls, diag):
+        page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')
+        diag['profile_login_confirmed'] = {'alpha': True, 'beta': True}
+        page.evaluate('state.autoRefresh = false; refresh({full:true})')
+        page.click('[data-view="browser"]')
+        profile = {'profile_key': 'beta', 'default_profile_exists': True, 'cookies_exists': True,
+                   'session_validation': {'valid': True}}
+        page.route('**/api/browser-profile?*', lambda route: route.fulfill(json={'ok': True, 'data': profile}))
+        page.select_option('#bot-profile', 'beta')
+        page.wait_for_function("state.selectedBrowserProfile?.profile_key === 'beta'")
+        shortcut = page.locator('#browser-next')
+        assert shortcut.is_visible()
+        for field in ('cookies_exists', 'default_profile_exists', 'session_validation'):
+            previous = profile[field]
+            profile[field] = {} if field == 'session_validation' else False
+            page.evaluate('loadSelectedBrowserProfile()')
+            assert shortcut.is_hidden(), field
+            assert shortcut.get_attribute('data-profile') == ''
+            profile[field] = previous
+        page.evaluate('loadSelectedBrowserProfile()')
+        assert shortcut.is_visible()
+        assert not any(method == 'POST' for method, *_ in calls)
+
+
 def test_narrow_window_keeps_manual_login_and_queued_profile_readable():
     with desktop_page() as (page, calls, diag):
         page.wait_for_function('state.fullDiagnosticsLoaded && !state.refreshInFlight')

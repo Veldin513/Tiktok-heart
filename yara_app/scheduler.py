@@ -406,8 +406,11 @@ if ($changed) {
 
     def _status_from_schtasks(self) -> dict[str, Any] | None:
         repeat_status = self._query_schtasks_task(self.task_name)
+        if repeat_status is None:
+            # The fallback reads both tasks together.
+            return None
         startup_status = self._query_schtasks_task(self.startup_task_name)
-        if repeat_status is None or startup_status is None:
+        if startup_status is None:
             return None
         return self._merge_task_statuses(repeat_status, startup_status)
 

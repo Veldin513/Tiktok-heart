@@ -530,7 +530,8 @@ def test_legacy_steps_are_converted_before_counting_and_search(journal, source):
     assert not data['lines'][3].get('converted')
     match = read(query + '&filter=warnings&search=переход')
     assert match['shown'] == 1 and 'raw_lines' not in match
-    assert 'Переход в чат · 19.5 мс · этап прерван' in match['lines'][0]['text']
+    assert 'demo · Переход в чат из списка · 19.5 мс · этап прерван' in match['lines'][0]['text']
+    assert read(query + '&search=demo')['shown'] == 1
     assert not read(query + '&search=private-test')['shown']
     assert path.read_bytes() == before
 
@@ -709,7 +710,8 @@ def test_process_file_and_converted_statistics_share_one_paused_snapshot(journal
     page.click('#log-pause')
     visible = page.locator('#logs .log-message').all_text_contents()
     assert sum('Проверка соединения' in row for row in visible) == 1
-    assert sum('этап прерван' in row for row in visible) == 1
+    for phase in ('Проверка соединения', 'Переход в чат'):
+        assert sum(phase in row and 'этап прерван' in row for row in visible) == 1
     assert page.locator('#logs .log-run').count() == 2
     assert page.locator('#logs .log-totals').count() == 2
     assert 'Не было соединения с TikTok.' in page.locator('#logs .log-totals').first.inner_text()

@@ -1,9 +1,22 @@
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from yara_app.project_adapter import ProjectAdapter
+
+
+PHASE_HISTORY_LIMIT = 220
+SLOW_PHASE_MS = 5000
+
+
+def duration(item: dict) -> float:
+    try:
+        value = float(item.get("elapsed_ms"))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return value if math.isfinite(value) else 0
 
 
 class PerformanceService:
@@ -33,12 +46,16 @@ class PerformanceService:
         }
 
     @staticmethod
-    def _status_from_worst(worst: dict[str, Any] | None, warning_count: int, *, critical_ms: float) -> str:
-        if worst and float(worst.get("elapsed_ms") or 0) >= critical_ms:
-            return "critical"
-        if warning_count:
-            return "warning"
-        return "ok"
+    def _timings(events: list[dict], warning_ms: int, critical_ms: int) -> dict[str, Any]:
+        worst = max(events, key=duration, default=None)
+        warnings = sum(duration(item) >= warning_ms for item in events)
+        return {
+            "warning_count": warnings,
+            "latest": events[-1] if events else None,
+            "worst": worst,
+            "events": events[-8:][::-1],
+            "status": "critical" if worst and duration(worst) >= critical_ms else "warning" if warnings else "ok",
+        }
 
     def app_shell_summary(self) -> dict[str, Any]:
         events = [
@@ -46,42 +63,22 @@ class PerformanceService:
             for line in self.adapter.tail_file(self.adapter.app_shell_perf_log_path, lines=120)
             if (parsed := self._parse_perf_line(line)) is not None
         ]
-        latest = events[-1] if events else None
-        worst = max(events, key=lambda item: float(item.get("elapsed_ms") or 0), default=None)
-        warning_count = sum(1 for item in events if float(item.get("elapsed_ms") or 0) >= 1000)
         return {
             "exists": self.adapter.app_shell_perf_log_path.exists(),
             "path": str(self.adapter.app_shell_perf_log_path),
             "slow_count": len(events),
-            "warning_count": warning_count,
-            "latest": latest,
-            "worst": worst,
-            "events": list(reversed(events[-8:])),
-            "status": self._status_from_worst(worst, warning_count, critical_ms=2500),
+            **self._timings(events, 1000, 2500),
         }
 
-    def worker_phase_summary(self, profile_key: str | None = None) -> dict[str, Any]:
-        history = self.adapter.get_run_history(profile_key, limit=220)
-        phases = [
-            item
-            for item in history
-            if item.get("event") == "phase_timing" and item.get("elapsed_ms") is not None
-        ]
-        latest = phases[-1] if phases else None
-        worst = max(phases, key=lambda item: float(item.get("elapsed_ms") or 0), default=None)
-        warning_count = sum(1 for item in phases if float(item.get("elapsed_ms") or 0) >= 5000)
-        return {
-            "phase_count": len(phases),
-            "warning_count": warning_count,
-            "latest": latest,
-            "worst": worst,
-            "events": list(reversed(phases[-8:])),
-            "status": self._status_from_worst(worst, warning_count, critical_ms=15000),
-        }
+    def worker_phase_summary(self, profile_key: str | None = None, *, history=None) -> dict[str, Any]:
+        if history is None:
+            history = self.adapter.get_run_history(profile_key, limit=PHASE_HISTORY_LIMIT)
+        phases = [item for item in history if item.get("event") == "phase_timing" and item.get("elapsed_ms") is not None]
+        return {"phase_count": len(phases), **self._timings(phases, SLOW_PHASE_MS, 15000)}
 
-    def summary(self, profile_key: str | None = None) -> dict[str, Any]:
+    def summary(self, profile_key: str | None = None, *, history=None) -> dict[str, Any]:
         ui = self.app_shell_summary()
-        worker = self.worker_phase_summary(profile_key)
+        worker = self.worker_phase_summary(profile_key, history=history)
         status_rank = {"ok": 0, "warning": 1, "critical": 2}
         status = max((ui.get("status", "ok"), worker.get("status", "ok")), key=lambda item: status_rank.get(str(item), 0))
         return {**ui, "status": status, "ui": ui, "worker": worker}

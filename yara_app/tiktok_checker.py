@@ -147,8 +147,9 @@ def timed_phase(phase: str, **data: Any):
     ok = False
     error = ''
     try:
-        yield
-        ok = True
+        # Некоторые этапы сообщают о сбое без исключения.
+        yield data
+        ok = data.get('ok', True)
     except Exception as exc:
         error = str(exc)
         raise
@@ -536,7 +537,7 @@ def _process_ready_target(page, target: Target, summary: RunSummary, check_updat
     # initial block until the timestamp is durable, then report once.
     reason = None
     streak = None
-    with timed_phase('target_save_state', target=target.name):
+    with timed_phase('target_save_state', target=target.name) as timing:
         try:
             store.mark_sent_now(target.name)
         except OSError:
@@ -550,6 +551,7 @@ def _process_ready_target(page, target: Target, summary: RunSummary, check_updat
                 streak = store.update_streak_stats(target.name)
             except Exception:
                 reason = 'guard_and_streak_write_failed' if reason else 'streak_write_failed'
+        timing['ok'] = reason is None
 
     result = {'target': target.name, 'success': True, 'confirmation': 'server_ack'}
     if streak:
@@ -783,8 +785,9 @@ def check_tiktok_streak() -> None:
             _append_run_history('run_skipped', reason=terminal_reason,
                                 cooldown_count=sum(item.reason == 'cooldown' for item in summary.results))
             return
-        with timed_phase('internet_check'):
+        with timed_phase('internet_check') as timing:
             online = wait_for_internet()
+            timing['ok'] = bool(online)
         stop_reason = stop_or_pause_reason()
         if stop_reason:
             terminal_status = 'stopped'

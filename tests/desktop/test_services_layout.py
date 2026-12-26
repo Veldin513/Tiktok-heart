@@ -102,6 +102,33 @@ def test_telegram_save_failure_keeps_draft_and_retry_keeps_focus(desktop):
     assert saves == ['Новое имя', 'Новое имя']
 
 
+@pytest.mark.parametrize('confirmed', [True, False])
+def test_telegram_save_distinguishes_lost_reply_and_offline_refresh(desktop, confirmed):
+    page = desktop
+    _configured_telegram(page, 'dark')
+    saves = []
+
+    def save(route):
+        saves.append(route.request.post_data_json['admin_name'])
+        if not confirmed:
+            return route.abort('connectionreset')
+        route.fulfill(json={'ok': True, 'data': {'token_configured': True, 'admin_name': saves[-1],
+                      'admin_chat_ids': [123], 'allowed_chat_ids': [123], 'revision': 'saved'}})
+
+    page.route('**/api/telegram/settings', save)
+    page.route('**/api/diagnostics?*', lambda route: route.abort('connectionreset'))
+    page.fill('#telegram-admin', 'Новое имя')
+    page.click('#telegram-settings-form [type=submit]')
+    page.wait_for_function('!state.telegramBusy')
+    status = page.inner_text('#telegram-settings-status')
+    assert ('Сохранено.' if confirmed else 'не подтверждено') in status
+    assert page.evaluate('state.telegramDirty') != confirmed
+    assert page.is_visible('#telegram-reload') != confirmed
+    assert saves == ['Новое имя']
+    assert page.input_value('#telegram-admin') == 'Новое имя'
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+
 def _configured_telegram(page, theme):
     settings = {'token_configured': True, 'admin_name': 'Пример', 'admin_chat_ids': [123],
                 'allowed_chat_ids': [123, 456, 789], 'revision': 'shown'}
@@ -160,3 +187,15 @@ def test_telegram_test_pins_recipients_and_displays_partial_result(desktop, reas
     assert 'повтор' in status.inner_text().lower()
     assert status.get_attribute('data-error') == 'true'
     assert page.is_visible('#telegram-reload') == (reason == 'settings_changed')
+    assert page.is_disabled('#telegram-send-test') == (reason == 'settings_changed')
+    if reason == 'settings_changed':
+        assert page.is_disabled('#telegram-admin-ids')
+        assert page.is_disabled('#telegram-settings-form [type=submit]')
+        settings = {'token_configured': True, 'admin_name': 'Пример', 'admin_chat_ids': [456],
+                    'allowed_chat_ids': [456], 'revision': 'new'}
+        page.route('**/api/telegram/settings*', lambda route: route.fulfill(json={'ok': True, 'data': settings}))
+        page.click('#telegram-reload')
+        page.wait_for_function('!state.telegramBusy && state.telegramRevision === "new"')
+        assert page.input_value('#telegram-admin-ids') == '456'
+        assert page.is_enabled('#telegram-send-test')
+        assert len(requests) == 1
